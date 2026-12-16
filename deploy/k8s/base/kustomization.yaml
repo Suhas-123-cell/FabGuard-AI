@@ -21,6 +21,9 @@ configMapGenerator:
   - name: fabguard-wait
     files:
       - config/wait_for_db.py
+  - name: fabguard-role
+    files:
+      - config/runtime_role.sql
 
 # Generated from an example file that holds public placeholders. The stable name (no content hash)
 # lets overlays delete this Secret and bring their own `fabguard-runtime`. Consequence: changing a

@@ -1,0 +1,9 @@
+# base/networkpolicies.yaml admits scrapes from the namespace with this name
+# (kubernetes.io/metadata.name: monitoring, which Kubernetes sets on every namespace itself).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    app.kubernetes.io/part-of: fabguard-monitoring
+    pod-security.kubernetes.io/enforce: restricted

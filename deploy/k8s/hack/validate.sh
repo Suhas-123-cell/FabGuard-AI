@@ -33,7 +33,7 @@ missing_namespaces() {
 
 cd "$(dirname "$0")/.."
 status=0
-for target in base overlays/local overlays/production; do
+for target in base overlays/local overlays/production examples/monitoring; do
   echo "== $target"
   rendered="$(kubectl kustomize "$target")"
   if ! printf '%s\n' "$rendered" | docker run --rm -i "$KUBECONFORM_IMAGE" \

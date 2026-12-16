@@ -13,6 +13,8 @@ hack/validate.sh           kustomize build + kubeconform for all three, and a ch
 hack/deploy.sh             install or upgrade an overlay, migrations first (see "Upgrades")
 hack/rollout-test.sh       restart the API under load and fail if one request is dropped
 hack/load-assets.sh        copy the trained model and raw recordings into the cluster's volumes
+hack/monitoring.sh         install examples/monitoring: a Prometheus that scrapes the api and worker pods
+examples/monitoring/       scrape config (job="fabguard-api", job="fabguard-worker"), RBAC, Prometheus Deployment
 ```
 
 ## Run it locally (kind)
@@ -30,7 +32,7 @@ curl localhost:8000/livez; curl localhost:8000/readyz; curl localhost:8000/metri
 kubectl -n fabguard port-forward svc/fabguard-ui 8501:8501 &      # Streamlit
 ```
 
-`deploy/k8s/hack/validate.sh` renders the three kustomizations and validates them with kubeconform
+`deploy/k8s/hack/validate.sh` renders the kustomizations and validates them with kubeconform
 (Kubernetes 1.34 schemas) without needing a cluster. It also fails when a namespaced object renders
 without a namespace, which kubeconform cannot see (that is how the production overlay once put its
 Ingress and NetworkPolicies in `default`).
@@ -114,6 +116,20 @@ not draining remains the alert-side backstop.
 - Least privilege per workload: the API holds the three role tokens and the database URL; the worker
   holds the database URLs and the LLM key and no token; the UI holds the producer and analyst tokens
   and the database URL, and not the reviewer token (an unauthenticated UI must not be able to approve).
+- **Least privilege in the database.** Two logins. The owner (`fabguard`, a superuser in the bundled
+  PostgreSQL) is used by the migration Job only: its first step, the `runtime-role` init container
+  (`psql` from the pinned pgvector image, `base/config/runtime_role.sql`), creates or refreshes the
+  role `fabguard_app`, and `fabguard-init` then creates the tables with default privileges that
+  grant it `SELECT, INSERT, UPDATE`. The api, worker and ui Deployments get `fabguard_app` in
+  `FABGUARD_DATABASE_URL` and `FABGUARD_CHECKPOINT_DATABASE_URL`; the owner's URLs are the
+  `FABGUARD_OWNER_*` keys, which only the Job reads. Observed on kind: the role is not a superuser,
+  `drop table`, `alter table` and `drop extension` fail with "must be owner", the API reports ready
+  and the worker starts. **A known gap:** the role also has `CREATE` on schema `public`, because the
+  worker runs the LangGraph checkpointer's `setup()` at start and its `CREATE TABLE IF NOT EXISTS`
+  needs that privilege even when the table exists; a compromised pod can add objects to `public`
+  though not change existing ones. The password is re-applied by every `deploy.sh` run (the Job
+  repeats `ALTER ROLE`), so rotating it means editing the Secret, deploying, and restarting the
+  Deployments. The production overlay needs the same two logins in its external Secret.
 - `enableServiceLinks: false` on every pod. Otherwise Kubernetes injects `FABGUARD_API_PORT=tcp://...`
   and similar variables for each Service into the `FABGUARD_` prefix the settings classes read.
 - `base/secrets.example.env` holds public placeholders so the local overlay boots. It is not a
@@ -179,6 +195,31 @@ stay backward compatible with the previous release (none of the five current one
 anything; this is a convention, nothing enforces it). Nothing rolls the schema back:
 `kubectl rollout undo` reverts a Deployment, not the database.
 
+## Monitoring example
+
+The alert rules in `deploy/observability/prometheus/rules/fabguard.rules.yml` select
+`job="fabguard-api"` and `job="fabguard-worker"`, and those job names exist only in the Compose
+Prometheus. `examples/monitoring` is a Prometheus for the cluster that produces the same names:
+it discovers pods in the `fabguard` namespace through a namespaced Role, keeps the ones whose
+`app.kubernetes.io/component` is `api` or `worker`, reads port and path from the `prometheus.io/*`
+annotations on the pod templates, and loads the repository's rules file
+(`hack/monitoring.sh` turns that file into a ConfigMap, so there is one copy). The `monitoring`
+namespace is the one the base NetworkPolicies already admit.
+
+```bash
+deploy/k8s/hack/monitoring.sh
+kubectl -n monitoring port-forward svc/prometheus 9090:9090    # Status > Targets, Alerts
+```
+
+Observed on kind (Kubernetes 1.34, the pinned `prom/prometheus:v3.17.0`): both targets `up` with the
+right job labels, all 11 alerting rules loaded healthy and inactive, `up{job="fabguard-api"}` and
+`up{job="fabguard-worker"}` equal to 1; scaling the PostgreSQL StatefulSet to 0 turned
+`FabGuardDatabaseUnreachableFromApi` pending after about 30 s, and scaling it back made it inactive
+again. It was not left running long enough to fire. **Limits:** no Alertmanager (alerts are visible
+in the Prometheus UI only), no Grafana, no persistent volume (data lives in an `emptyDir`), a single
+replica, and the example is not part of any overlay or of the CI kind job (the manifests are
+schema-checked by `hack/validate.sh`).
+
 ## PostgreSQL
 
 `base/postgres.yaml` is a single-replica StatefulSet on a 5 Gi PVC (`pgvector/pgvector:pg16`, pinned
@@ -186,7 +227,9 @@ by digest). It survived pod deletion with its data. It is the demo database: pro
 managed service (RDS or Aurora PostgreSQL with the `vector` extension; `migrations/001_runtime.sql`
 runs `CREATE EXTENSION IF NOT EXISTS vector`). The production overlay deletes the StatefulSet, its
 Service and its NetworkPolicy and points the workloads at `fabguard-runtime`, which must provide
-`FABGUARD_DATABASE_URL` and `FABGUARD_CHECKPOINT_DATABASE_URL` for that database.
+`FABGUARD_DATABASE_URL` and `FABGUARD_CHECKPOINT_DATABASE_URL` (the data-only role's) and the
+`FABGUARD_OWNER_*` pair, `FABGUARD_RUNTIME_DB_USER` and `FABGUARD_RUNTIME_DB_PASSWORD` (the owner's,
+for the migration Job) for that database.
 
 ## Production overlay (sketch)
 

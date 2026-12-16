@@ -1,0 +1,20 @@
+# Example, not part of any overlay: a Prometheus for the FabGuard namespace, so that the alert rules in
+# deploy/observability/prometheus/rules/fabguard.rules.yml (which key on job="fabguard-api" and
+# job="fabguard-worker") have something to evaluate on Kubernetes.
+#
+#   deploy/k8s/hack/monitoring.sh          # creates the rules ConfigMap from the repository's file, then applies this
+#
+# No `namespace:` field on purpose: the Role and RoleBinding must stay in `fabguard` (that is the
+# namespace Prometheus may list pods in), and everything else names `monitoring` itself.
+#
+# What it is: one Prometheus (no persistent volume, 7 days of data in an emptyDir) that discovers the
+# api and worker pods through the Kubernetes API and relabels them to the same two job names the
+# Compose Prometheus uses. What it is not: there is no Alertmanager, so alerts are visible in the
+# Prometheus UI (Alerts) and nowhere else; no Grafana; no high availability.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - prometheus.yaml

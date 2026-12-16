@@ -14,6 +14,14 @@ images:
     newName: fabguard-ai
     newTag: kind
 
+# The example Secret holds the published placeholder tokens (example-*), which the API refuses to
+# start with unless this is set. Only this overlay sets it; the base and the production overlay do not.
+configMapGenerator:
+  - name: fabguard-config
+    behavior: merge
+    literals:
+      - FABGUARD_ALLOW_INSECURE_DEFAULTS=true
+
 patches:
   # A single-node cluster has nothing to scale onto; keep the HPA object but let it start at one.
   # It reads CPU from metrics-server, which kind does not ship.

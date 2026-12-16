@@ -21,8 +21,7 @@ on:
     branches: [main]
     paths: *paths
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: k8s-${{ github.ref }}
@@ -36,11 +35,12 @@ env:
 jobs:
   validate:
     name: Render and validate manifests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      # actions/checkout v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # kubectl is preinstalled on GitHub-hosted runners; kubeconform runs from a digest-pinned image.
@@ -50,21 +50,22 @@ jobs:
   kind:
     name: Deploy to kind and probe
     needs: validate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      # actions/checkout v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Build the image from this commit
         run: docker build --tag "$IMAGE" .
 
-      # helm/kind-action v1.15.2. Node image and kubectl are pinned to the same Kubernetes minor
-      # (1.34) that deploy/k8s/hack/validate.sh validates against.
+      # Node image and kubectl are pinned to the same Kubernetes minor (1.34) that
+      # deploy/k8s/hack/validate.sh validates against.
       - name: Create kind cluster
-        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
           kubectl_version: v1.34.1
@@ -96,6 +97,26 @@ jobs:
           # The worker serves /metrics on 9100 inside its pod; fetch it from there.
           kubectl -n "$NAMESPACE" exec deploy/fabguard-worker -c worker -- python -c \
             "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:9100/metrics').read().decode(); assert 'fabguard_deliveries_pending' in body; print('worker metrics: ok')"
+
+      # The Deployments connect as fabguard_app (created by the migration Job's runtime-role step), not
+      # as the owner: it must be unable to drop or alter a table or an extension.
+      - name: The workloads use the data-only database role
+        run: |
+          kubectl -n "$NAMESPACE" exec -i fabguard-postgres-0 -- sh -s <<'SCRIPT'
+          set -eu
+          export PGPASSWORD=example-not-a-secret-app-password
+          psql -h 127.0.0.1 -U fabguard_app -d fabguard -Atc "select rolsuper from pg_roles where rolname = current_user" | grep -qx f
+          for statement in "drop table incidents" "alter table incidents add column probe int" "drop extension vector"; do
+            if psql -h 127.0.0.1 -U fabguard_app -d fabguard -c "$statement" >/dev/null 2>&1; then
+              echo "::error::the runtime role was allowed to run: $statement"; exit 1
+            fi
+          done
+          echo "runtime role: not a superuser; drop, alter and drop extension are refused"
+          SCRIPT
+          for d in api worker ui; do
+            key="$(kubectl -n "$NAMESPACE" get "deployment/fabguard-$d" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FABGUARD_DATABASE_URL")].valueFrom.secretKeyRef.key}')"
+            [ "$key" = FABGUARD_DATABASE_URL ] || { echo "::error::$d reads $key, not the runtime URL"; exit 1; }
+          done
 
       # A re-deploy with a new image tag is what a release does: the immutable migration Job must be
       # replaced and must finish before the Deployments move to the new image.
