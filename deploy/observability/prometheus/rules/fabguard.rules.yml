@@ -1,0 +1,133 @@
+# Alert rules written against the metrics FabGuard really exports (src/fabguard/observability.py).
+# Validate and unit-test with `make obs-validate`.
+#
+# fabguard_deliveries_pending is the same database-wide number on the API and the worker, so it is
+# always aggregated with max(), never sum().
+groups:
+  - name: fabguard-availability
+    rules:
+      - alert: FabGuardApiDown
+        expr: up{job="fabguard-api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The FabGuard API target is not answering scrapes"
+          runbook: >-
+            Check `docker compose ps api` / `kubectl -n fabguard get pods -l app.kubernetes.io/name=fabguard-api`
+            and its logs (JSON lines on stdout). /livez does not touch the database, so a dead target
+            means the process itself is down or unreachable, not a database outage.
+
+      - alert: FabGuardWorkerDown
+        expr: up{job="fabguard-worker"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The FabGuard worker target is not answering scrapes"
+          runbook: >-
+            No worker means no investigations are run and deliveries pile up. Check the worker
+            container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another
+            worker reclaims the delivery.
+
+      - alert: FabGuardReadinessFailing
+        expr: sum(rate(fabguard_http_requests_total{route=~"/readyz|/health", status="503"}[5m])) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "/readyz has been returning 503 for 5 minutes"
+          runbook: >-
+            /readyz returns 503 when the event_deliveries table cannot be queried within 3 seconds.
+            Check PostgreSQL (`docker compose ps postgres`, connection limits, disk, failover) and
+            whether migrations ran (`fabguard-init`).
+
+      - alert: FabGuardDatabaseUnreachableFromApi
+        expr: up{job="fabguard-api"} == 1 unless on() fabguard_deliveries_pending{job="fabguard-api"}
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: "The API is up but cannot report fabguard_deliveries_pending"
+          runbook: >-
+            The gauge is computed from the database at scrape time and is left out when the database
+            does not answer within 2 seconds. Same causes as FabGuardReadinessFailing, and it fires
+            even when nothing is calling /readyz.
+
+  - name: fabguard-api
+    rules:
+      - alert: FabGuardHighServerErrorRate
+        expr: |
+          sum(rate(fabguard_http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(fabguard_http_requests_total[5m])) > 0.05
+          and sum(rate(fabguard_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 5% of API requests are failing with 5xx"
+          runbook: >-
+            Find the route: `sum by (route, status) (rate(fabguard_http_requests_total{status=~"5.."}[5m]))`,
+            then search the logs for that route (`"route":"..."`, level ERROR) and use the request_id
+            from a failing response. A 503 mix usually means the database; a 500 mix is a code defect.
+            The rule needs at least 0.05 requests/s so a single failed request on an idle API stays quiet.
+
+      - alert: FabGuardHighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(fabguard_http_request_duration_seconds_bucket[5m]))) > 1
+          and sum(rate(fabguard_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "API p95 latency is above 1 second"
+          runbook: >-
+            Break it down per route with histogram_quantile over `sum by (le, route)`. Check database
+            load and the API container's CPU throttling and memory. Ingest and approve are
+            synchronous database writes; slow ones point at PostgreSQL.
+
+  - name: fabguard-worker
+    rules:
+      - alert: FabGuardInvestigationsFailing
+        expr: sum(rate(fabguard_investigations_total{outcome=~"failed|dead"}[10m])) > 0.005
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Investigations are failing (about 3 or more in 10 minutes)"
+          runbook: >-
+            `failed` goes back to the queue for a retry; `dead` exhausted its 3 attempts and marked the
+            investigation failed (it fails closed: no unreviewed report is produced). Search the worker
+            logs for "investigation attempt failed", which carries the error class. Typical causes are
+            the LLM provider (timeouts, bad key) and the database.
+
+      - alert: FabGuardWorkerStalled
+        expr: time() - max by (job) (fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker"}) > 300
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The worker has not completed a poll or graph-node step for over 5 minutes"
+          runbook: >-
+            The process answers scrapes but its poll loop is not moving (for example after a database
+            restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes
+            without a poll, so the orchestrator should already be restarting it; if it keeps stalling,
+            read the worker logs around the last "worker result" line. The queue is durable and
+            nothing is lost.
+
+      - alert: FabGuardDeliveriesBacklogGrowing
+        expr: |
+          max(fabguard_deliveries_pending) > 0
+          and max(fabguard_deliveries_pending) > max(fabguard_deliveries_pending offset 15m)
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The delivery backlog has been growing for 15 minutes"
+          runbook: >-
+            Work is arriving faster than it is investigated. Check that a worker is up and logging
+            "worker result" lines, look at fabguard_investigation_duration_seconds for slow runs and
+            consider more worker replicas (each claims with SKIP LOCKED).
+
+      - alert: FabGuardDeliveriesNotDraining
+        expr: min_over_time(max(fabguard_deliveries_pending)[30m:1m]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The delivery backlog has not reached zero in 30 minutes"
+          runbook: >-
+            Work is queued but not finishing. Check FabGuardWorkerStalled and the worker logs, the LLM
+            provider (a failing provider shows as failed or dead investigations), and the number of
+            workers. The queue is durable and nothing is lost.

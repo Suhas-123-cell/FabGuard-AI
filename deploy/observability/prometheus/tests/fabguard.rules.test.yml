@@ -1,0 +1,209 @@
+# promtool unit tests for fabguard.rules.yml (`make obs-validate`).
+rule_files:
+  - ../rules/fabguard.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: api down fires after 2 minutes
+    input_series:
+      - series: 'up{job="fabguard-api", instance="api:8000"}'
+        values: "1 1 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FabGuardApiDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: FabGuardApiDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-api, instance: "api:8000"}
+            exp_annotations:
+              summary: "The FabGuard API target is not answering scrapes"
+              runbook: "Check `docker compose ps api` / `kubectl -n fabguard get pods -l app.kubernetes.io/name=fabguard-api` and its logs (JSON lines on stdout). /livez does not touch the database, so a dead target means the process itself is down or unreachable, not a database outage."
+
+  - interval: 1m
+    name: 5xx ratio alert needs both a high ratio and real traffic
+    input_series:
+      # 6 requests/s of which 1/s is a 500: ratio 1/6
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents/{incident_id}", status="200"}'
+        values: "0+300x40"
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents/{incident_id}", status="500"}'
+        values: "0+60x40"
+      # a second, quiet service shape: one failing request on an otherwise idle API
+      - series: 'fabguard_http_requests_total{method="GET", route="/x", status="200"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FabGuardHighServerErrorRate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "More than 5% of API requests are failing with 5xx"
+              runbook: "Find the route: `sum by (route, status) (rate(fabguard_http_requests_total{status=~\"5..\"}[5m]))`, then search the logs for that route (`\"route\":\"...\"`, level ERROR) and use the request_id from a failing response. A 503 mix usually means the database; a 500 mix is a code defect. The rule needs at least 0.05 requests/s so a single failed request on an idle API stays quiet."
+
+  - interval: 1m
+    name: a single 5xx on an idle API stays quiet
+    input_series:
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents/{incident_id}", status="200"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents/{incident_id}", status="500"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FabGuardHighServerErrorRate
+        exp_alerts: []
+
+  - interval: 1m
+    name: p95 latency above one second
+    input_series:
+      # 2 requests/s, all slower than 1s (they land in the 2.5s bucket)
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="POST", route="/v1/events", le="0.5"}'
+        values: "0x40"
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="POST", route="/v1/events", le="1.0"}'
+        values: "0x40"
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="POST", route="/v1/events", le="2.5"}'
+        values: "0+120x40"
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="POST", route="/v1/events", le="+Inf"}'
+        values: "0+120x40"
+      - series: 'fabguard_http_requests_total{method="POST", route="/v1/events", status="201"}'
+        values: "0+120x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FabGuardHighLatencyP95
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "API p95 latency is above 1 second"
+              runbook: "Break it down per route with histogram_quantile over `sum by (le, route)`. Check database load and the API container's CPU throttling and memory. Ingest and approve are synchronous database writes; slow ones point at PostgreSQL."
+
+  - interval: 1m
+    name: failed investigations
+    input_series:
+      - series: 'fabguard_investigations_total{outcome="failed"}'
+        values: "0+1x30"
+      - series: 'fabguard_investigations_total{outcome="ready_for_review"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FabGuardInvestigationsFailing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Investigations are failing (about 3 or more in 10 minutes)"
+              runbook: "`failed` goes back to the queue for a retry; `dead` exhausted its 3 attempts and marked the investigation failed (it fails closed: no unreviewed report is produced). Search the worker logs for \"investigation attempt failed\", which carries the error class. Typical causes are the LLM provider (timeouts, bad key) and the database."
+
+  - interval: 1m
+    name: healthy investigations alone do not alert
+    input_series:
+      - series: 'fabguard_investigations_total{outcome="failed"}'
+        values: "0x30"
+      - series: 'fabguard_investigations_total{outcome="ready_for_review"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FabGuardInvestigationsFailing
+        exp_alerts: []
+
+  - interval: 1m
+    name: backlog growing uses max, so the same gauge on API and worker is not double counted
+    input_series:
+      - series: 'fabguard_deliveries_pending{job="fabguard-api"}'
+        values: "0+1x60"
+      - series: 'fabguard_deliveries_pending{job="fabguard-worker"}'
+        values: "0+1x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: FabGuardDeliveriesBacklogGrowing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The delivery backlog has been growing for 15 minutes"
+              runbook: "Work is arriving faster than it is investigated. Check that a worker is up and logging \"worker result\" lines, look at fabguard_investigation_duration_seconds for slow runs and consider more worker replicas (each claims with SKIP LOCKED)."
+      - eval_time: 45m
+        alertname: FabGuardDeliveriesNotDraining
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The delivery backlog has not reached zero in 30 minutes"
+              runbook: "Work is queued but not finishing. Check FabGuardWorkerStalled and the worker logs, the LLM provider (a failing provider shows as failed or dead investigations), and the number of workers. The queue is durable and nothing is lost."
+
+  - interval: 1m
+    name: a backlog that drains does not alert
+    input_series:
+      - series: 'fabguard_deliveries_pending{job="fabguard-api"}'
+        values: "3 2 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: FabGuardDeliveriesBacklogGrowing
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: FabGuardDeliveriesNotDraining
+        exp_alerts: []
+
+  - interval: 1m
+    name: database unreachable from the API
+    input_series:
+      - series: 'up{job="fabguard-api"}'
+        values: "1x20"
+      # The gauge disappears after minute 2, as it does when the database does not answer. promtool
+      # has no staleness markers, so the 5 minute lookback delays the alert to about minute 10.
+      - series: 'fabguard_deliveries_pending{job="fabguard-api"}'
+        values: "0 0 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: FabGuardDatabaseUnreachableFromApi
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: FabGuardDatabaseUnreachableFromApi
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-api}
+            exp_annotations:
+              summary: "The API is up but cannot report fabguard_deliveries_pending"
+              runbook: "The gauge is computed from the database at scrape time and is left out when the database does not answer within 2 seconds. Same causes as FabGuardReadinessFailing, and it fires even when nothing is calling /readyz."
+
+  - interval: 1m
+    name: readiness failing
+    input_series:
+      - series: 'fabguard_http_requests_total{method="GET", route="/readyz", status="503"}'
+        values: "0+10x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FabGuardReadinessFailing
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "/readyz has been returning 503 for 5 minutes"
+              runbook: "/readyz returns 503 when the event_deliveries table cannot be queried within 3 seconds. Check PostgreSQL (`docker compose ps postgres`, connection limits, disk, failover) and whether migrations ran (`fabguard-init`)."
+
+  - interval: 1m
+    name: worker down
+    input_series:
+      - series: 'up{job="fabguard-worker", instance="worker:9100"}'
+        values: "1 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FabGuardWorkerDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-worker, instance: "worker:9100"}
+            exp_annotations:
+              summary: "The FabGuard worker target is not answering scrapes"
+              runbook: "No worker means no investigations are run and deliveries pile up. Check the worker container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another worker reclaims the delivery."
+
+  - interval: 1m
+    name: worker stalled fires when the poll timestamp stops advancing, not while it advances
+    input_series:
+      # advances for 10 minutes, then freezes at its minute-10 value (600 s after the epoch)
+      - series: 'fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker", instance="worker:9100"}'
+        values: "0+60x10 600x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FabGuardWorkerStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FabGuardWorkerStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-worker}
+            exp_annotations:
+              summary: "The worker has not completed a poll or graph-node step for over 5 minutes"
+              runbook: "The process answers scrapes but its poll loop is not moving (for example after a database restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes without a poll, so the orchestrator should already be restarting it; if it keeps stalling, read the worker logs around the last \"worker result\" line. The queue is durable and nothing is lost."
