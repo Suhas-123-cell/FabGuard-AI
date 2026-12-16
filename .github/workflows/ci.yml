@@ -258,7 +258,7 @@ jobs:
           docker load --input runs/image-slim.tar
       # The script creates its own runs/ and data/ directories and runs the containers as the
       # runner's uid on Linux (FABGUARD_UID/GID), so no chown or chmod is needed. It also starts
-      # Prometheus and Grafana (SMOKE_OBSERVABILITY defaults to 1) and checks both scrape targets.
+      # Prometheus and Grafana (SMOKE_OBSERVABILITY defaults to 1) and checks all four scrape targets.
       - name: scripts/smoke_test.sh
         env:
           FABGUARD_IMAGE: ${{ env.IMAGE }}:${{ env.CI_TAG }}

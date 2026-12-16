@@ -449,16 +449,16 @@ dev listener, SSE-S3 on the state bucket); its LOW/MEDIUM findings are the same 
 ## What was validated
 
 Run from the repository root on macOS (arm64), without AWS credentials, with Terraform 1.17.3,
-TFLint 0.66.0 (aws ruleset 0.50.0), Checkov 3.4.15, Trivy 0.77.0 and actionlint 1.7.12, all from
-Docker images. The latest revision of this directory (the replay task, endpoint-scoped task egress,
-the database secret ordered after the instance) was re-checked with all of them: `make tf-validate`
-(fmt and validate for `bootstrap/` and `envs/dev`), TFLint (no issues), Checkov (441 passed, 0
-failed, 28 skipped), Trivy (no HIGH or CRITICAL findings) and actionlint. The **offline plan** below
-was re-run on this revision. **On GitHub:** the Terraform workflow (`terraform.yml`) ran on commit
-`e6a8fba` (the revision before this one) and all 5 of its jobs succeeded: tflint, init and validate
-for `bootstrap/` and for `envs/dev` (with `-lockfile=readonly` on Linux, so the committed lock files
-work there), `terraform fmt` and Checkov. It has not run on the changes in this revision. Checkov
-runs there from a pinned image.
+TFLint 0.66.0 (aws ruleset 0.50.0), Checkov 3.4.15 and Trivy 0.77.0, all from Docker images. The
+tree at commit `ff78233` (the three database roles, the `roles` container in the migrate task, the
+API's `FORWARDED_ALLOW_IPS`) was checked with: `make tf-validate` (fmt and validate for `bootstrap/`
+and `envs/dev`), TFLint (no issues), Checkov (442 passed, 0 failed, 29 skipped) and Trivy config (0
+HIGH or CRITICAL findings). The **offline plan** below was re-run on that tree. actionlint was not
+re-run for this page. **On GitHub:** the Terraform workflow (`terraform.yml`) ran on `ff78233` (run
+49929249086) and all 5 of its jobs succeeded: tflint, init and validate for `bootstrap/` and for
+`envs/dev` (with `-lockfile=readonly` on Linux, so the committed lock files work there), `terraform
+fmt` and Checkov (442 passed, 0 failed, 29 skipped in that run too). Checkov runs there from a
+pinned image.
 
 ```bash
 cd deploy/terraform
@@ -469,7 +469,7 @@ done
 tflint --init && tflint --recursive                               # no issues
 docker run --rm -v "$PWD:/tf:ro" bridgecrew/checkov:3.4.15 \
   -d /tf --framework terraform --compact --quiet --skip-path .terraform
-                                                                   # 441 passed, 0 failed, 28 skipped
+                                                                   # 442 passed, 0 failed, 29 skipped
 docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --skip-dirs .terraform /tf
                                                                    # 0 findings
 docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
@@ -478,10 +478,11 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
 
 - **Offline plan (this revision).** `terraform plan` on `envs/dev` with a copy of the configuration,
   mock access keys, `skip_*` provider flags, a local stand-in for the one STS call (everything else
-  is planned without contacting AWS) and `availability_zones` set explicitly: 135 resources to add, 0
-  to change or destroy. Variants also plan: `egress_mode=vpc_endpoints` (141), `private_aws_endpoints
-  = true` (144), that with `llm_provider=groq` (146), and an HTTPS certificate with
-  `llm_provider=groq`, Spot worker and alarm e-mail (139). In the rendered plan the default has the
+  is planned without contacting AWS) and `availability_zones` set explicitly: 137 resources to add, 0
+  to change or destroy (on the tree at `ff78233`; the previous revision planned 135). Variants also
+  plan: `egress_mode=vpc_endpoints` (143), `private_aws_endpoints = true` (146), that with
+  `llm_provider=groq` (148), and an HTTPS certificate with `llm_provider=groq`, Spot worker and alarm
+  e-mail (141). In the rendered plan the default has the
   `0.0.0.0/0:443` rule on the api, ui and worker security groups, `vpc_endpoints` and
   `private_aws_endpoints` replace it with the endpoint security group and the S3 prefix list on all
   three, and with `groq` the worker alone gets `0.0.0.0/0:443` back. `egress_mode=vpc_endpoints` with
@@ -493,7 +494,7 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
   hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64 (aws 6.75.0, random 3.9.1).
 - **Application assumptions** checked locally against PostgreSQL 16 + pgvector in Docker: the
-  passwordless URL plus `PGPASSWORD` (above); all five migrations apply (the Compose smoke test runs them against pgvector), including
+  passwordless URL plus `PGPASSWORD` (above); all six migrations apply (the Compose smoke test runs them against pgvector and checks that every file is recorded in `schema_migrations`), including
   `CREATE EXTENSION vector` and the HNSW index; a container started with `--read-only` and `/tmp`
   as a tmpfs can have a volume mounted at `/app/data` although the image has no such directory; the
   AWS CLI v2.44.1 image runs with a read-only root filesystem and `HOME=/tmp`, which is how the

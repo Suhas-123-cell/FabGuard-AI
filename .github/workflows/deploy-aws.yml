@@ -89,9 +89,10 @@ jobs:
           fetch-depth: 0 # the full history, so origin/main is there for the ancestry check
           persist-credentials: false
 
-      # Branch protection guards main, not a tag or a dispatch from another ref: anyone who can push
-      # a v* tag could otherwise deploy an unreviewed commit. Both conditions are checked before the
-      # first AWS call.
+      # Branch protection on main is a repository setting that is not configured yet (see
+      # docs/DEVOPS.md, GitHub settings not configured). Even once it is, it would guard main, not a
+      # tag or a dispatch from another ref: anyone who can push a v* tag could otherwise deploy an
+      # unreviewed commit. Both conditions are checked before the first AWS call.
       - name: Require a commit on main with a successful CI run
         env:
           GH_TOKEN: ${{ github.token }}

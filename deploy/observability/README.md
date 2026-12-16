@@ -118,8 +118,8 @@ webhook receiver; then it starts PostgreSQL again and requires readiness, the pa
 recover and the receiver to be told it resolved. The alert waits 3 minutes (`for: 3m`), so the phase
 adds about 5 minutes. `.github/workflows/chaos.yml` runs the whole thing weekly (Mondays 03:17 UTC)
 and on demand (`workflow_dispatch`); `ci.yml`'s smoke job does not include it. That workflow has been
-added but has not run on GitHub yet; the same script was run locally on this tree (the result is in
-`docs/DEVOPS.md`).
+added but has not run on GitHub yet; the same script was run locally on the current tree and passed
+92 checks (`docs/DEVOPS.md`, Last verified).
 
 ## Not covered
 
@@ -140,6 +140,7 @@ added but has not run on GitHub yet; the same script was run locally on this tre
   Alertmanager, so there alerts are visible in the Prometheus UI only. No ServiceMonitor is shipped.
   On AWS the Terraform `observability` module creates CloudWatch alarms instead; see
   `deploy/terraform/README.md`.
-- The rules have been unit-tested with `promtool`, loaded by a live Prometheus, and one of them
-  (`FabGuardDatabaseUnreachableFromApi`) was exercised by a real outage on Compose (above). The others
-  have not been exercised by a real fault.
+- The rules have been unit-tested with `promtool` and loaded by a live Prometheus. Two of them were
+  exercised by real outages: `FabGuardDatabaseUnreachableFromApi` (the `SMOKE_CHAOS` phase, run on
+  the current tree) and `FabGuardWorkerDown` (a worker stopped on purpose, on an earlier tree). The
+  `Watchdog` fires on every stack. The others have not been exercised by a real fault.

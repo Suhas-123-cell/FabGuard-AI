@@ -102,11 +102,12 @@ groups:
         annotations:
           summary: "Investigations are failing (about 3 or more in 10 minutes)"
           runbook: >-
-            `failed` goes back to the queue for a retry; `dead` exhausted its 3 attempts and marked the
-            investigation failed (it fails closed: no unreviewed report is produced). Search the worker
-            logs for "investigation attempt failed", which carries the error class. Provider and
-            database outages are not counted here: they are released without spending an attempt and
-            show as outcome="infrastructure_error" (see FabGuardInfrastructureErrors).
+            `failed` goes back to the queue for a retry; `dead` exhausted its 3 attempts, or was released
+            50 times by infrastructure errors, and marked the investigation failed (it fails closed: no
+            unreviewed report is produced). Search the worker logs for "investigation attempt failed",
+            which carries the error class. Provider and database outages are not counted here until
+            then: they are released without spending an attempt and show as
+            outcome="infrastructure_error" (see FabGuardInfrastructureErrors).
 
       - alert: FabGuardInfrastructureErrors
         expr: sum(rate(fabguard_investigations_total{outcome="infrastructure_error"}[10m])) > 0
@@ -116,8 +117,10 @@ groups:
           summary: "The worker keeps hitting provider or database errors"
           runbook: >-
             An LLM provider or database connection error does not spend an attempt: the delivery goes
-            back to the queue and is retried (every 15s at most), so nothing is lost but nothing
-            finishes either, and failed/dead stay at zero. After 5 in a row the worker exits and the
+            back to the queue and is retried (every 15s at most), so nothing finishes until the cause
+            clears and failed/dead stay at zero meanwhile. A delivery released 50 times is
+            dead-lettered (no report; the revision and incident fail) and then shows as dead, which
+            FabGuardInvestigationsFailing watches. After 5 in a row the worker exits and the
             orchestrator restarts it. Search the worker logs for "worker result outcome=infrastructure_error"
             and the error class before it: a bad or expired FABGUARD_LLM_API_KEY, an unreachable provider
             (egress, DNS, outage) or an unreachable database. FabGuardReadinessFailing tells the

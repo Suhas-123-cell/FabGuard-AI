@@ -237,11 +237,13 @@ role tokens default to public placeholder values that are for a laptop only (set
 environment or `.env` for anything else). The API refuses to start with a placeholder token
 (`insecure-local-*` or `example-*`) unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, which the
 Compose defaults rely on and a real deployment must never set. Besides PostgreSQL and the four app
-services, Compose runs `db-roles`, a one-shot job that creates the data-only database role
-`fabguard_app` (password `FABGUARD_RUNTIME_DB_PASSWORD`, LOCAL-ONLY default; user
-`FABGUARD_RUNTIME_DB_USER`) before `init` migrates as the owner; the API, worker, UI and monitor
-connect as that role. With `make up-observability` it also runs `alert-sink`, a local webhook that
-receives Alertmanager's notifications:
+services, Compose runs `db-roles`, a one-shot job that creates three data-only database roles after
+`init` has migrated as the owner, each with per-table grants and nothing more: `fabguard_app` for the
+API (the only role that can insert approvals and tickets), `fabguard_worker` for the worker, and
+`fabguard_ui` for the UI and the monitor (the replay command uses the same role). The users and
+LOCAL-ONLY default passwords are `FABGUARD_RUNTIME_DB_USER`/`_PASSWORD`, `FABGUARD_WORKER_DB_USER`/`_PASSWORD`
+and `FABGUARD_UI_DB_USER`/`_PASSWORD`. With `make up-observability` it also runs `alert-sink`, a local
+webhook that receives Alertmanager's notifications:
 
 ```bash
 make up                                 # mkdir -p runs data; docker compose up -d --build
@@ -327,15 +329,18 @@ Every layer there is marked **run**, **validated** (static checks only) or **unr
 [Last verified](docs/DEVOPS.md#last-verified) table names the commands, the commit and the GitHub
 runs behind each claim. In short:
 
-- One digest-pinned image (uid 10001, read-only root) runs every process. `make up`,
+- One Dockerfile with two digest-pinned targets (uid 10001, read-only root): `slim` for the API, the
+  worker and `fabguard-init`, and `runtime` (everything) for the UI and the monitor. Compose runs
+  both; Kubernetes and ECS still run `runtime` for every process. `make up`,
   `make up-observability` (Prometheus, Alertmanager to a local webhook, Grafana) and `make smoke`
   (a throwaway Compose project; synthetic evidence, so it does not test the detector) were run.
-- CI (`ci.yml`: lint, secret scan, tests with PostgreSQL, observability rules, audit, amd64 image,
-  Trivy, smoke test), `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub.
-  `release.yml` and `deploy-aws.yml` have never run, so no release, SBOM or attestation exists.
+- CI (`ci.yml`: lint, secret scan, tests with PostgreSQL, observability rules, audit, both amd64
+  images, Trivy, smoke test), `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub on the
+  latest commit. `release.yml`, `deploy-aws.yml` and the weekly `chaos.yml` have never run on GitHub,
+  so no release, SBOM or attestation exists.
 - Kubernetes: the local overlay ran on kind; the production overlay only renders and validates.
   AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written and statically validated, with
-  an offline plan of 135 resources; **it has never been applied to an AWS account**
+  an offline plan of 137 resources; **it has never been applied to an AWS account**
   ([deploy/terraform/README.md](deploy/terraform/README.md)).
 - The image still carries Debian findings that have no fix yet, nothing pages a person, and there
   are no production traffic or SLO measurements. See DEVOPS.md, "Not here".

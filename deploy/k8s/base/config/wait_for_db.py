@@ -1,7 +1,9 @@
 """Init-container helper: block until PostgreSQL is usable, so pods do not crash-loop on start.
 
 Without --schema it waits for a connection. With --schema it also waits until the `fabguard-init`
-Job has finished, detected by the reference corpus being indexed (that is the Job's last step).
+Job has finished, detected by the reference corpus being indexed (that is the Job's last step) and by
+the newest migration's column being present, so a database that still has an older schema (and an
+old index) is not taken for a migrated one.
 Reads FABGUARD_DATABASE_URL and uses only psycopg, which the application image already ships.
 """
 
@@ -16,6 +18,9 @@ SCHEMA_READY = (
     "SELECT to_regclass('public.event_deliveries') IS NOT NULL"
     " AND to_regclass('public.reference_passages') IS NOT NULL"
     " AND EXISTS (SELECT 1 FROM reference_passages)"
+    # migrations/006_delivery_infrastructure_releases.sql: the worker's queries need this column.
+    " AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.event_deliveries')"
+    " AND attname = 'infrastructure_releases' AND NOT attisdropped)"
 )
 
 

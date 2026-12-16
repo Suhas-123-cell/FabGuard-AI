@@ -135,11 +135,14 @@ not draining remains the alert-side backstop.
   rotating one means editing the Secret, deploying and restarting the Deployments. Upgrading a
   cluster that ran the single shared `fabguard_app` role: the roles Job narrows `fabguard_app` to the
   API's privileges, so the previous worker and UI pods (still logging in as it) fail until
-  `deploy.sh` rolls them a minute later. What was run on this revision: the SQL against PostgreSQL 16
-  in Docker and the Compose smoke test (see `docs/DEVOPS.md`); the kind run of the Jobs, the
-  `deploy.sh` ordering and the `k8s.yml` role checks has not been run since this change (only the
-  manifests were rendered and schema-validated). The production overlay needs the same four logins
-  in its external Secret.
+  `deploy.sh` rolls them a minute later (that upgrade path was not run). What was run on this
+  revision: the SQL against PostgreSQL 16 in Docker and the Compose smoke test (see
+  `docs/DEVOPS.md`); and `k8s.yml` on a GitHub runner at commit `ff78233` (run 49929249059), which
+  ran the `deploy.sh` ordering on kind (`fabguard-init`, then `fabguard-roles`, then the Deployments)
+  and passed its step that checks each Deployment's role (not a superuser, drop, alter and delete
+  refused, approvals and tickets insert-only and API-only). It has not been run by hand on a laptop
+  kind cluster since the three-role change. The production overlay needs the same four logins in its
+  external Secret.
 - `enableServiceLinks: false` on every pod. Otherwise Kubernetes injects `FABGUARD_API_PORT=tcp://...`
   and similar variables for each Service into the `FABGUARD_` prefix the settings classes read.
 - `base/secrets.example.env` holds public placeholders so the local overlay boots. It is not a
@@ -159,7 +162,9 @@ are accepted and do nothing.
 
 - **Start-up ordering.** The migration Job and the worker each run a `wait-for-db` init container
   (`base/config/wait_for_db.py`, psycopg only). The worker waits until the reference corpus is
-  indexed, i.e. until `fabguard-init` finished. The API needs no ordering: `/readyz` keeps it out of
+  indexed and migration 006's column (`event_deliveries.infrastructure_releases`) exists, i.e. until
+  `fabguard-init` finished on this image; a database with an older schema is not taken for ready
+  (checked against a throwaway PostgreSQL: with and without the column, and as a read-only role). The API needs no ordering: `/readyz` keeps it out of
   the Service until the schema exists.
 - **Jobs are immutable.** `kubectl apply` of a changed `fabguard-init` fails with "field is
   immutable", yet the same apply still rolls the Deployments to the new image: new code against a
@@ -199,12 +204,18 @@ Deployments, deletes the previous `fabguard-init` Job, creates it again with the
 for it to complete, does the same for `fabguard-roles` (which needs the tables), and only then applies
 the Deployments and waits for each rollout. If either Job fails the Deployments are not touched
 (checked with a nonexistent image and the single migration Job: the Job never completed, the script
-stopped, the Deployments stayed on the previous image; the two-Job loop was not run on a cluster). `IMAGE=<repo>:<tag>` replaces the
+stopped, the Deployments stayed on the previous image; the two-Job loop's success path ran on kind in CI on `ff78233`, its failure path was not run with two Jobs). `IMAGE=<repo>:<tag>` replaces the
 image of every FabGuard container in the render, which is how CI exercises the upgrade path.
 The old pods keep serving against the migrated schema until they are replaced, so a migration must
-stay backward compatible with the previous release (none of the five current ones drops or renames
+stay backward compatible with the previous release (none of the six current ones drops or renames
 anything; this is a convention, nothing enforces it). Nothing rolls the schema back:
 `kubectl rollout undo` reverts a Deployment, not the database.
+
+**After a database outage.** After five consecutive infrastructure errors the worker exits 1, and the
+kubelet restarts it with crash back-off (10 s doubling to 5 minutes). After a database outage the
+worker can stay in `CrashLoopBackOff` for minutes after PostgreSQL is back; recover at once with
+`kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`. The pod reads Ready until it
+exits, because the probes only track the poll loop.
 
 ## Monitoring example
 
@@ -222,11 +233,16 @@ deploy/k8s/hack/monitoring.sh
 kubectl -n monitoring port-forward svc/prometheus 9090:9090    # Status > Targets, Alerts
 ```
 
-Observed on kind (Kubernetes 1.34, the pinned `prom/prometheus:v3.17.0`): both targets `up` with the
+Observed on kind on an earlier tree (Kubernetes 1.34, the pinned `prom/prometheus:v3.17.0`, when the
+rules file had 11 rules): the api and worker targets `up` with the
 right job labels, all 11 alerting rules loaded healthy and inactive, `up{job="fabguard-api"}` and
 `up{job="fabguard-worker"}` equal to 1; scaling the PostgreSQL StatefulSet to 0 turned
 `FabGuardDatabaseUnreachableFromApi` pending after about 30 s, and scaling it back made it inactive
-again. It was not left running long enough to fire. **Limits:** no Alertmanager (alerts are visible
+again. It was not left running long enough to fire. The rules file has 15 rules now (`Watchdog`,
+`FabGuardMonitoringTargetDown`, `FabGuardTargetMissing` and `FabGuardRestartLoop` were added) and this
+example was not run again with them. `Watchdog` always fires, and there is no Alertmanager here to
+receive it; the example scrapes `prometheus` as well as the api and worker pods, and has no
+`alertmanager` job. **Limits:** no Alertmanager (alerts are visible
 in the Prometheus UI only), no Grafana, no persistent volume (data lives in an `emptyDir`), a single
 replica, and the example is not part of any overlay or of the CI kind job (the manifests are
 schema-checked by `hack/validate.sh`).
