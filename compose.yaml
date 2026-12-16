@@ -1,4 +1,5 @@
-# FabGuard AI local stack: PostgreSQL 16 + pgvector, schema init, API, investigation worker, UI.
+# FabGuard AI local stack: PostgreSQL 16 + pgvector, database roles, schema init, API, investigation
+# worker, UI.
 #
 #   docker compose up -d --build          # everything; works with no configuration
 #   docker compose up -d postgres         # database only, for running the code from a checkout
@@ -9,6 +10,13 @@
 # loads that automatically for ${...} substitution; no service reads it directly). Every variable has
 # a LOCAL-ONLY default below so a fresh clone starts; the defaults are not secrets and must never be
 # used anywhere reachable from a network. Host ports are bound to 127.0.0.1 only.
+#
+# Database access (least privilege): `db-roles` creates the data-only role `fabguard_app` as the
+# owner, `init` migrates as the owner, and the API, worker, UI and monitor connect as `fabguard_app`,
+# which cannot drop or alter a table or an extension. Its password is FABGUARD_RUNTIME_DB_PASSWORD
+# (LOCAL-ONLY default below); changing it takes effect the next time `db-roles` runs, which is every
+# `up`. Known gap: the role can create new objects in schema public, because the worker's LangGraph
+# checkpointer runs CREATE TABLE IF NOT EXISTS at start (see deploy/k8s/base/config/runtime_role.sql).
 #
 # The model is not needed to start the stack. API, worker and init never load it. Only the UI replay
 # view and `fabguard-replay` read runs/<run>/model.joblib (+ .sha256) and data/; when the model is
@@ -33,7 +41,16 @@ x-env-base: &env-base
   # Hash vectors only: the bge extra (fastembed) is not part of the image.
   FABGUARD_EMBEDDER: hash
 
+# Two database identities (least privilege, here for the database as well as for the environment).
+# `fabguard` is the owner and a superuser: it creates the schema and the extension and is used by
+# `db-roles` and `init` only. `fabguard_app` is created by `db-roles` with data access only (see
+# deploy/k8s/base/config/runtime_role.sql: it cannot drop or alter a table or an extension) and is
+# what the API, the worker, the UI and the monitor connect as.
 x-env-db: &env-db
+  FABGUARD_DATABASE_URL: postgresql+psycopg://${FABGUARD_RUNTIME_DB_USER:-fabguard_app}:${FABGUARD_RUNTIME_DB_PASSWORD:-fabguard-app}@postgres:5432/fabguard
+  FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://${FABGUARD_RUNTIME_DB_USER:-fabguard_app}:${FABGUARD_RUNTIME_DB_PASSWORD:-fabguard-app}@postgres:5432/fabguard
+
+x-env-db-owner: &env-db-owner
   FABGUARD_DATABASE_URL: postgresql+psycopg://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
   FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
 
@@ -46,7 +63,11 @@ x-env-llm: &env-llm
   FABGUARD_LLM_API_KEY: ${FABGUARD_LLM_API_KEY:-}
 
 # LOCAL-ONLY defaults. The three tokens must be distinct and at least 16 characters.
+# The API refuses to start with the published placeholder tokens below unless this is true, so the
+# default stack (placeholders, 127.0.0.1 only) sets it. With your own tokens it does nothing; set
+# FABGUARD_ALLOW_INSECURE_DEFAULTS=false to have the API insist on real ones.
 x-env-tokens: &env-tokens
+  FABGUARD_ALLOW_INSECURE_DEFAULTS: ${FABGUARD_ALLOW_INSECURE_DEFAULTS:-true}
   FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
   FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
   FABGUARD_REVIEWER_TOKEN: ${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}
@@ -105,7 +126,40 @@ services:
       resources:
         limits: {cpus: "1.0", memory: 768M, pids: 256}
 
+  # Creates (or refreshes) the data-only role the API, worker, UI and monitor connect as. One-shot,
+  # as the owner, before `init`, so the tables `init` creates carry the grants (default privileges).
+  # It runs psql from the same pgvector image the database uses; the script reads the role name and
+  # password from the environment (\getenv), so neither is on a command line.
+  db-roles:
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/runtime_role.sql"]
+    user: postgres
+    restart: "no"
+    logging: *logging
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    environment:
+      PGHOST: postgres
+      PGUSER: fabguard
+      PGPASSWORD: ${POSTGRES_PASSWORD:-fabguard} # LOCAL-ONLY default
+      PGDATABASE: fabguard
+      FABGUARD_RUNTIME_DB_USER: ${FABGUARD_RUNTIME_DB_USER:-fabguard_app}
+      FABGUARD_RUNTIME_DB_PASSWORD: ${FABGUARD_RUNTIME_DB_PASSWORD:-fabguard-app} # LOCAL-ONLY default
+    volumes:
+      - ./deploy/k8s/base/config/runtime_role.sql:/runtime_role.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M, pids: 64}
+
   # Applies migrations, creates the LangGraph checkpoint tables and indexes the reference corpus.
+  # The only service that connects as the owner.
   init:
     <<: *app
     # The only service with a build section. Every service runs the same image, and several services
@@ -121,10 +175,10 @@ services:
     restart: "no"
     # Migrations and the reference corpus only: database URLs, no tokens, no LLM key.
     environment:
-      <<: [*env-base, *env-db]
+      <<: [*env-base, *env-db-owner]
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
     deploy:
       resources: *limits-small
 
@@ -282,18 +336,45 @@ services:
       timeout: 5s
       retries: 6
       start_period: 10s
+    # service_started, not service_healthy: Prometheus has to come up exactly when the API or the
+    # worker is unhealthy, because that is when its alerts are needed. A target that is down is just
+    # `up == 0`, which FabGuardApiDown and FabGuardWorkerDown fire on.
     depends_on:
       api:
-        condition: service_healthy
+        condition: service_started
       worker:
-        condition: service_healthy
+        condition: service_started
     deploy:
       resources:
         limits: {cpus: "1.0", memory: 512M, pids: 256}
 
-  # Receives the alerts Prometheus fires. The receiver has no notification integration (see
-  # deploy/observability/alertmanager/alertmanager.yml), so alerts are grouped and shown at
-  # 127.0.0.1:9093 but not sent anywhere.
+  # Where Alertmanager delivers notifications in this stack: a webhook receiver that logs each one and
+  # keeps it for the smoke test to read back (scripts/alert_sink.py). It sends nothing anywhere; see
+  # deploy/observability/alertmanager/alertmanager.yml for how to page a real receiver instead. It
+  # runs from the application image (only the Python standard library is used) and publishes no port.
+  alert-sink:
+    <<: *app
+    command: ["python", "/alert_sink.py", "5001"]
+    profiles: ["observability"]
+    volumes:
+      - ./scripts/alert_sink.py:/alert_sink.py:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/healthz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 64M, pids: 64}
+
+  # Receives the alerts Prometheus fires, groups them and delivers them to the webhook above (the
+  # receiver is the local alert-sink, not a notification service: nothing leaves the machine).
+  # Grouped alerts are also shown at 127.0.0.1:9093.
   alertmanager:
     # prom/alertmanager:v0.35.1 (multi-arch index digest)
     image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
@@ -321,6 +402,9 @@ services:
       timeout: 5s
       retries: 6
       start_period: 10s
+    depends_on:
+      alert-sink:
+        condition: service_healthy
     deploy:
       resources:
         limits: {cpus: "0.5", memory: 128M, pids: 128}

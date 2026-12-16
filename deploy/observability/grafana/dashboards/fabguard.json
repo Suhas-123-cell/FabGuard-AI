@@ -27,7 +27,7 @@
       "gridPos": {
         "x": 0,
         "y": 0,
-        "w": 4,
+        "w": 3,
         "h": 4
       },
       "targets": [
@@ -96,9 +96,9 @@
       },
       "description": "Prometheus scrape of the worker /metrics on 9100.",
       "gridPos": {
-        "x": 4,
+        "x": 3,
         "y": 0,
-        "w": 4,
+        "w": 3,
         "h": 4
       },
       "targets": [
@@ -158,18 +158,18 @@
       }
     },
     {
-      "id": 3,
-      "title": "Deliveries pending",
+      "id": 17,
+      "title": "Database reachable from the API",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "fabguard-prometheus"
       },
-      "description": "Claimable investigation work (pending, or leased with an expired lease). The API and the worker report the same database-wide value, so max() is used, never sum().",
+      "description": "1 when the API exports fabguard_deliveries_pending, which it can only read from PostgreSQL. 0 means the series is gone: the database is unreachable from the API (or the API is down). This is the condition FabGuardDatabaseUnreachableFromApi alerts on, and /livez stays 200 while it holds.",
       "gridPos": {
-        "x": 8,
+        "x": 6,
         "y": 0,
-        "w": 4,
+        "w": 3,
         "h": 4
       },
       "targets": [
@@ -178,7 +178,78 @@
             "type": "prometheus",
             "uid": "fabguard-prometheus"
           },
-          "expr": "max(fabguard_deliveries_pending)",
+          "expr": "count(fabguard_deliveries_pending{job=\"fabguard-api\"}) or on() vector(0)",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "UNREACHABLE",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "OK",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 3,
+      "title": "Deliveries pending",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fabguard-prometheus"
+      },
+      "description": "Claimable investigation work (pending, or leased with an expired lease). The API and the worker report the same database-wide value, so max() is used, never sum(). Shows NO DATA in red when the series is missing, which is what a database outage looks like.",
+      "gridPos": {
+        "x": 9,
+        "y": 0,
+        "w": 3,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fabguard-prometheus"
+          },
+          "expr": "max(fabguard_deliveries_pending) or on() vector(-1)",
           "refId": "A",
           "editorMode": "code",
           "range": true
@@ -191,8 +262,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "red",
                 "value": null
+              },
+              {
+                "color": "green",
+                "value": 0
               },
               {
                 "color": "orange",
@@ -201,6 +276,74 @@
               {
                 "color": "red",
                 "value": 50
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "-1": {
+                  "text": "NO DATA",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 18,
+      "title": "/readyz 503s (5m)",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "fabguard-prometheus"
+      },
+      "description": "Rate of /readyz and /health answering 503, which is how the API reports that PostgreSQL is unreachable. Zero when healthy; also zero if nothing probes the API, so read it together with the panel on its left.",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 3,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "fabguard-prometheus"
+          },
+          "expr": "sum(rate(fabguard_http_requests_total{route=~\"/readyz|/health\", status=\"503\"}[5m])) or on() vector(0)",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "mappings": null,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.0001
               }
             ]
           }
@@ -227,9 +370,9 @@
       },
       "description": "Share of API requests that returned 5xx. Empty when there is no traffic.",
       "gridPos": {
-        "x": 12,
+        "x": 15,
         "y": 0,
-        "w": 4,
+        "w": 3,
         "h": 4
       },
       "targets": [
@@ -263,7 +406,8 @@
                 "value": 0.05
               }
             ]
-          }
+          },
+          "noValue": "no traffic"
         },
         "overrides": []
       },
@@ -287,9 +431,9 @@
       },
       "description": "Across all routes.",
       "gridPos": {
-        "x": 16,
+        "x": 18,
         "y": 0,
-        "w": 4,
+        "w": 3,
         "h": 4
       },
       "targets": [
@@ -323,7 +467,8 @@
                 "value": 1
               }
             ]
-          }
+          },
+          "noValue": "no traffic"
         },
         "overrides": []
       },
@@ -347,9 +492,9 @@
       },
       "description": "failed = retried later; dead = retry budget exhausted, investigation marked failed.",
       "gridPos": {
-        "x": 20,
+        "x": 21,
         "y": 0,
-        "w": 4,
+        "w": 3,
         "h": 4
       },
       "targets": [

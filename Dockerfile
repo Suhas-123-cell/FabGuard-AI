@@ -3,6 +3,18 @@
 # One image for every FabGuard process (API, worker, init, Streamlit UI, monitor); the command is
 # chosen per service in compose.yaml / Kubernetes. Digests pin the multi-arch index, so amd64 CI and
 # arm64 laptops resolve the same reviewed bytes. Bump tag and digest together.
+#
+# Why one image, and what that costs. Measured on the built image (`python -c "import fabguard.api"`
+# and the same for fabguard.worker and fabguard.initialize, then looking at sys.modules): the API,
+# the worker and init import none of streamlit, pyarrow, matplotlib, fontTools, scipy, scikit-learn
+# or pandas (the worker and init import numpy; the API not even that). Only the UI, `fabguard-replay`
+# and `fabguard-monitor` do. Those seven packages are about 400 MB of the 718 MB site-packages
+# (pyarrow 130, scipy 86, scikit-learn 43, streamlit 40, pandas 39, matplotlib 31, fontTools 30 MB),
+# so API and worker pods pull and carry the UI and detector stack they never run. A second, slimmer
+# target is possible (`uv sync --no-install-package ...` for those packages, checked by the three
+# imports above) but would mean two images to build, scan, attest, tag and pin in compose, Kubernetes,
+# ECS and the three workflows. It has not been built; one image keeps every deployment on the exact
+# bytes that CI scanned and smoke-tested.
 
 # ghcr.io/astral-sh/uv:0.11.16
 FROM ghcr.io/astral-sh/uv:0.11.16@sha256:440fd6477af86a2f1b38080c539f1672cd22acb1b1a47e321dba5158ab08864d AS uv
@@ -71,14 +83,22 @@ ENV PATH="/opt/venv/bin:$PATH" \
 # 1:1.2.13.dfsg-1+deb12u1 was the first one Trivy flagged as a fixable HIGH, and more have followed).
 # This makes the layer depend on the archive at build time; the digest-pinned base is the
 # reproducible part. Delete the layer once the base digest above is bumped to a rebuild that
-# already contains the fixes.
+# already contains the fixes. Because of it two builds of one commit are not byte-identical, which
+# is why the release workflow scans and runs the exact digest it publishes (release.yml).
+#
+# The base image ships setuid/setgid binaries (su, mount, passwd, chsh, newgrp and others) that
+# nothing here uses. no-new-privileges and cap_drop neutralise them in compose, Kubernetes and ECS,
+# but a plain `docker run` would not, so the bits are cleared in the image itself.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && find / -xdev -type f -perm /6000 -exec chmod a-s {} +
 
-# Fixed uid/gid 10001 with no home and no login shell. The base image's pip is removed: the
-# runtime has no package installer and no build tools. /app/runs is the one directory owned by the
-# service user, for replay artifacts and the model; everything else under /app is root-owned.
+# Fixed uid/gid 10001 with no home and no login shell. The base image's pip is removed, and no
+# compiler is installed. apt and dpkg are still present (they are what the layer above uses), but
+# the container user cannot run them: it is not root, and the setuid bits are cleared. /app/runs is
+# the one directory owned by the service user, for replay artifacts and the model; everything else
+# under /app is root-owned.
 # /app/data is an empty, root-owned mount point: the recordings are never in the image, and
 # Kubernetes and ECS mount them there (read-only) on a read-only root filesystem.
 RUN groupadd --gid 10001 fabguard \

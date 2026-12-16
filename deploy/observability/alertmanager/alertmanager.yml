@@ -1,10 +1,13 @@
 # Alertmanager for the Compose stack (profile "observability"). Prometheus sends every firing alert
-# here; Alertmanager groups and deduplicates them and shows them at http://127.0.0.1:9093.
+# here; Alertmanager groups and deduplicates them, shows them at http://127.0.0.1:9093 and delivers
+# them to the receiver below.
 #
-# The only receiver has no notification integration on purpose: an e-mail, Slack or PagerDuty target
-# needs credentials this repository cannot ship. To page someone, add an integration under
-# `receivers` (for example `slack_configs` with `api_url_file` pointing at a mounted secret) and
-# restart the service. Until then nothing leaves the machine.
+# The receiver is a webhook to `alert-sink`, a small container in the same Compose project that
+# prints each notification to its log and keeps it for scripts/smoke_test.sh to read back. That makes
+# the delivery path real and testable on a laptop, but it notifies nobody: an e-mail, Slack or
+# PagerDuty target needs credentials this repository cannot ship. To page someone, replace
+# `webhook_configs` with an integration (for example `slack_configs` with `api_url_file` pointing at a
+# mounted secret), remove the `alert-sink` service from compose.yaml, and restart Alertmanager.
 route:
   receiver: local
   group_by: [alertname, job]
@@ -14,3 +17,6 @@ route:
 
 receivers:
   - name: local
+    webhook_configs:
+      - url: http://alert-sink:5001/alerts
+        send_resolved: true

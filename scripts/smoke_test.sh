@@ -16,7 +16,12 @@
 #      both scrape targets are up, the alert rules loaded, Prometheus has discovered Alertmanager,
 #      every dashboard query evaluates (the ones fed by the traffic above return series) and Grafana
 #      serves the provisioned datasource and dashboard;
-#   7. always dumps container logs on failure and always tears the project down (volumes included).
+#   7. with SMOKE_CHAOS=1 (needs the observability stack), injects a fault: stops PostgreSQL and checks
+#      that /readyz turns 503 while /livez stays 200, that the dashboard's database panels go red,
+#      that FabGuardDatabaseUnreachableFromApi goes pending, then firing, then reaches Alertmanager
+#      and the webhook receiver, and finally that restarting PostgreSQL restores readiness and
+#      resolves the alert. The alert's `for:` window is 3 minutes, so this adds about 6 minutes;
+#   8. always dumps container logs on failure and always tears the project down (volumes included).
 #
 # What is NOT covered, and why: there is no trained model or UORED dataset in CI or in a fresh
 # clone (both are gitignored), so the detector itself is not exercised. The evidence artifact is a
@@ -35,6 +40,8 @@
 #   SMOKE_PROJECT   Compose project name (default fabguard-smoke); never touch another project.
 #   SMOKE_BUILD     1 (default) builds the image; 0 uses FABGUARD_IMAGE as already loaded.
 #   SMOKE_OBSERVABILITY  1 (default) also starts and checks Prometheus and Grafana; 0 skips them.
+#   SMOKE_CHAOS     1 adds the fault-injection phase above (default 0; needs SMOKE_OBSERVABILITY=1).
+#   SMOKE_CHAOS_TIMEOUT  seconds to wait for each step of that phase (default 420).
 #   SMOKE_KEEP      1 leaves the stack running afterwards (debugging only).
 #   SMOKE_TIMEOUT   seconds to wait for each readiness/worker step (default 180).
 #   FABGUARD_IMAGE  image to run (default from compose.yaml).
@@ -45,6 +52,8 @@ PROJECT="${SMOKE_PROJECT:-fabguard-smoke}"
 BUILD="${SMOKE_BUILD:-1}"
 KEEP="${SMOKE_KEEP:-0}"
 OBSERVABILITY="${SMOKE_OBSERVABILITY:-1}"
+CHAOS="${SMOKE_CHAOS:-0}"
+CHAOS_TIMEOUT="${SMOKE_CHAOS_TIMEOUT:-420}"
 TIMEOUT="${SMOKE_TIMEOUT:-180}"
 WORKER_METRICS_PORT="${SMOKE_WORKER_METRICS_PORT:-9100}"
 EXPECTED_UID=10001
@@ -116,6 +125,7 @@ configure_environment() {
   FABGUARD_ANALYST_TOKEN="smoke-analyst-$(openssl rand -hex 16)"
   FABGUARD_REVIEWER_TOKEN="smoke-reviewer-$(openssl rand -hex 16)"
   POSTGRES_PASSWORD="$(openssl rand -hex 16)"
+  FABGUARD_RUNTIME_DB_PASSWORD="$(openssl rand -hex 16)"
   FABGUARD_LLM_PROVIDER=offline
   FABGUARD_LLM_API_KEY=""
   FABGUARD_API_PORT="${FABGUARD_API_PORT:-8000}"
@@ -140,6 +150,7 @@ configure_environment() {
     export FABGUARD_UID FABGUARD_GID
   fi
   export FABGUARD_PRODUCER_TOKEN FABGUARD_ANALYST_TOKEN FABGUARD_REVIEWER_TOKEN POSTGRES_PASSWORD \
+    FABGUARD_RUNTIME_DB_PASSWORD \
     FABGUARD_LLM_PROVIDER FABGUARD_LLM_API_KEY FABGUARD_API_PORT FABGUARD_UI_PORT \
     FABGUARD_POSTGRES_PORT FABGUARD_PROMETHEUS_PORT FABGUARD_ALERTMANAGER_PORT FABGUARD_GRAFANA_PORT \
     FABGUARD_GRAFANA_ADMIN_PASSWORD FABGUARD_RUNS_DIR FABGUARD_DATA_DIR
@@ -388,7 +399,7 @@ check_metrics() {
   expect_body_contains 'route="/v1/incidents/\{incident_id\}' "HTTP series use the route template"
   local secret
   for secret in "$FABGUARD_PRODUCER_TOKEN" "$FABGUARD_ANALYST_TOKEN" "$FABGUARD_REVIEWER_TOKEN" \
-    "$POSTGRES_PASSWORD" "$INCIDENT_ID"; do
+    "$POSTGRES_PASSWORD" "$FABGUARD_RUNTIME_DB_PASSWORD" "$INCIDENT_ID"; do
     if grep -qF -- "$secret" "$SMOKE_DIR/body"; then
       die "/metrics leaks a token, the database password or a raw incident id"
     fi
@@ -418,7 +429,7 @@ prometheus_sees_alertmanager() {
 }
 
 # Panels whose series exist once the event -> investigation -> approval path above has run.
-DASHBOARD_PANELS_WITH_DATA='^(API target up|Worker target up|Request rate by route|Requests by status|Events ingested by result|Approvals by result|Investigations by outcome|Deliveries pending|Seconds since the worker last polled)$'
+DASHBOARD_PANELS_WITH_DATA='^(API target up|Worker target up|Database reachable from the API|Request rate by route|Requests by status|Events ingested by result|Approvals by result|Investigations by outcome|Deliveries pending|Seconds since the worker last polled)$'
 
 dashboard_queries_return_series() {
   # Evaluates every dashboard query against Prometheus. Every query must succeed; those listed in
@@ -447,6 +458,71 @@ prometheus_rules_are_healthy() {
   jq -e '[.data.groups[].rules[] | select(.health != "ok")] | length == 0' "$SMOKE_DIR/rules.json" >/dev/null
 }
 
+all_alerts_inactive() {
+  curl -fsS --max-time 10 "$PROM/api/v1/rules" -o "$SMOKE_DIR/rules.json" || return 1
+  jq -e '[.data.groups[].rules[] | select(.type == "alerting" and .state != "inactive")] | length == 0' \
+    "$SMOKE_DIR/rules.json" >/dev/null || {
+    jq -c '[.data.groups[].rules[] | select(.type == "alerting" and .state != "inactive") | {name, state}]' \
+      "$SMOKE_DIR/rules.json" >&2
+    return 1
+  }
+}
+
+# prom_value EXPR: the first sample's value of an instant query, empty when there is none.
+prom_value() {
+  curl -fsS --max-time 10 --get --data-urlencode "query=$1" "$PROM/api/v1/query" \
+    | jq -r '.data.result[0].value[1] // empty'
+}
+
+# dashboard_expr TITLE: the query of the first target of the panel with that title.
+dashboard_expr() {
+  jq -r --arg title "$1" '.panels[] | select(.title == $title) | .targets[0].expr' \
+    "$ROOT/deploy/observability/grafana/dashboards/fabguard.json"
+}
+
+# dashboard_panel_equals TITLE VALUE: the panel's query currently evaluates to VALUE.
+dashboard_panel_equals() {
+  local expr value
+  expr="$(dashboard_expr "$1")"
+  [[ -n "$expr" ]] || die "no dashboard panel titled '$1'"
+  value="$(prom_value "$expr")"
+  [[ "$value" = "$2" ]]
+}
+
+alert_state() {
+  curl -fsS --max-time 10 "$PROM/api/v1/rules" \
+    | jq -r --arg name "$1" '[.data.groups[].rules[] | select(.name == $name)][0].state // empty'
+}
+
+alert_state_is() { [[ "$(alert_state "$1")" = "$2" ]]; }
+alert_is_pending_or_firing() { [[ "$(alert_state "$1")" = "pending" || "$(alert_state "$1")" = "firing" ]]; }
+
+# sink_received ALERTNAME STATUS: the webhook receiver has been sent that alert with that status.
+sink_received() {
+  compose exec -T alert-sink python -c \
+    "import sys, urllib.request; sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:5001/received', timeout=5).read().decode())" \
+    | jq -e --arg name "$1" --arg status "$2" \
+      '[.[].alerts[] | select(.labels.alertname == $name and .status == $status)] | length > 0'
+}
+
+alertmanager_has_alert() {
+  curl -fsS --max-time 10 "$ALERTMANAGER/api/v2/alerts" \
+    | jq -e --arg name "$1" '[.[] | select(.labels.alertname == $name)] | length > 0'
+}
+
+# The leg after Prometheus: hand Alertmanager an alert directly and see the webhook receiver get it.
+# (The leg before it, a real rule firing, is what SMOKE_CHAOS=1 observes.)
+check_alert_delivery() {
+  local body
+  body="$(jq -n '[{labels: {alertname: "SmokeTestSyntheticAlert", severity: "info", job: "smoke"},
+    annotations: {summary: "scripts/smoke_test.sh checking the notification path"},
+    startsAt: (now | todate), endsAt: (now + 120 | todate)}]')"
+  curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' -d "$body" \
+    "$ALERTMANAGER/api/v2/alerts" >/dev/null || die "Alertmanager rejected the synthetic alert"
+  wait_for "Alertmanager delivered a synthetic alert to the webhook receiver" \
+    sink_received SmokeTestSyntheticAlert firing
+}
+
 check_observability() {
   log "Prometheus and Grafana"
   wait_for "Prometheus is ready" curl -fsS --max-time 5 "$PROM/-/ready"
@@ -458,10 +534,14 @@ check_observability() {
     die "rules not loaded and healthy after ${TIMEOUT}s; not ok: $(jq -c '[.data.groups[].rules[]? | select(.health != "ok") | .name]' "$SMOKE_DIR/rules.json" 2>/dev/null || echo unreadable); alerting rules loaded: $(jq '[.data.groups[].rules[]? | select(.type == "alerting")] | length' "$SMOKE_DIR/rules.json" 2>/dev/null || echo unknown)"
   fi
   pass "all alert rules loaded and evaluate without errors"
-  jq -e '[.data.groups[].rules[] | select(.type == "alerting" and .state == "firing")] | length == 0' \
-    "$SMOKE_DIR/rules.json" >/dev/null \
-    || die "an alert is firing on a healthy stack: $(jq -c '[.data.groups[].rules[] | select(.state == "firing") | .name]' "$SMOKE_DIR/rules.json")"
-  pass "no alert is firing on the healthy stack"
+  # Not "nothing is firing": every alert waits 2 minutes or more (`for:`), longer than this script
+  # has been running, so that could never fail. What can fail is a rule whose condition is already
+  # true on a healthy stack, which shows as pending long before it would fire.
+  wait_for "no alert condition is true (every alert inactive) on the healthy stack" \
+    all_alerts_inactive
+  wait_for "the dashboard says the database is reachable from the API" \
+    dashboard_panel_equals "Database reachable from the API" 1
+  check_alert_delivery
   wait_for "every dashboard query evaluates and the traffic-fed panels have series" \
     dashboard_queries_return_series
   wait_for "Grafana is healthy" curl -fsS --max-time 5 "$GRAFANA/api/health"
@@ -508,6 +588,79 @@ check_least_privilege() {
   pass "api has no LLM API key"
   [[ -n "$(env_value api FABGUARD_REVIEWER_TOKEN)" ]] || die "api lost the reviewer token"
   pass "api still has all three role tokens"
+  check_database_privileges
+}
+
+# The API, worker and UI connect as the data-only role, never as the owner/superuser that runs
+# migrations (compose.yaml, deploy/k8s/base/config/runtime_role.sql).
+check_database_privileges() {
+  local service url
+  for service in api worker ui; do
+    url="$(env_value "$service" FABGUARD_DATABASE_URL)"
+    [[ "$url" == *"://fabguard_app:"* ]] || die "$service does not connect as the runtime role fabguard_app"
+    [[ "$url" != *"$POSTGRES_PASSWORD"* ]] || die "$service holds the database owner's password"
+  done
+  pass "api, worker and ui connect as the runtime role, not the owner"
+  [[ "$(psql_as_owner "select rolsuper or rolcreaterole or rolcreatedb from pg_roles where rolname = 'fabguard_app'")" = "f" ]] \
+    || die "the runtime role is a superuser or can create roles or databases"
+  pass "the runtime role is not a superuser and cannot create roles or databases"
+  local statement
+  for statement in "drop table incidents" "alter table incidents add column smoke_probe int" \
+    "drop extension vector" "truncate incidents" "delete from reports"; do
+    if psql_as_runtime "$statement" >/dev/null 2>&1; then
+      die "the runtime role was allowed to run: $statement"
+    fi
+  done
+  pass "the runtime role cannot drop or alter a table, drop an extension, truncate or delete"
+  [[ "$(psql_as_runtime "select count(*) from incidents")" =~ ^[0-9]+$ ]] \
+    || die "the runtime role cannot read the incidents table"
+  pass "the runtime role can read the application tables"
+}
+
+# psql_as_owner SQL: through the local socket of the postgres container (trust authentication).
+psql_as_owner() {
+  compose exec -T postgres psql -U fabguard -d fabguard -Atc "$1" | tr -d '\r'
+}
+
+# psql_as_runtime SQL: over TCP with the runtime role's password, like the application does.
+psql_as_runtime() {
+  compose exec -T -e PGPASSWORD="$FABGUARD_RUNTIME_DB_PASSWORD" postgres \
+    psql -h 127.0.0.1 -U fabguard_app -d fabguard -v ON_ERROR_STOP=1 -Atc "$1" | tr -d '\r'
+}
+
+api_readyz_is_503() {
+  [[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$API/readyz")" = "503" ]]
+}
+
+# Stops PostgreSQL and checks that the failure is visible everywhere an operator would look, then
+# brings it back. Opt-in (SMOKE_CHAOS=1) because the alert's `for:` window makes it slow.
+check_chaos() {
+  log "fault injection: PostgreSQL stopped (waits up to ${CHAOS_TIMEOUT}s per step)"
+  local alert=FabGuardDatabaseUnreachableFromApi saved_timeout=$TIMEOUT
+  TIMEOUT=$CHAOS_TIMEOUT
+  compose stop --timeout 10 postgres >/dev/null
+  pass "PostgreSQL stopped"
+  wait_for "API /readyz answers 503 while the database is down" api_readyz_is_503
+  request GET "$API/livez"
+  expect_status 200 "GET /livez stays 200 (a database outage must not restart a healthy API)"
+  wait_for "dashboard: 'Database reachable from the API' reads 0" \
+    dashboard_panel_equals "Database reachable from the API" 0
+  wait_for "dashboard: 'Deliveries pending' reads the NO DATA sentinel (-1), not a silent gap" \
+    dashboard_panel_equals "Deliveries pending" -1
+  wait_for "$alert is pending or firing in Prometheus" alert_is_pending_or_firing "$alert"
+  wait_for "$alert is firing in Prometheus" alert_state_is "$alert" firing
+  wait_for "Alertmanager lists $alert" alertmanager_has_alert "$alert"
+  wait_for "the webhook receiver was notified of $alert" sink_received "$alert" firing
+
+  compose start postgres >/dev/null
+  pass "PostgreSQL started again"
+  wait_for "API /readyz is ready again" api_is_ready
+  wait_for "dashboard: 'Database reachable from the API' reads 1 again" \
+    dashboard_panel_equals "Database reachable from the API" 1
+  wait_for "$alert resolves in Prometheus" alert_state_is "$alert" inactive
+  wait_for "the webhook receiver was told $alert resolved" sink_received "$alert" resolved
+  wait_for "the worker is alive again" worker_livez_is_alive
+  TIMEOUT=$saved_timeout
 }
 
 worker_livez_is_alive() {
@@ -525,6 +678,7 @@ main() {
   cd "$ROOT"
   require_tools
   configure_environment
+  [[ "$CHAOS" != "1" || "$OBSERVABILITY" = "1" ]] || die "SMOKE_CHAOS=1 needs SMOKE_OBSERVABILITY=1"
   trap cleanup EXIT
   require_free_ports
   start_stack
@@ -539,6 +693,9 @@ main() {
   check_least_privilege
   if [[ "$OBSERVABILITY" = "1" ]]; then
     check_observability
+  fi
+  if [[ "$CHAOS" = "1" ]]; then
+    check_chaos
   fi
   printf '\nSMOKE TEST PASSED (%s checks)\n' "$CHECKS"
 }

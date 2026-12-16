@@ -6,7 +6,7 @@ Prometheus, Alertmanager and Grafana for the Docker Compose stack. The metrics c
 ```bash
 make up-observability          # the stack plus Prometheus and Grafana (profile "observability")
 open http://127.0.0.1:9090     # Prometheus: Status > Targets, Alerts
-open http://127.0.0.1:9093     # Alertmanager: the alerts Prometheus has sent it
+open http://127.0.0.1:9093     # Alertmanager: the alerts Prometheus has sent it (delivered to the alert-sink webhook)
 open http://127.0.0.1:3000     # Grafana: user admin, dashboard "FabGuard overview"
 make down
 ```
@@ -64,8 +64,11 @@ orchestrator restart it.
 ## Dashboard
 
 `grafana/dashboards/fabguard.json` (provisioned read-only, uid `fabguard-overview`): target status,
-pending deliveries, 5xx ratio, p95 latency (both without the probe routes), failing or erroring
-investigations (`failed`, `dead` and `infrastructure_error`), request rate by route and status,
+**database reachable from the API** (0 and red when the pending gauge is gone, which is what a
+database outage looks like while the API target stays up and `/livez` stays 200), pending deliveries
+(shows `NO DATA` in red rather than an empty panel when the gauge is missing), the `/readyz` 503
+rate, 5xx ratio, p95 latency (both without the probe routes, and reading "no traffic" on an idle API),
+failing or erroring investigations (`failed`, `dead` and `infrastructure_error`), request rate by route and status,
 latency percentiles, p95 by route, events ingested, approvals, investigations by outcome,
 investigation duration, the backlog over time and the seconds since the worker last polled.
 
@@ -84,24 +87,39 @@ make obs-validate
   or alert rule queries a metric or label the code does not export, or an alert has no runbook.
 
 `scripts/smoke_test.sh` (`make smoke`) goes further against a live stack: both targets must be up,
-all rules must load and evaluate without error, Prometheus must have discovered Alertmanager, none
-may be firing on a healthy stack, every
+all rules must load and evaluate without error, Prometheus must have discovered Alertmanager, no
+alert condition may be true (every alert `inactive`) on a healthy stack, the dashboard must say the
+database is reachable, an alert handed to Alertmanager must arrive at the webhook receiver, every
 dashboard query must evaluate (the traffic-fed ones must return series), and Grafana must serve the
 provisioned dashboard and a healthy Prometheus datasource.
+
+`SMOKE_CHAOS=1 make smoke` also injects a fault: it stops PostgreSQL, requires `/readyz` to answer
+503 while `/livez` stays 200, the two database panels to read their failure values, and
+`FabGuardDatabaseUnreachableFromApi` to go pending, then firing, appear in Alertmanager and reach the
+webhook receiver; then it starts PostgreSQL again and requires readiness, the panels and the alert to
+recover and the receiver to be told it resolved. The alert waits 3 minutes (`for: 3m`), so the phase
+adds about 5 minutes. It was run once end to end on the Compose stack (88 checks passed, 5 minutes).
+It is not part of CI.
 
 ## Not covered
 
 - Alertmanager runs (`alertmanager/alertmanager.yml`, profile `observability`) and Prometheus is
-  configured to send it every firing alert; `make smoke` checks that Prometheus has discovered it.
-  Its only receiver has no notification integration, so alerts are grouped and shown at
-  `127.0.0.1:9093` but nothing leaves the machine. Paging someone means adding an e-mail, Slack or
-  PagerDuty integration, which needs credentials this repository cannot ship. No alert has been
-  observed travelling from Prometheus to Alertmanager end to end; only the wiring is checked.
+  configured to send it every firing alert. Its only receiver is a webhook to `alert-sink`
+  (`scripts/alert_sink.py`), a container in the same Compose project that logs each notification and
+  keeps it for the smoke test, so the delivery path runs on a laptop and is checked
+  (`make smoke` hands Alertmanager a synthetic alert and reads it back at the sink; `SMOKE_CHAOS=1`
+  follows a real rule from Prometheus through Alertmanager to the sink). Nothing leaves the machine:
+  paging someone means replacing the webhook with an e-mail, Slack or PagerDuty integration, which
+  needs credentials this repository cannot ship.
 - No log aggregation. Containers write one JSON object per line to stdout (`FABGUARD_LOG_FORMAT=json`),
   with `request_id` on request logs, ready for whatever collector the platform provides.
-- This Prometheus config uses Compose service names. The Kubernetes manifests expose the same ports
-  and a NetworkPolicy admits a Prometheus in a `monitoring` namespace, but no scrape config or
-  ServiceMonitor for it is shipped. On AWS the Terraform `observability` module creates CloudWatch
-  alarms instead; see `deploy/terraform/README.md`.
-- The rules have been unit-tested with `promtool` and loaded by a live Prometheus. They have not
-  been exercised by a real outage.
+- This Prometheus config uses Compose service names. For Kubernetes,
+  `deploy/k8s/examples/monitoring` is an example Prometheus that discovers the api and worker pods,
+  relabels them to `job="fabguard-api"` and `job="fabguard-worker"` and loads the same rules file
+  (`deploy/k8s/hack/monitoring.sh`; see `deploy/k8s/README.md` for what was observed). It has no
+  Alertmanager, so there alerts are visible in the Prometheus UI only. No ServiceMonitor is shipped.
+  On AWS the Terraform `observability` module creates CloudWatch alarms instead; see
+  `deploy/terraform/README.md`.
+- The rules have been unit-tested with `promtool`, loaded by a live Prometheus, and one of them
+  (`FabGuardDatabaseUnreachableFromApi`) was exercised by a real outage on Compose (above). The others
+  have not been exercised by a real fault.
