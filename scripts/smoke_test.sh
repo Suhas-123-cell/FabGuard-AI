@@ -10,10 +10,13 @@
 #   4. drives one real path through the deployed processes: ingest an event over HTTP, let the
 #      worker investigate it, read the report back with the reviewer token, approve it, and
 #      replay the same requests to confirm idempotency; role boundaries are checked on the way;
-#   5. unless SMOKE_OBSERVABILITY=0, also starts Prometheus and Grafana and checks that both scrape
-#      targets are up, the alert rules loaded, every dashboard query evaluates (the ones fed by the
-#      traffic above return series) and Grafana serves the provisioned datasource and dashboard;
-#   6. always dumps container logs on failure and always tears the project down (volumes included).
+#   5. checks that each process received only the credentials it needs (the worker no role token,
+#      the UI no reviewer token and no LLM key, init no token at all);
+#   6. unless SMOKE_OBSERVABILITY=0, also starts Prometheus, Alertmanager and Grafana and checks that
+#      both scrape targets are up, the alert rules loaded, Prometheus has discovered Alertmanager,
+#      every dashboard query evaluates (the ones fed by the traffic above return series) and Grafana
+#      serves the provisioned datasource and dashboard;
+#   7. always dumps container logs on failure and always tears the project down (volumes included).
 #
 # What is NOT covered, and why: there is no trained model or UORED dataset in CI or in a fresh
 # clone (both are gitignored), so the detector itself is not exercised. The evidence artifact is a
@@ -25,8 +28,8 @@
 #
 # Requirements: docker with the compose plugin, curl, jq, openssl; bash 3.2+ (macOS) or newer.
 # Host ports 8000, 8501 and 5432 must be free (override with FABGUARD_API_PORT,
-# FABGUARD_UI_PORT, FABGUARD_POSTGRES_PORT), plus 9090 and 3000 for the observability step
-# (FABGUARD_PROMETHEUS_PORT, FABGUARD_GRAFANA_PORT).
+# FABGUARD_UI_PORT, FABGUARD_POSTGRES_PORT), plus 9090, 9093 and 3000 for the observability step
+# (FABGUARD_PROMETHEUS_PORT, FABGUARD_ALERTMANAGER_PORT, FABGUARD_GRAFANA_PORT).
 #
 # Environment knobs:
 #   SMOKE_PROJECT   Compose project name (default fabguard-smoke); never touch another project.
@@ -99,9 +102,9 @@ port_in_use() {
 require_free_ports() {
   local port
   for port in "$FABGUARD_API_PORT" "$FABGUARD_UI_PORT" "$FABGUARD_POSTGRES_PORT" \
-    "$FABGUARD_PROMETHEUS_PORT" "$FABGUARD_GRAFANA_PORT"; do
+    "$FABGUARD_PROMETHEUS_PORT" "$FABGUARD_ALERTMANAGER_PORT" "$FABGUARD_GRAFANA_PORT"; do
     if port_in_use "$port"; then
-      die "host port $port is already in use; stop that process or override FABGUARD_API_PORT / FABGUARD_UI_PORT / FABGUARD_POSTGRES_PORT / FABGUARD_PROMETHEUS_PORT / FABGUARD_GRAFANA_PORT"
+      die "host port $port is already in use; stop that process or override FABGUARD_API_PORT / FABGUARD_UI_PORT / FABGUARD_POSTGRES_PORT / FABGUARD_PROMETHEUS_PORT / FABGUARD_ALERTMANAGER_PORT / FABGUARD_GRAFANA_PORT"
     fi
   done
 }
@@ -119,6 +122,7 @@ configure_environment() {
   FABGUARD_UI_PORT="${FABGUARD_UI_PORT:-8501}"
   FABGUARD_POSTGRES_PORT="${FABGUARD_POSTGRES_PORT:-5432}"
   FABGUARD_PROMETHEUS_PORT="${FABGUARD_PROMETHEUS_PORT:-9090}"
+  FABGUARD_ALERTMANAGER_PORT="${FABGUARD_ALERTMANAGER_PORT:-9093}"
   FABGUARD_GRAFANA_PORT="${FABGUARD_GRAFANA_PORT:-3000}"
   FABGUARD_GRAFANA_ADMIN_PASSWORD="smoke-grafana-$(openssl rand -hex 16)"
   # Bind mounts live under a disposable directory inside the repo (Colima and Docker Desktop
@@ -137,7 +141,7 @@ configure_environment() {
   fi
   export FABGUARD_PRODUCER_TOKEN FABGUARD_ANALYST_TOKEN FABGUARD_REVIEWER_TOKEN POSTGRES_PASSWORD \
     FABGUARD_LLM_PROVIDER FABGUARD_LLM_API_KEY FABGUARD_API_PORT FABGUARD_UI_PORT \
-    FABGUARD_POSTGRES_PORT FABGUARD_PROMETHEUS_PORT FABGUARD_GRAFANA_PORT \
+    FABGUARD_POSTGRES_PORT FABGUARD_PROMETHEUS_PORT FABGUARD_ALERTMANAGER_PORT FABGUARD_GRAFANA_PORT \
     FABGUARD_GRAFANA_ADMIN_PASSWORD FABGUARD_RUNS_DIR FABGUARD_DATA_DIR
   if [[ "$OBSERVABILITY" = "1" ]]; then
     # COMPOSE_PROFILES applies to every compose call, so `down` also removes Prometheus and Grafana.
@@ -146,6 +150,7 @@ configure_environment() {
   API="http://127.0.0.1:${FABGUARD_API_PORT}"
   UI="http://127.0.0.1:${FABGUARD_UI_PORT}"
   PROM="http://127.0.0.1:${FABGUARD_PROMETHEUS_PORT}"
+  ALERTMANAGER="http://127.0.0.1:${FABGUARD_ALERTMANAGER_PORT}"
   GRAFANA="http://127.0.0.1:${FABGUARD_GRAFANA_PORT}"
 }
 
@@ -208,7 +213,7 @@ start_stack() {
   local build_flag="--build"
   [[ "$BUILD" = "1" ]] || build_flag="--no-build"
   local services="api worker ui"
-  [[ "$OBSERVABILITY" = "1" ]] && services="$services prometheus grafana"
+  [[ "$OBSERVABILITY" = "1" ]] && services="$services prometheus alertmanager grafana"
   # shellcheck disable=SC2086 # the service list is deliberately word-split
   compose up -d "$build_flag" $services
 }
@@ -395,6 +400,11 @@ prometheus_targets_up() {
     | jq -e '[.data.activeTargets[] | select(.health == "up") | .labels.job] | (index("fabguard-api") != null and index("fabguard-worker") != null)'
 }
 
+prometheus_sees_alertmanager() {
+  curl -fsS --max-time 5 "$PROM/api/v1/alertmanagers" \
+    | jq -e '(.data.activeAlertmanagers | length) >= 1'
+}
+
 # Panels whose series exist once the event -> investigation -> approval path above has run.
 DASHBOARD_PANELS_WITH_DATA='^(API target up|Worker target up|Request rate by route|Requests by status|Events ingested by result|Approvals by result|Investigations by outcome|Deliveries pending|Seconds since the worker last polled)$'
 
@@ -420,6 +430,8 @@ check_observability() {
   log "Prometheus and Grafana"
   wait_for "Prometheus is ready" curl -fsS --max-time 5 "$PROM/-/ready"
   wait_for "Prometheus scrapes the API and the worker (both targets up)" prometheus_targets_up
+  wait_for "Alertmanager is ready" curl -fsS --max-time 5 "$ALERTMANAGER/-/ready"
+  wait_for "Prometheus has discovered Alertmanager" prometheus_sees_alertmanager
   curl -fsS --max-time 10 "$PROM/api/v1/rules" -o "$SMOKE_DIR/rules.json" || die "could not read /api/v1/rules"
   jq -e '[.data.groups[].rules[] | select(.type == "alerting")] | length >= 10' "$SMOKE_DIR/rules.json" >/dev/null \
     || die "fewer than 10 alerting rules loaded"
@@ -444,6 +456,38 @@ check_observability() {
   jq -e '.status == "OK"' "$SMOKE_DIR/datasource.json" >/dev/null \
     || die "Grafana cannot reach Prometheus: $(head -c 300 "$SMOKE_DIR/datasource.json")"
   pass "Grafana's Prometheus datasource is healthy"
+}
+
+# env_names SERVICE: the FABGUARD_* variable names set in that container (never the values).
+env_names() {
+  compose exec -T "$1" env | sed -n 's/^\(FABGUARD_[A-Z_]*\)=.*/\1/p'
+}
+
+# env_value SERVICE NAME: the value of one variable, or the empty string.
+env_value() {
+  compose exec -T "$1" printenv "$2" 2>/dev/null | tr -d '\r' || true
+}
+
+check_least_privilege() {
+  log "each process holds only the credentials it needs"
+  local names
+  names="$(env_names worker)"
+  grep -Eq '^FABGUARD_(PRODUCER|ANALYST|REVIEWER)_TOKEN$' <<<"$names" && die "worker holds a role token"
+  pass "worker has no role token"
+  grep -q '^FABGUARD_DATABASE_URL$' <<<"$names" || die "worker lost its database URL"
+  pass "worker still has its database URL"
+  names="$(env_names ui)"
+  [[ -z "$(env_value ui FABGUARD_REVIEWER_TOKEN)" ]] || die "ui holds the reviewer token"
+  pass "ui has no reviewer token (approval is not enabled in the UI)"
+  grep -q '^FABGUARD_LLM_API_KEY$' <<<"$names" && die "ui holds the LLM API key"
+  pass "ui has no LLM API key"
+  grep -q '^FABGUARD_PRODUCER_TOKEN$' <<<"$names" || die "ui lost the producer token it replays with"
+  pass "ui still has the producer token"
+  names="$(env_names api)"
+  grep -q '^FABGUARD_LLM_API_KEY$' <<<"$names" && die "api holds the LLM API key"
+  pass "api has no LLM API key"
+  [[ -n "$(env_value api FABGUARD_REVIEWER_TOKEN)" ]] || die "api lost the reviewer token"
+  pass "api still has all three role tokens"
 }
 
 worker_livez_is_alive() {
@@ -472,6 +516,7 @@ main() {
   check_event_to_ticket
   check_metrics
   check_ui
+  check_least_privilege
   if [[ "$OBSERVABILITY" = "1" ]]; then
     check_observability
   fi

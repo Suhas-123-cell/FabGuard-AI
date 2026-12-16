@@ -32,6 +32,7 @@ endif
 COV_MIN       ?= 73
 PG_PORT       ?= 55432
 TF_DIR        ?= deploy/terraform
+OVERLAY       ?= overlays/local
 SCAN_TAR      ?=
 SCAN_FORMAT   ?= table
 SCAN_OUTPUT   ?=
@@ -43,7 +44,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
 .PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker secrets format test test-cov \
-	test-pg audit build up up-observability down smoke scan k8s-validate tf-validate obs-validate
+	test-pg audit build up up-observability down smoke scan k8s-validate k8s-up tf-validate obs-validate
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -123,23 +124,38 @@ up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090) and Grafana 
 down: ## Stop the stack, including the observability profile (keeps the volumes)
 	docker compose --profile observability down
 
-smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432 free)
+smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432/9090/3000 free)
 	scripts/smoke_test.sh
 
 # `make scan` saves $(LOCAL_IMAGE) and scans the tarball; CI passes SCAN_TAR for the image it built.
-# SCAN_FORMAT=sarif SCAN_OUTPUT=trivy.sarif SCAN_EXIT=0 writes a report without failing.
+# SCAN_FORMAT=sarif SCAN_OUTPUT=trivy.sarif SCAN_EXIT=0 writes a report without failing. The default
+# prints one line per fixable finding and a final verdict instead of Trivy's table, which lists every
+# clean Python package as well.
 scan: ## Trivy: fail on fixable CRITICAL/HIGH vulnerabilities in the image
 	@mkdir -p runs; \
 	work="$$(mktemp -d "$(CURDIR)/runs/.scan.XXXXXX")"; trap 'rm -rf "$$work"' EXIT; \
 	tar="$(SCAN_TAR)"; \
 	if [ -z "$$tar" ]; then docker save "$(LOCAL_IMAGE)" -o "$$work/image.tar"; tar="runs/$$(basename "$$work")/image.tar"; fi; \
-	out=""; if [ -n "$(SCAN_OUTPUT)" ]; then out="--output $(SCAN_OUTPUT)"; fi; \
-	$(DOCKER_RUN) -v fabguard-trivy-cache:/root/.cache $(TRIVY_IMAGE) image --input "$$tar" \
-		--scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code $(SCAN_EXIT) \
-		--format $(SCAN_FORMAT) $$out
+	trivy() { $(DOCKER_RUN) -v fabguard-trivy-cache:/root/.cache $(TRIVY_IMAGE) image --input "$$tar" \
+		--scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --quiet "$$@"; }; \
+	if [ "$(SCAN_FORMAT)" != table ]; then \
+		out=""; if [ -n "$(SCAN_OUTPUT)" ]; then out="--output $(SCAN_OUTPUT)"; fi; \
+		trivy --exit-code $(SCAN_EXIT) --format $(SCAN_FORMAT) $$out; \
+	else \
+		report="runs/$$(basename "$$work")/report.json"; \
+		trivy --exit-code 0 --format json --output "$$report"; \
+		jq -r '.Results[]? | .Target as $$t | .Vulnerabilities[]? | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "-"), $$t] | @tsv' "$$work/report.json" \
+			| column -t -s "$$(printf '\t')"; \
+		count="$$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$$work/report.json")"; \
+		if [ "$$count" -eq 0 ]; then echo "scan: clean (no fixable CRITICAL or HIGH vulnerabilities)"; \
+		else echo "scan: $$count fixable CRITICAL/HIGH vulnerabilities"; [ "$(SCAN_EXIT)" -eq 0 ] || exit 1; fi; \
+	fi
 
 k8s-validate: ## Render every kustomization and run kubeconform (needs kubectl; the k8s workflow runs the same script)
 	deploy/k8s/hack/validate.sh
+
+k8s-up: ## Install or upgrade an overlay with the migration first (OVERLAY=overlays/local, IMAGE=repo:tag)
+	deploy/k8s/hack/deploy.sh $(OVERLAY)
 
 tf-validate: ## terraform fmt -check, init -backend=false and validate for every root module
 	@$(DOCKER_RUN) -e TF_DATA_DIR=/tmp/tfdata -e TF_IN_AUTOMATION=1 --entrypoint sh $(TERRAFORM_IMAGE) -ec ' \
