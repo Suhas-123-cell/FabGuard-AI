@@ -1,27 +1,71 @@
-# `docker compose up -d postgres` is enough for local development. `docker compose up --build`
-# also runs the API, worker and UI; set the three role tokens in .env first.
+# FabGuard AI local stack: PostgreSQL 16 + pgvector, schema init, API, investigation worker, UI.
+#
+#   docker compose up -d --build          # everything; works with no configuration
+#   docker compose up -d postgres         # database only, for running the code from a checkout
+#   docker compose --profile tools run --rm -T monitor - --rate 48000   # see `monitor` below
+#   docker compose --profile observability up -d   # adds Prometheus :9090 and Grafana :3000
+#
+# Configuration is read from the shell environment, or from a `.env` file next to this file (Compose
+# loads that automatically for ${...} substitution; no service reads it directly). Every variable has
+# a LOCAL-ONLY default below so a fresh clone starts; the defaults are not secrets and must never be
+# used anywhere reachable from a network. Host ports are bound to 127.0.0.1 only.
+#
+# The model is not needed to start the stack. API, worker and init never load it. Only the UI replay
+# view and `fabguard-replay` read runs/<run>/model.joblib (+ .sha256) and data/; when the model is
+# missing the UI shows a warning on the Replay page and everything else keeps working.
+#
+# ./runs is a bind mount written by the container user. macOS (Docker Desktop, Colima) maps ownership
+# for you, so the default uid works. On Linux the directory belongs to your user and uid 10001 cannot
+# write to it, so run the containers as that user instead of changing host permissions:
+#   FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g) docker compose up -d --build
+# This is the same thing GitHub Actions needs (the runner is uid 1001).
+# FABGUARD_RUNS_DIR / FABGUARD_DATA_DIR point the mounts elsewhere (CI, a prepared model directory).
+# `mkdir -p runs data` first on Linux: otherwise the Docker daemon creates them owned by root.
+
+name: ${COMPOSE_PROJECT_NAME:-fabguard-ai}
+
 x-app: &app
-  build: .
-  env_file:
-    - path: .env
-      required: false
-  environment:
-    FABGUARD_DATABASE_URL: postgresql+psycopg://fabguard:fabguard@postgres:5432/fabguard
-    FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://fabguard:fabguard@postgres:5432/fabguard
+  image: ${FABGUARD_IMAGE:-fabguard-ai:local}
+  user: "${FABGUARD_UID:-10001}:${FABGUARD_GID:-10001}"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  environment: &app-env
+    FABGUARD_DATABASE_URL: postgresql+psycopg://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
+    FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
     FABGUARD_API_URL: http://api:8000
-  volumes:
-    - ./runs:/app/runs
-    - ./data:/app/data:ro
+    FABGUARD_LOG_FORMAT: json
+    # Offline template LLM by default so no provider key is needed. For a real provider set
+    # FABGUARD_LLM_PROVIDER=groq|openai_compatible and FABGUARD_LLM_API_KEY in your environment.
+    FABGUARD_LLM_PROVIDER: ${FABGUARD_LLM_PROVIDER:-offline}
+    FABGUARD_LLM_MODEL: ${FABGUARD_LLM_MODEL:-openai/gpt-oss-20b}
+    FABGUARD_LLM_BASE_URL: ${FABGUARD_LLM_BASE_URL:-https://api.groq.com/openai/v1}
+    FABGUARD_LLM_API_KEY: ${FABGUARD_LLM_API_KEY:-}
+    # Hash vectors only: the bge extra (fastembed) is not part of the image.
+    FABGUARD_EMBEDDER: hash
+    # LOCAL-ONLY defaults. The three tokens must be distinct and at least 16 characters.
+    FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
+    FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
+    FABGUARD_REVIEWER_TOKEN: ${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}
+
+x-limits-small: &limits-small
+  limits: {cpus: "1.0", memory: 512M, pids: 256}
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    # pgvector/pgvector:pg16, pinned to the multi-arch index digest
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    restart: unless-stopped
     environment:
       POSTGRES_USER: fabguard
-      POSTGRES_PASSWORD: fabguard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fabguard} # LOCAL-ONLY default
       POSTGRES_DB: fabguard
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${FABGUARD_POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fabguard -d fabguard"]
       interval: 5s
@@ -29,45 +73,225 @@ services:
       retries: 12
     volumes:
       - fabguard-postgres-data:/var/lib/postgresql/data
+    # The entrypoint starts as root, fixes ownership of the data directory and drops to `postgres`,
+    # so exactly the capabilities for that are kept.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /var/run/postgresql:mode=1777
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 768M, pids: 256}
 
+  # Applies migrations, creates the LangGraph checkpoint tables and indexes the reference corpus.
   init:
     <<: *app
-    command: fabguard-init
+    # The only service with a build section. Every service runs the same image, and several services
+    # building the same tag at once race on the image store ("image already exists"). All other
+    # services depend on init, directly or through api, so `up --build` still builds exactly once.
+    build:
+      context: .
+      args:
+        VERSION: ${FABGUARD_VERSION:-dev}
+        REVISION: ${FABGUARD_REVISION:-unknown}
+        CREATED: ${FABGUARD_CREATED:-unknown}
+    command: ["fabguard-init"]
+    restart: "no"
+    healthcheck:
+      disable: true
     depends_on:
       postgres:
         condition: service_healthy
+    deploy:
+      resources: *limits-small
 
   api:
     <<: *app
-    command: uvicorn fabguard.api:create_runtime_app --factory --host 0.0.0.0 --port 8000
+    command:
+      ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${FABGUARD_API_PORT:-8000}:8000"
+    volumes:
+      # Read-only: the API only resolves artifacts that replays already wrote.
+      - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs:ro
+    # Readiness (database reachable), not just liveness, so `depends_on: service_healthy` means usable.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
     depends_on:
       init:
         condition: service_completed_successfully
+    deploy:
+      resources: *limits-small
 
   worker:
     <<: *app
-    command: fabguard-worker
+    command: ["fabguard-worker"]
+    # SIGTERM stops claiming, lets the in-flight investigation run for FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS
+    # (20) plus at most one LLM call (FABGUARD_LLM_TIMEOUT_SECONDS, 25), then releases the delivery.
+    stop_grace_period: 60s
+    environment:
+      <<: *app-env
+      FABGUARD_WORKER_METRICS_PORT: "9100"
+    volumes:
+      - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs:ro
+    # /livez on the worker's metrics port reports poll-loop progress: 503 when neither a poll nor a
+    # graph-node boundary has completed within the heartbeat window (max(run deadline + 60s, 2 x
+    # the maximum backoff), 180s with the defaults). A wedged loop therefore becomes unhealthy.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/livez', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
     depends_on:
       init:
         condition: service_completed_successfully
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 768M, pids: 256}
 
   ui:
     <<: *app
-    command: streamlit run app.py --server.address 0.0.0.0 --server.port 8501
+    command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
     ports:
-      - "127.0.0.1:8501:8501"
+      - "127.0.0.1:${FABGUARD_UI_PORT:-8501}:8501"
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    volumes:
+      # Replay writes artifacts under runs/replays and reads the model; data/ is the audited dataset.
+      - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs
+      - ${FABGUARD_DATA_DIR:-./data}:/app/data:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1G, pids: 256}
 
-  # Pipe a live stream in: ffmpeg ... -f s16le - | docker compose run --rm -T monitor - --rate 48000
+  # Pipe a live stream in:
+  #   ffmpeg ... -f s16le - | docker compose --profile tools run --rm -T monitor - --rate 48000
+  # Add --submit --modality vibration to send alarms to the API with the producer token.
   monitor:
     <<: *app
     entrypoint: ["fabguard-monitor"]
+    restart: "no"
     profiles: ["tools"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1G, pids: 256}
+
+  # Observability profile: `docker compose --profile observability up -d`. Both UIs are bound to
+  # 127.0.0.1. Prometheus scrapes api:8000 and worker:9100; the rules, dashboard and datasource
+  # live in deploy/observability (see its README).
+  prometheus:
+    # prom/prometheus:v3.17.0 (multi-arch index digest)
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    profiles: ["observability"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.listen-address=0.0.0.0:9090
+    ports:
+      - "127.0.0.1:${FABGUARD_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/observability/prometheus/rules:/etc/prometheus/rules:ro
+      - fabguard-prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M, pids: 256}
+
+  grafana:
+    # grafana/grafana:13.3.3 (multi-arch index digest)
+    image: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
+    profiles: ["observability"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      # LOCAL-ONLY default, like the other credentials in this file. Set it in your environment.
+      GF_SECURITY_ADMIN_PASSWORD: ${FABGUARD_GRAFANA_ADMIN_PASSWORD:-insecure-local-grafana-password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_LOG_MODE: console
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/fabguard.json
+    ports:
+      - "127.0.0.1:${FABGUARD_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - fabguard-grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M, pids: 256}
 
 volumes:
   fabguard-postgres-data:
+  fabguard-prometheus-data:
+  fabguard-grafana-data:

@@ -1,8 +1,16 @@
-.git
-.venv
-data
-runs
-notebooks
-tests
+# Allow-list build context: nothing enters the image unless it is listed here. This keeps .env,
+# data/, runs/, tests, caches and .git out by construction instead of by remembering to exclude them.
+*
+!pyproject.toml
+!uv.lock
+!src/
+!app.py
+!migrations/
+!references/
+!manifests/
+# Only the two report folders the Streamlit "Results" view reads.
+!reports/model-evaluation/
+!reports/investigation-evaluation/
 **/__pycache__
-.env
+**/*.pyc
+**/.DS_Store
