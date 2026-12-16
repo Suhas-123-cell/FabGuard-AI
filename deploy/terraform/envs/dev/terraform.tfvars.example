@@ -1,0 +1,34 @@
+# Copy to terraform.tfvars (git-ignored). Nothing here is a secret, but it names your network and repo.
+
+aws_region  = "us-east-1"
+environment = "dev"
+
+# Required. Your public address as a /32, for example from `curl https://checkip.amazonaws.com`.
+# 0.0.0.0/0 is rejected on purpose.
+allowed_cidrs = ["203.0.113.7/32"]
+
+# Required. The repository allowed to assume the deploy role (case as shown on GitHub).
+github_repository = "Suhas-123-cell/FabGuard-AI"
+
+# Cost / topology.
+egress_mode = "single_nat" # or "vpc_endpoints" (no internet egress, costs more at this size)
+# availability_zones = ["us-east-1a", "us-east-1b"] # omit to look up the first two
+
+# HTTPS: set an ACM certificate ARN (in the same region). Null serves plain HTTP on port 80.
+# certificate_arn = "arn:aws:acm:us-east-1:111111111111:certificate/00000000-0000-0000-0000-000000000000"
+
+# alarm_email = "you@example.com"
+
+# First apply: create everything with zero tasks, seed EFS, run the migration, then flip to true
+# and set image_tag to the tag the deploy workflow pushed. See deploy/terraform/README.md.
+enable_services = false
+# image_tag     = "<git sha>"
+
+# Teardown convenience. Defaults protect data; flip these before `terraform destroy`.
+# deletion_protection      = false
+# skip_final_snapshot      = true
+# destroy_data_on_teardown = true
+
+# The worker only uses an LLM when this is not "offline". Anything else needs the key secret
+# filled in by hand and egress_mode = "single_nat".
+# llm_provider = "groq"

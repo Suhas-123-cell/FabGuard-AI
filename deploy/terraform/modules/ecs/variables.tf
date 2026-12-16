@@ -1,0 +1,244 @@
+variable "name" {
+  description = "Resource name prefix, for example fabguard-dev."
+  type        = string
+}
+
+variable "region" {
+  type = string
+}
+
+variable "vpc_id" {
+  type = string
+}
+
+variable "private_subnet_ids" {
+  type = list(string)
+}
+
+variable "cluster_name" {
+  type = string
+}
+
+variable "service_names" {
+  description = "ECS service names keyed by api, worker and ui."
+  type        = map(string)
+}
+
+variable "task_families" {
+  description = "Task definition families keyed by api, worker, ui, migrate and seed."
+  type        = map(string)
+}
+
+# --- Image ---------------------------------------------------------------------------------------
+
+variable "image_repository_url" {
+  description = "ECR repository URL without a tag."
+  type        = string
+}
+
+variable "image_tag" {
+  description = <<-EOT
+    Tag the Terraform-managed task definitions start from. The deploy workflow registers new
+    revisions with the commit SHA and updates the services, so this only matters for the first apply
+    and when Terraform itself registers a new revision. Set it to the tag currently deployed.
+  EOT
+  type        = string
+}
+
+variable "seed_image" {
+  description = "Image for the one-off seed task. It only needs the AWS CLI."
+  type        = string
+  default     = "public.ecr.aws/aws-cli/aws-cli:2.44.1"
+}
+
+variable "cpu_architecture" {
+  description = "X86_64 or ARM64. ARM64 is about 20% cheaper but needs a linux/arm64 image."
+  type        = string
+  default     = "X86_64"
+
+  validation {
+    condition     = contains(["X86_64", "ARM64"], var.cpu_architecture)
+    error_message = "cpu_architecture must be X86_64 or ARM64."
+  }
+}
+
+# --- Wiring to the other modules -------------------------------------------------------------------
+
+variable "execution_role_arn" {
+  type = string
+}
+
+variable "task_role_arns" {
+  description = "Task role ARNs keyed api, worker, ui and seed."
+  type        = map(string)
+}
+
+variable "log_group_names" {
+  description = "CloudWatch log group names keyed api, worker, ui, migrate and seed."
+  type        = map(string)
+}
+
+variable "database_address" {
+  type = string
+}
+
+variable "database_port" {
+  type = number
+}
+
+variable "database_name" {
+  type = string
+}
+
+variable "database_username" {
+  type = string
+}
+
+variable "database_master_secret_arn" {
+  type = string
+}
+
+variable "database_security_group_id" {
+  type = string
+}
+
+variable "role_tokens_secret_arn" {
+  type = string
+}
+
+variable "llm_api_key_secret_arn" {
+  description = "Null when the provider is offline."
+  type        = string
+  default     = null
+}
+
+variable "efs_file_system_id" {
+  type = string
+}
+
+variable "efs_security_group_id" {
+  type = string
+}
+
+variable "efs_runs_access_point_id" {
+  type = string
+}
+
+variable "efs_data_access_point_id" {
+  type = string
+}
+
+variable "seed_bucket_name" {
+  type = string
+}
+
+variable "alb_security_group_id" {
+  type = string
+}
+
+variable "api_target_group_arn" {
+  type = string
+}
+
+variable "ui_target_group_arn" {
+  type = string
+}
+
+# --- Runtime configuration -----------------------------------------------------------------------
+
+variable "llm_provider" {
+  description = "offline needs no credentials. groq or openai_compatible read the LLM API key secret and need internet egress."
+  type        = string
+  default     = "offline"
+
+  validation {
+    condition     = contains(["offline", "groq", "openai_compatible"], var.llm_provider)
+    error_message = "llm_provider must be offline, groq or openai_compatible."
+  }
+}
+
+variable "llm_model" {
+  type    = string
+  default = "openai/gpt-oss-20b"
+}
+
+variable "llm_base_url" {
+  type    = string
+  default = "https://api.groq.com/openai/v1"
+}
+
+variable "log_format" {
+  type    = string
+  default = "json"
+}
+
+variable "container_insights" {
+  description = "Enable ECS Container Insights. Adds custom-metric charges; off by default in dev."
+  type        = bool
+  default     = false
+}
+
+# --- Sizing and scaling ------------------------------------------------------------------------------
+
+variable "enable_services" {
+  description = "false creates the services with zero tasks (first apply, before seed and migrate have run)."
+  type        = bool
+  default     = true
+}
+
+variable "api_cpu" {
+  type    = number
+  default = 256
+}
+
+variable "api_memory" {
+  type    = number
+  default = 512
+}
+
+variable "api_min_count" {
+  type    = number
+  default = 1
+}
+
+variable "api_max_count" {
+  type    = number
+  default = 3
+}
+
+variable "worker_cpu" {
+  type    = number
+  default = 512
+}
+
+variable "worker_memory" {
+  type    = number
+  default = 1024
+}
+
+variable "worker_count" {
+  description = "Worker tasks. One by default; extra workers are safe in principle (database leases) but unmeasured."
+  type        = number
+  default     = 1
+}
+
+variable "worker_use_spot" {
+  description = "Run the worker on Fargate Spot. An interrupted investigation is re-claimed after its lease expires."
+  type        = bool
+  default     = false
+}
+
+variable "ui_cpu" {
+  type    = number
+  default = 512
+}
+
+variable "ui_memory" {
+  type    = number
+  default = 1024
+}
+
+variable "ui_count" {
+  type    = number
+  default = 1
+}

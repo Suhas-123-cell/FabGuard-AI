@@ -1,0 +1,532 @@
+locals {
+  image        = "${var.image_repository_url}:${var.image_tag}"
+  namespace    = "${var.name}.local"
+  api_url      = "http://api.${local.namespace}:8000"
+  uses_llm_key = var.llm_provider != "offline" && var.llm_api_key_secret_arn != null
+  python_probe = "import urllib.request,sys; urllib.request.urlopen(sys.argv[1], timeout=3)"
+  efs_volumes  = { runs = var.efs_runs_access_point_id, data = var.efs_data_access_point_id }
+
+  # Non-secret configuration. The database URL has no password: libpq reads PGPASSWORD from the
+  # environment, and PGPASSWORD is injected from the RDS-managed secret below.
+  common_env = {
+    FABGUARD_DATABASE_URL  = "postgresql+psycopg://${var.database_username}@${var.database_address}:${var.database_port}/${var.database_name}"
+    FABGUARD_LLM_PROVIDER  = var.llm_provider
+    FABGUARD_LLM_MODEL     = var.llm_model
+    FABGUARD_LLM_BASE_URL  = var.llm_base_url
+    FABGUARD_EMBEDDER      = "hash"
+    FABGUARD_LOG_FORMAT    = var.log_format
+    FABGUARD_API_URL       = local.api_url
+    FABGUARD_ARTIFACT_ROOT = "/app/runs/replays"
+    FABGUARD_MODEL         = "/app/runs/uored-v5-seed17/model.joblib"
+    PGSSLMODE              = "require" # RDS enforces TLS (rds.force_ssl); the image carries no RDS CA bundle to verify against
+  }
+
+  db_secret = [{ name = "PGPASSWORD", valueFrom = "${var.database_master_secret_arn}:password::" }]
+  token_secrets = [
+    { name = "FABGUARD_PRODUCER_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:producer::" },
+    { name = "FABGUARD_ANALYST_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:analyst::" },
+    { name = "FABGUARD_REVIEWER_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:reviewer::" },
+  ]
+  llm_secret = local.uses_llm_key ? [{ name = "FABGUARD_LLM_API_KEY", valueFrom = var.llm_api_key_secret_arn }] : []
+
+  # One table drives all five task definitions so every container gets the same hardening.
+  task_specs = {
+    api = {
+      cpu     = var.api_cpu
+      memory  = var.api_memory
+      image   = local.image
+      command = ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+      port    = 8000
+      probe   = "http://127.0.0.1:8000/livez"
+      env     = local.common_env
+      secrets = concat(local.db_secret, local.token_secrets)
+      mounts  = { runs = { path = "/app/runs", read_only = true } }
+      role    = var.task_role_arns["api"]
+    }
+    worker = {
+      cpu     = var.worker_cpu
+      memory  = var.worker_memory
+      image   = local.image
+      command = ["fabguard-worker"]
+      port    = 9100
+      probe   = "http://127.0.0.1:9100/livez"
+      env     = merge(local.common_env, { FABGUARD_WORKER_METRICS_PORT = "9100" })
+      secrets = concat(local.db_secret, local.llm_secret)
+      mounts  = { runs = { path = "/app/runs", read_only = true } }
+      role    = var.task_role_arns["worker"]
+    }
+    ui = {
+      cpu     = var.ui_cpu
+      memory  = var.ui_memory
+      image   = local.image
+      command = ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+      port    = 8501
+      probe   = "http://127.0.0.1:8501/_stcore/health"
+      env     = local.common_env
+      secrets = concat(local.db_secret, local.token_secrets)
+      mounts = {
+        runs = { path = "/app/runs", read_only = false }
+        data = { path = "/app/data", read_only = true }
+      }
+      role = var.task_role_arns["ui"]
+    }
+    migrate = {
+      cpu     = 256
+      memory  = 512
+      image   = local.image
+      command = ["fabguard-init"]
+      port    = null
+      probe   = null
+      env     = local.common_env
+      secrets = local.db_secret
+      mounts  = {}
+      role    = null # no AWS API access needed: database password arrives as a secret
+    }
+    seed = {
+      cpu     = 256
+      memory  = 512
+      image   = var.seed_image
+      command = null
+      port    = null
+      probe   = null
+      env = {
+        AWS_REGION  = var.region
+        HOME        = "/tmp"
+        SEED_BUCKET = var.seed_bucket_name
+      }
+      secrets = []
+      mounts = {
+        runs = { path = "/mnt/runs", read_only = false }
+        data = { path = "/mnt/data", read_only = false }
+      }
+      role = var.task_role_arns["seed"]
+    }
+  }
+
+  seed_script = <<-EOT
+    set -eu
+    aws s3 sync "s3://$SEED_BUCKET/runs/" /mnt/runs/ --only-show-errors
+    aws s3 sync "s3://$SEED_BUCKET/data/" /mnt/data/ --only-show-errors
+  EOT
+}
+
+# --- Cluster and service discovery -----------------------------------------------------------------
+
+resource "aws_ecs_cluster" "this" {
+  # checkov:skip=CKV_AWS_65: Container Insights bills custom metrics per task and is off by default
+  # to keep the dev bill down (variable container_insights). The alarms use the free AWS/ECS
+  # service metrics and the application logs go to CloudWatch Logs either way.
+  name = var.cluster_name
+
+  setting {
+    name  = "containerInsights"
+    value = var.container_insights ? "enabled" : "disabled"
+  }
+}
+
+resource "aws_ecs_cluster_capacity_providers" "this" {
+  cluster_name       = aws_ecs_cluster.this.name
+  capacity_providers = ["FARGATE", "FARGATE_SPOT"]
+
+  default_capacity_provider_strategy {
+    capacity_provider = "FARGATE"
+    weight            = 1
+  }
+}
+
+# The UI reaches the API at api.<name>.local:8000 over private DNS, not through the public ALB.
+resource "aws_service_discovery_private_dns_namespace" "this" {
+  name        = local.namespace
+  description = "FabGuard service discovery"
+  vpc         = var.vpc_id
+}
+
+resource "aws_service_discovery_service" "api" {
+  name = "api"
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.this.id
+    routing_policy = "MULTIVALUE"
+
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+  }
+
+  health_check_custom_config {}
+}
+
+# --- Security groups -------------------------------------------------------------------------------
+
+resource "aws_security_group" "task" {
+  for_each    = toset(["api", "worker", "ui"])
+  name        = "${var.name}-${each.key}"
+  description = "FabGuard ${each.key} tasks"
+  vpc_id      = var.vpc_id
+  tags        = { Name = "${var.name}-${each.key}" }
+}
+
+# Inbound: only the load balancer reaches the API and UI; the UI also calls the API directly.
+resource "aws_vpc_security_group_ingress_rule" "api_from_alb" {
+  security_group_id            = aws_security_group.task["api"].id
+  description                  = "API from the load balancer"
+  referenced_security_group_id = var.alb_security_group_id
+  from_port                    = 8000
+  to_port                      = 8000
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "api_from_ui" {
+  security_group_id            = aws_security_group.task["api"].id
+  description                  = "API from the UI"
+  referenced_security_group_id = aws_security_group.task["ui"].id
+  from_port                    = 8000
+  to_port                      = 8000
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "ui_from_alb" {
+  security_group_id            = aws_security_group.task["ui"].id
+  description                  = "UI from the load balancer"
+  referenced_security_group_id = var.alb_security_group_id
+  from_port                    = 8501
+  to_port                      = 8501
+  ip_protocol                  = "tcp"
+}
+
+# Outbound from the load balancer, owned here because the targets live here.
+resource "aws_vpc_security_group_egress_rule" "alb_to_api" {
+  security_group_id            = var.alb_security_group_id
+  description                  = "To API tasks"
+  referenced_security_group_id = aws_security_group.task["api"].id
+  from_port                    = 8000
+  to_port                      = 8000
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "alb_to_ui" {
+  security_group_id            = var.alb_security_group_id
+  description                  = "To UI tasks"
+  referenced_security_group_id = aws_security_group.task["ui"].id
+  from_port                    = 8501
+  to_port                      = 8501
+  ip_protocol                  = "tcp"
+}
+
+# Outbound from tasks: database, EFS and HTTPS (AWS APIs, image pulls, and with single_nat the LLM
+# provider). In vpc_endpoints mode there is no route to the internet, so 443 reaches only endpoints.
+resource "aws_vpc_security_group_egress_rule" "task_to_db" {
+  for_each                     = aws_security_group.task
+  security_group_id            = each.value.id
+  description                  = "PostgreSQL"
+  referenced_security_group_id = var.database_security_group_id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "task_to_efs" {
+  for_each                     = aws_security_group.task
+  security_group_id            = each.value.id
+  description                  = "EFS (NFS over TLS)"
+  referenced_security_group_id = var.efs_security_group_id
+  from_port                    = 2049
+  to_port                      = 2049
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "task_https" {
+  for_each          = aws_security_group.task
+  security_group_id = each.value.id
+  description       = "HTTPS"
+  cidr_ipv4         = "0.0.0.0/0"
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "ui_to_api" {
+  security_group_id            = aws_security_group.task["ui"].id
+  description                  = "UI to API"
+  referenced_security_group_id = aws_security_group.task["api"].id
+  from_port                    = 8000
+  to_port                      = 8000
+  ip_protocol                  = "tcp"
+}
+
+# Inbound on the shared database and file system.
+resource "aws_vpc_security_group_ingress_rule" "db_from_task" {
+  for_each                     = aws_security_group.task
+  security_group_id            = var.database_security_group_id
+  description                  = "PostgreSQL from ${each.key} tasks"
+  referenced_security_group_id = each.value.id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "efs_from_task" {
+  for_each                     = aws_security_group.task
+  security_group_id            = var.efs_security_group_id
+  description                  = "NFS from ${each.key} tasks"
+  referenced_security_group_id = each.value.id
+  from_port                    = 2049
+  to_port                      = 2049
+  ip_protocol                  = "tcp"
+}
+
+# --- Task definitions --------------------------------------------------------------------------------
+
+resource "aws_ecs_task_definition" "this" {
+  # checkov:skip=CKV_AWS_97: False positive. transit_encryption is "ENABLED" in the dynamic volume
+  # block below; the check fires anyway because it does not evaluate dynamic blocks.
+  for_each = local.task_specs
+
+  family                   = var.task_families[each.key]
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = each.value.cpu
+  memory                   = each.value.memory
+  execution_role_arn       = var.execution_role_arn
+  task_role_arn            = each.value.role
+
+  runtime_platform {
+    cpu_architecture        = var.cpu_architecture
+    operating_system_family = "LINUX"
+  }
+
+  # Scratch space for the read-only root filesystem (HOME, MPLCONFIGDIR and the Streamlit state
+  # all point at /tmp in the image).
+  volume {
+    name = "tmp"
+  }
+
+  dynamic "volume" {
+    for_each = each.value.mounts
+    content {
+      name = volume.key
+      efs_volume_configuration {
+        file_system_id     = var.efs_file_system_id
+        transit_encryption = "ENABLED"
+        authorization_config {
+          access_point_id = local.efs_volumes[volume.key]
+          iam             = "ENABLED"
+        }
+      }
+    }
+  }
+
+  container_definitions = jsonencode([
+    {
+      for k, v in {
+        name                   = each.key
+        image                  = each.value.image
+        essential              = true
+        user                   = each.key == "seed" ? null : "10001:10001"
+        command                = each.key == "seed" ? [local.seed_script] : each.value.command
+        entryPoint             = each.key == "seed" ? ["/bin/sh", "-c"] : null
+        readonlyRootFilesystem = true
+        stopTimeout            = each.key == "worker" ? 60 : null
+        environment            = [for n, val in each.value.env : { name = n, value = val }]
+        secrets                = each.value.secrets
+        portMappings           = each.value.port == null ? null : [{ containerPort = each.value.port, protocol = "tcp" }]
+        healthCheck = each.value.probe == null ? null : {
+          command     = ["CMD", "python", "-c", local.python_probe, each.value.probe]
+          interval    = 15
+          timeout     = 5
+          retries     = 3
+          startPeriod = 30
+        }
+        mountPoints = concat(
+          [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }],
+          [for vol, m in each.value.mounts : { sourceVolume = vol, containerPath = m.path, readOnly = m.read_only }],
+        )
+        linuxParameters = {
+          initProcessEnabled = true
+          capabilities       = { drop = ["ALL"] }
+        }
+        logConfiguration = {
+          logDriver = "awslogs"
+          options = {
+            "awslogs-group"         = var.log_group_names[each.key]
+            "awslogs-region"        = var.region
+            "awslogs-stream-prefix" = each.key
+          }
+        }
+      } : k => v if v != null
+    }
+  ])
+}
+
+# --- Services ----------------------------------------------------------------------------------------
+
+resource "aws_ecs_service" "api" {
+  name            = var.service_names["api"]
+  cluster         = aws_ecs_cluster.this.id
+  task_definition = aws_ecs_task_definition.this["api"].arn
+  desired_count   = var.enable_services ? var.api_min_count : 0
+
+  capacity_provider_strategy {
+    capacity_provider = "FARGATE"
+    weight            = 1
+  }
+
+  deployment_minimum_healthy_percent = 100
+  deployment_maximum_percent         = 200
+  health_check_grace_period_seconds  = 60
+  propagate_tags                     = "SERVICE"
+  enable_execute_command             = false
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  network_configuration {
+    subnets          = var.private_subnet_ids
+    security_groups  = [aws_security_group.task["api"].id]
+    assign_public_ip = false
+  }
+
+  load_balancer {
+    target_group_arn = var.api_target_group_arn
+    container_name   = "api"
+    container_port   = 8000
+  }
+
+  service_registries {
+    registry_arn = aws_service_discovery_service.api.arn
+  }
+
+  # The deploy workflow registers new task definition revisions and updates the service, so
+  # Terraform must not revert the revision. The task count is Terraform's baseline: a later apply
+  # resets an autoscaled count to api_min_count, which is harmless in dev.
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
+  depends_on = [aws_ecs_cluster_capacity_providers.this]
+}
+
+resource "aws_ecs_service" "ui" {
+  name            = var.service_names["ui"]
+  cluster         = aws_ecs_cluster.this.id
+  task_definition = aws_ecs_task_definition.this["ui"].arn
+  desired_count   = var.enable_services ? var.ui_count : 0
+
+  capacity_provider_strategy {
+    capacity_provider = "FARGATE"
+    weight            = 1
+  }
+
+  deployment_minimum_healthy_percent = 100
+  deployment_maximum_percent         = 200
+  health_check_grace_period_seconds  = 90
+  propagate_tags                     = "SERVICE"
+  enable_execute_command             = false
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  network_configuration {
+    subnets          = var.private_subnet_ids
+    security_groups  = [aws_security_group.task["ui"].id]
+    assign_public_ip = false
+  }
+
+  load_balancer {
+    target_group_arn = var.ui_target_group_arn
+    container_name   = "ui"
+    container_port   = 8501
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
+  depends_on = [aws_ecs_cluster_capacity_providers.this]
+}
+
+resource "aws_ecs_service" "worker" {
+  name            = var.service_names["worker"]
+  cluster         = aws_ecs_cluster.this.id
+  task_definition = aws_ecs_task_definition.this["worker"].arn
+  desired_count   = var.enable_services ? var.worker_count : 0
+
+  capacity_provider_strategy {
+    capacity_provider = var.worker_use_spot ? "FARGATE_SPOT" : "FARGATE"
+    weight            = 1
+  }
+
+  # Stop the old worker before starting the new one, like the Kubernetes Recreate strategy.
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
+  propagate_tags                     = "SERVICE"
+  enable_execute_command             = false
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  network_configuration {
+    subnets          = var.private_subnet_ids
+    security_groups  = [aws_security_group.task["worker"].id]
+    assign_public_ip = false
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
+  depends_on = [aws_ecs_cluster_capacity_providers.this]
+}
+
+# --- API autoscaling ---------------------------------------------------------------------------------
+
+resource "aws_appautoscaling_target" "api" {
+  service_namespace  = "ecs"
+  scalable_dimension = "ecs:service:DesiredCount"
+  resource_id        = "service/${aws_ecs_cluster.this.name}/${aws_ecs_service.api.name}"
+  min_capacity       = var.enable_services ? var.api_min_count : 0
+  max_capacity       = var.api_max_count
+}
+
+resource "aws_appautoscaling_policy" "api_cpu" {
+  name               = "${var.name}-api-cpu"
+  policy_type        = "TargetTrackingScaling"
+  service_namespace  = aws_appautoscaling_target.api.service_namespace
+  scalable_dimension = aws_appautoscaling_target.api.scalable_dimension
+  resource_id        = aws_appautoscaling_target.api.resource_id
+
+  target_tracking_scaling_policy_configuration {
+    target_value       = 60
+    scale_in_cooldown  = 300
+    scale_out_cooldown = 60
+
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+  }
+}
+
+resource "aws_appautoscaling_policy" "api_memory" {
+  name               = "${var.name}-api-memory"
+  policy_type        = "TargetTrackingScaling"
+  service_namespace  = aws_appautoscaling_target.api.service_namespace
+  scalable_dimension = aws_appautoscaling_target.api.scalable_dimension
+  resource_id        = aws_appautoscaling_target.api.resource_id
+
+  target_tracking_scaling_policy_configuration {
+    target_value       = 75
+    scale_in_cooldown  = 300
+    scale_out_cooldown = 60
+
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageMemoryUtilization"
+    }
+  }
+}

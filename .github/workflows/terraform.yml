@@ -1,0 +1,100 @@
+name: Terraform
+
+# Static checks for deploy/terraform. No AWS credentials are used or needed: nothing here plans or
+# applies anything. `init -backend=false` downloads providers from the public registry only.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/terraform/**"
+      - ".github/workflows/terraform.yml"
+  pull_request:
+    paths:
+      - "deploy/terraform/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  # The version the configuration was validated with. required_version is ">= 1.11".
+  TERRAFORM_VERSION: "1.17.3"
+  TFLINT_VERSION: "v0.66.0"
+  # checkov 3.4.15, pinned by digest so the scan cannot change under an unchanged commit.
+  CHECKOV_IMAGE: bridgecrew/checkov@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc
+
+jobs:
+  validate:
+    name: fmt, init, validate (${{ matrix.dir }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [bootstrap, envs/dev]
+    defaults:
+      run:
+        working-directory: deploy/terraform/${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+      - name: terraform init (no backend)
+        run: terraform init -backend=false -input=false -lockfile=readonly
+      - name: terraform validate
+        run: terraform validate
+
+  tflint:
+    name: tflint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: deploy/terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+      - name: Install rulesets
+        run: tflint --init
+        env:
+          # Only raises the GitHub API rate limit for the plugin download.
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: tflint
+        run: tflint --recursive --format compact
+
+  security:
+    name: checkov
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Every skipped check carries its justification inline in the .tf file
+      # (grep -rn "checkov:skip" deploy/terraform). Any other failing check fails the job.
+      - name: checkov
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/deploy/terraform:/tf:ro" \
+            "$CHECKOV_IMAGE" \
+            -d /tf --framework terraform --compact --quiet --skip-path '.terraform'

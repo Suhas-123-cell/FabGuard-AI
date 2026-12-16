@@ -1,0 +1,95 @@
+variable "name" {
+  type = string
+}
+
+variable "partition" {
+  type = string
+}
+
+variable "region" {
+  type = string
+}
+
+variable "account_id" {
+  type = string
+}
+
+variable "kms_key_arn" {
+  type = string
+}
+
+variable "ecr_repository_arn" {
+  type = string
+}
+
+variable "log_group_arns" {
+  description = "Log group ARNs keyed api, worker, ui, migrate, seed."
+  type        = map(string)
+}
+
+variable "secret_arns" {
+  description = "Every Secrets Manager ARN the execution role may read (database master, role tokens, optional LLM key)."
+  type        = list(string)
+}
+
+variable "efs_file_system_arn" {
+  type = string
+}
+
+variable "efs_runs_access_point_arn" {
+  type = string
+}
+
+variable "efs_data_access_point_arn" {
+  type = string
+}
+
+variable "seed_bucket_arn" {
+  type = string
+}
+
+variable "cluster_name" {
+  type = string
+}
+
+variable "service_names" {
+  description = "ECS service names keyed by api, worker and ui."
+  type        = map(string)
+}
+
+variable "task_families" {
+  description = "Task definition family names keyed by api, worker, ui, migrate and seed."
+  type        = map(string)
+}
+
+variable "alb_security_group_arn" {
+  description = "The deploy role may add and remove a temporary ingress rule on this group for the post-deploy smoke test."
+  type        = string
+}
+
+variable "github_repository" {
+  description = "owner/name of the GitHub repository allowed to assume the deploy role."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", var.github_repository))
+    error_message = "github_repository must look like owner/name."
+  }
+}
+
+variable "github_deploy_tag_pattern" {
+  description = "Tag glob allowed to deploy, in addition to the main branch."
+  type        = string
+  default     = "v*"
+}
+
+variable "create_github_oidc_provider" {
+  description = "Create the account-wide GitHub OIDC identity provider. Set false if the account already has one and pass its ARN."
+  type        = bool
+  default     = true
+}
+
+variable "existing_github_oidc_provider_arn" {
+  type    = string
+  default = null
+}

@@ -1,0 +1,310 @@
+name: Deploy to AWS
+
+# Builds the image, pushes it to ECR, runs the migration task, rolls the three ECS services and
+# smoke-tests /readyz through the load balancer. It does nothing unless the repository variable
+# AWS_DEPLOY_ROLE_ARN is set (the `github_deploy_role_arn` output of deploy/terraform/envs/dev).
+# The pipeline is written against the infrastructure in deploy/terraform; it has not been run
+# against a real AWS account.
+#
+# Repository variables (Settings > Secrets and variables > Actions > Variables):
+#   AWS_DEPLOY_ROLE_ARN   required   role assumed through GitHub OIDC; no long-lived keys exist
+#   AWS_REGION            optional   default us-east-1
+#   FABGUARD_ENVIRONMENT  optional   default dev (resource names are fabguard-<environment>)
+#   AWS_ECR_REPOSITORY    optional   default fabguard-ai
+#   FABGUARD_PUBLIC_URL   optional   base URL to smoke-test (set when the ALB serves HTTPS on your
+#                                    own hostname); default http://<ALB DNS name>
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+# One deployment at a time, and never cancel one half-way through a rollout.
+concurrency:
+  group: deploy-aws
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  FABGUARD_ENVIRONMENT: ${{ vars.FABGUARD_ENVIRONMENT || 'dev' }}
+  ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY || 'fabguard-ai' }}
+  FABGUARD_PUBLIC_URL: ${{ vars.FABGUARD_PUBLIC_URL }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    name: Build, migrate, roll out, smoke-test
+    # Skipped entirely (job shows as skipped, not failed) when the variable is unset. The refs match
+    # the trust policy of the deploy role: main, or a v* release tag.
+    if: >-
+      ${{ vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # request the GitHub OIDC token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assume the deploy role (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 3600
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Work out names and the image tag
+        id: names
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          tag="sha-${GITHUB_SHA::12}"
+          {
+            echo "tag=$tag"
+            echo "image=$REGISTRY/$ECR_REPOSITORY:$tag"
+            echo "cluster=fabguard-$FABGUARD_ENVIRONMENT"
+            echo "prefix=fabguard-$FABGUARD_ENVIRONMENT"
+          } >> "$GITHUB_OUTPUT"
+
+      # The repository has immutable tags, so a commit that was already pushed is reused, not rebuilt.
+      - name: Is this commit already in ECR?
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+              --image-ids "imageTag=${{ steps.names.outputs.tag }}" >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.exists.outputs.present == 'false'
+
+      # linux/amd64 only: it matches cpu_architecture = "X86_64", the Terraform default.
+      - name: Build and push
+        if: steps.exists.outputs.present == 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.names.outputs.image }}
+          provenance: false
+          sbom: false
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=deploy-aws
+          cache-to: type=gha,mode=max,scope=deploy-aws
+
+      - name: Define helpers
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          set -euo pipefail
+
+          # register_revision FAMILY IMAGE: copy the family's latest ACTIVE revision, swap the image
+          # of every container, register it and print the new task definition ARN. Everything else
+          # (roles, secrets, volumes, limits) is inherited from what Terraform created.
+          register_revision() {
+            local family=$1 image=$2
+            aws ecs describe-task-definition --task-definition "$family" \
+                --query taskDefinition --output json \
+              | jq --arg image "$image" '
+                  .containerDefinitions |= map(.image = $image)
+                  | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)' \
+              > "$RUNNER_TEMP/$family.json"
+            aws ecs register-task-definition --cli-input-json "file://$RUNNER_TEMP/$family.json" \
+              --query taskDefinition.taskDefinitionArn --output text
+          }
+          LIB
+
+      # The migration task must run the NEW image: a release may ship new migrations.
+      - name: Run the database migration task and wait for its exit code
+        id: migrate
+        env:
+          CLUSTER: ${{ steps.names.outputs.cluster }}
+          PREFIX: ${{ steps.names.outputs.prefix }}
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          migrate_arn=$(register_revision "$PREFIX-migrate" "$IMAGE")
+          echo "Migration task definition: $migrate_arn"
+
+          # Same subnets and security group as the worker service (database and EFS access).
+          netcfg=$(aws ecs describe-services --cluster "$CLUSTER" --services "$PREFIX-worker" \
+            --query 'services[0].networkConfiguration' --output json)
+          if [ "$netcfg" = "null" ] || [ -z "$netcfg" ]; then
+            echo "::error::Service $PREFIX-worker was not found in cluster $CLUSTER"; exit 1
+          fi
+
+          task_arn=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$migrate_arn" \
+            --capacity-provider-strategy capacityProvider=FARGATE,weight=1 \
+            --network-configuration "$netcfg" --count 1 --started-by "gh-run-$GITHUB_RUN_ID" \
+            --query 'tasks[0].taskArn' --output text)
+          if [ "$task_arn" = "None" ] || [ -z "$task_arn" ]; then
+            echo "::error::ECS did not start the migration task"; exit 1
+          fi
+          echo "Migration task: $task_arn"
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$task_arn"
+
+          exit_code=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task_arn" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$exit_code" != "0" ]; then
+            reason=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task_arn" \
+              --query 'tasks[0].stoppedReason' --output text)
+            echo "::error::Migration task exited with code $exit_code ($reason)"
+            task_id=${task_arn##*/}
+            aws logs get-log-events --log-group-name "/fabguard/$FABGUARD_ENVIRONMENT/migrate" \
+              --log-stream-name "migrate/migrate/$task_id" --limit 50 \
+              --query 'events[].message' --output text || true
+            exit 1
+          fi
+          echo "Migration finished with exit code 0"
+
+      - name: Roll out api, worker and ui
+        id: rollout
+        env:
+          CLUSTER: ${{ steps.names.outputs.cluster }}
+          PREFIX: ${{ steps.names.outputs.prefix }}
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          : > "$RUNNER_TEMP/previous.tsv"
+          : > "$RUNNER_TEMP/current.tsv"
+          for svc in api worker ui; do
+            previous=$(aws ecs describe-services --cluster "$CLUSTER" --services "$PREFIX-$svc" \
+              --query 'services[0].taskDefinition' --output text)
+            new=$(register_revision "$PREFIX-$svc" "$IMAGE")
+            printf '%s\t%s\n' "$svc" "$previous" >> "$RUNNER_TEMP/previous.tsv"
+            printf '%s\t%s\n' "$svc" "$new" >> "$RUNNER_TEMP/current.tsv"
+            aws ecs update-service --cluster "$CLUSTER" --service "$PREFIX-$svc" \
+              --task-definition "$new" >/dev/null
+            echo "$svc: $previous -> $new"
+          done
+
+          # The deployment circuit breaker rolls a failing deployment back by itself, and the waiter
+          # then returns normally. So check the outcome explicitly after waiting.
+          aws ecs wait services-stable --cluster "$CLUSTER" \
+            --services "$PREFIX-api" "$PREFIX-worker" "$PREFIX-ui"
+          status=0
+          while IFS=$'\t' read -r svc new; do
+            state=$(aws ecs describe-services --cluster "$CLUSTER" --services "$PREFIX-$svc" \
+              --query "services[0].deployments[?taskDefinition=='$new'].rolloutState | [0]" --output text)
+            echo "$svc rollout state of $new: $state"
+            [ "$state" = "COMPLETED" ] || status=1
+          done < "$RUNNER_TEMP/current.tsv"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::At least one service did not finish rolling out (circuit breaker rollback?)"
+            exit 1
+          fi
+
+          # With enable_services = false (first apply) every service has zero tasks: there is
+          # nothing to smoke-test yet.
+          desired=$(aws ecs describe-services --cluster "$CLUSTER" \
+            --services "$PREFIX-api" "$PREFIX-worker" "$PREFIX-ui" \
+            --query 'sum(services[].desiredCount)' --output text)
+          echo "desired=$desired" >> "$GITHUB_OUTPUT"
+          if [ "$desired" = "0" ]; then
+            echo "::notice::All services are scaled to zero (enable_services = false); skipping the smoke test."
+          fi
+
+      - name: Allow this runner through the load balancer for the smoke test
+        if: steps.rollout.outputs.desired != '0'
+        id: access
+        env:
+          PREFIX: ${{ steps.names.outputs.prefix }}
+        run: |
+          read -r dns sg < <(aws elbv2 describe-load-balancers --names "$PREFIX" \
+            --query 'LoadBalancers[0].[DNSName,SecurityGroups[0]]' --output text)
+          base="${FABGUARD_PUBLIC_URL:-http://$dns}"
+          base="${base%/}"
+          case "$base" in https://*) port=443 ;; *) port=80 ;; esac
+          ip=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')
+          {
+            echo "base=$base"
+            echo "sg=$sg"
+            echo "port=$port"
+            echo "ip=$ip"
+          } >> "$GITHUB_OUTPUT"
+          # The ALB only admits allowed_cidrs. Add this runner's address for the duration of the
+          # smoke test. If the address is already allowed, leave that rule alone afterwards.
+          if aws ec2 authorize-security-group-ingress --group-id "$sg" --ip-permissions \
+              "IpProtocol=tcp,FromPort=$port,ToPort=$port,IpRanges=[{CidrIp=$ip/32,Description=deploy-smoke-$GITHUB_RUN_ID}]" \
+              >/dev/null 2>"$RUNNER_TEMP/authorize.err"; then
+            echo "added=true" >> "$GITHUB_OUTPUT"
+          elif grep -q "InvalidPermission.Duplicate" "$RUNNER_TEMP/authorize.err"; then
+            echo "added=false" >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/authorize.err"; exit 1
+          fi
+
+      - name: Smoke test /livez and /readyz through the load balancer
+        if: steps.rollout.outputs.desired != '0'
+        id: smoke
+        env:
+          BASE: ${{ steps.access.outputs.base }}
+        run: |
+          # The rule needs a moment to propagate; /readyz needs the database and the schema.
+          for attempt in $(seq 1 20); do
+            if curl -fsS --max-time 10 "$BASE/livez" >/dev/null 2>&1 \
+                && body=$(curl -fsS --max-time 10 "$BASE/readyz" 2>/dev/null) \
+                && [ "$(printf '%s' "$body" | jq -r .status)" = "ready" ]; then
+              echo "readyz: $body"
+              exit 0
+            fi
+            echo "attempt $attempt: not ready yet"; sleep 10
+          done
+          echo "::error::$BASE/readyz did not report ready"
+          curl -sS --max-time 10 -i "$BASE/readyz" || true
+          exit 1
+
+      # The services reached steady state but the application is not ready: put the previous
+      # revisions back so a bad release does not stay live.
+      - name: Roll back to the previous revisions after a failed smoke test
+        if: failure() && steps.smoke.outcome == 'failure'
+        env:
+          CLUSTER: ${{ steps.names.outputs.cluster }}
+          PREFIX: ${{ steps.names.outputs.prefix }}
+        run: |
+          while IFS=$'\t' read -r svc previous; do
+            aws ecs update-service --cluster "$CLUSTER" --service "$PREFIX-$svc" \
+              --task-definition "$previous" >/dev/null
+            echo "$svc: rolled back to $previous"
+          done < "$RUNNER_TEMP/previous.tsv"
+          aws ecs wait services-stable --cluster "$CLUSTER" \
+            --services "$PREFIX-api" "$PREFIX-worker" "$PREFIX-ui"
+
+      - name: Remove the temporary load balancer rule
+        if: always() && steps.access.outputs.added == 'true'
+        env:
+          SG: ${{ steps.access.outputs.sg }}
+          PORT: ${{ steps.access.outputs.port }}
+          IP: ${{ steps.access.outputs.ip }}
+        run: |
+          aws ec2 revoke-security-group-ingress --group-id "$SG" --protocol tcp --port "$PORT" \
+            --cidr "$IP/32" >/dev/null
+          echo "Removed $IP/32 from $SG"
+
+      - name: Summary
+        if: success() && steps.rollout.outputs.desired != '0'
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          BASE: ${{ steps.access.outputs.base }}
+        run: |
+          {
+            echo "### Deployed to AWS ($FABGUARD_ENVIRONMENT)"
+            echo "- Image: \`$IMAGE\`"
+            echo "- Smoke-tested: \`$BASE/readyz\`"
+          } >> "$GITHUB_STEP_SUMMARY"

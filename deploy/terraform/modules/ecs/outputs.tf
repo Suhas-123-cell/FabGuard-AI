@@ -1,0 +1,28 @@
+output "cluster_name" {
+  value = aws_ecs_cluster.this.name
+}
+
+output "cluster_arn" {
+  value = aws_ecs_cluster.this.arn
+}
+
+output "service_names" {
+  value = var.service_names
+}
+
+output "security_group_ids" {
+  description = "Task security groups keyed api, worker and ui."
+  value       = { for k, g in aws_security_group.task : k => g.id }
+}
+
+output "private_subnet_ids" {
+  value = var.private_subnet_ids
+}
+
+output "task_definition_families" {
+  value = { for k, t in aws_ecs_task_definition.this : k => t.family }
+}
+
+output "internal_api_url" {
+  value = local.api_url
+}
