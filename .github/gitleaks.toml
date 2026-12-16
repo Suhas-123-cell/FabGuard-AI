@@ -1,0 +1,17 @@
+# gitleaks configuration for CI (`make secrets`) and the pre-commit hook.
+# Default rules plus a narrow allowlist for the five historical false positives: fixed dummy
+# role tokens in test fixtures and a docstring line in embeddings.py that merely looks like a key.
+# Nothing else is allowlisted; a real secret anywhere else fails the build.
+title = "FabGuard AI"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Dummy role tokens used by the test suite and a docstring"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^tests/(conftest|test_config)\.py$''',
+  '''^src/fabguard/embeddings\.py$''',
+]

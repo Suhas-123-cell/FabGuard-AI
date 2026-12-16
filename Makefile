@@ -1,0 +1,161 @@
+# Daily commands. Every target here runs the same command CI runs; `make help` lists them.
+# Tool images are pinned by digest (Dependabot does not see them; bump deliberately).
+
+SHELL := bash
+.SHELLFLAGS := -euo pipefail -c
+.DEFAULT_GOAL := help
+
+PY_PATHS      := src tests app.py scripts
+IMAGE_NAME    ?= ghcr.io/suhas-123-cell/fabguard-ai
+# The tag compose.yaml uses by default, so `make build up` runs what you just built.
+LOCAL_IMAGE   ?= fabguard-ai:local
+GIT_SHA       := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+
+PGVECTOR_IMAGE   := pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+SHELLCHECK_IMAGE := koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+ACTIONLINT_IMAGE := rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+HADOLINT_IMAGE   := hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
+TRIVY_IMAGE      := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+GITLEAKS_IMAGE   := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+TERRAFORM_IMAGE  := hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
+PIP_AUDIT_VERSION := 2.10.1
+PROMETHEUS_IMAGE := prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+
+# Bind mounts are owned by the host user on Linux, so run the containers as that user there
+# (macOS Docker maps ownership; leave the variables unset). Exported so every compose call sees them.
+ifeq ($(shell uname -s),Linux)
+export FABGUARD_UID ?= $(shell id -u)
+export FABGUARD_GID ?= $(shell id -g)
+endif
+
+# Branch coverage floor, set just below what the suite measures with PostgreSQL enabled.
+COV_MIN       ?= 73
+PG_PORT       ?= 55432
+TF_DIR        ?= deploy/terraform
+SCAN_TAR      ?=
+SCAN_FORMAT   ?= table
+SCAN_OUTPUT   ?=
+SCAN_EXIT     ?= 1
+
+PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --cov-branch \
+	--cov-report=term-missing:skip-covered --cov-report=xml --cov-fail-under=$(COV_MIN)
+
+DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
+
+.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker secrets format test test-cov \
+	test-pg audit build up up-observability down smoke scan k8s-validate tf-validate obs-validate
+
+help: ## List the targets
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+setup: ## Install the locked dev environment (Python 3.12) with uv
+	uv sync --frozen --extra dev --python 3.12
+
+lint: lint-py lint-shell lint-workflows lint-docker ## Everything the CI lint job runs
+
+lint-py: ## ruff check and ruff format --check
+	uv run ruff check $(PY_PATHS)
+	uv run ruff format --check $(PY_PATHS)
+
+lint-shell: ## shellcheck on every *.sh under scripts/ and deploy/
+	$(DOCKER_RUN) $(SHELLCHECK_IMAGE) -s bash -x $$(find scripts deploy -name '*.sh' | sort)
+
+lint-workflows: ## actionlint on .github/workflows
+	$(DOCKER_RUN) $(ACTIONLINT_IMAGE) -color
+
+lint-docker: ## hadolint on the Dockerfile
+	$(DOCKER_RUN) $(HADOLINT_IMAGE) hadolint Dockerfile
+
+secrets: ## gitleaks over the git history (needs the full clone)
+	$(DOCKER_RUN) $(GITLEAKS_IMAGE) git --config /mnt/.github/gitleaks.toml --redact --verbose /mnt
+
+format: ## Apply ruff formatting and safe lint fixes
+	uv run ruff check --fix $(PY_PATHS)
+	uv run ruff format $(PY_PATHS)
+
+test: ## pytest; PostgreSQL tests are skipped unless FABGUARD_TEST_POSTGRES_URL is set
+	FABGUARD_LLM_PROVIDER=offline uv run pytest -q
+
+test-cov: ## pytest with branch coverage and the fail-under floor (what CI runs; wants PostgreSQL)
+	@test -n "$${FABGUARD_TEST_POSTGRES_URL:-}" \
+		|| { echo "set FABGUARD_TEST_POSTGRES_URL, or run 'make test-pg'" >&2; exit 2; }
+	$(PYTEST_COV)
+
+test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PORT)
+	@name="fabguard-test-pg-$$$$"; \
+	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true' EXIT; \
+	docker run -d --name "$$name" -e POSTGRES_USER=fabguard -e POSTGRES_PASSWORD=fabguard \
+		-e POSTGRES_DB=fabguard_test -p "127.0.0.1:$(PG_PORT):5432" $(PGVECTOR_IMAGE) >/dev/null; \
+	ready=0; \
+	for _ in $$(seq 60); do \
+		if docker exec "$$name" pg_isready -h 127.0.0.1 -U fabguard -d fabguard_test >/dev/null 2>&1; then \
+			ready=1; break; \
+		fi; \
+		sleep 1; \
+	done; \
+	[ "$$ready" = 1 ] || { echo "PostgreSQL did not become ready" >&2; docker logs "$$name" >&2; exit 1; }; \
+	FABGUARD_TEST_POSTGRES_URL="postgresql://fabguard:fabguard@127.0.0.1:$(PG_PORT)/fabguard_test" \
+		$(PYTEST_COV)
+
+# Known, unfixed advisories only (no fixed release exists on PyPI as of the audit). orjson reaches
+# the lock through langgraph-sdk/langsmith; FabGuard never imports it. Remove each ID once a
+# fixed orjson is published and locked.
+AUDIT_IGNORES := --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
+	--ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+
+audit: ## pip-audit the runtime dependencies exactly as locked in uv.lock
+	@tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
+	uv export --frozen --no-dev --no-emit-project --no-hashes --format requirements-txt -o "$$tmp" >/dev/null; \
+	uvx --from "pip-audit==$(PIP_AUDIT_VERSION)" pip-audit -r "$$tmp" --no-deps --disable-pip \
+		--progress-spinner off $(AUDIT_IGNORES)
+
+build: ## Build the image as $(LOCAL_IMAGE)
+	docker build -t $(LOCAL_IMAGE) --build-arg VERSION=dev --build-arg REVISION=$(GIT_SHA) .
+
+up: ## Start the full stack with Docker Compose
+	@mkdir -p runs data
+	docker compose up -d --build
+
+up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090) and Grafana (127.0.0.1:3000)
+	@mkdir -p runs data
+	docker compose --profile observability up -d --build
+
+down: ## Stop the stack, including the observability profile (keeps the volumes)
+	docker compose --profile observability down
+
+smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432 free)
+	scripts/smoke_test.sh
+
+# `make scan` saves $(LOCAL_IMAGE) and scans the tarball; CI passes SCAN_TAR for the image it built.
+# SCAN_FORMAT=sarif SCAN_OUTPUT=trivy.sarif SCAN_EXIT=0 writes a report without failing.
+scan: ## Trivy: fail on fixable CRITICAL/HIGH vulnerabilities in the image
+	@mkdir -p runs; \
+	work="$$(mktemp -d "$(CURDIR)/runs/.scan.XXXXXX")"; trap 'rm -rf "$$work"' EXIT; \
+	tar="$(SCAN_TAR)"; \
+	if [ -z "$$tar" ]; then docker save "$(LOCAL_IMAGE)" -o "$$work/image.tar"; tar="runs/$$(basename "$$work")/image.tar"; fi; \
+	out=""; if [ -n "$(SCAN_OUTPUT)" ]; then out="--output $(SCAN_OUTPUT)"; fi; \
+	$(DOCKER_RUN) -v fabguard-trivy-cache:/root/.cache $(TRIVY_IMAGE) image --input "$$tar" \
+		--scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code $(SCAN_EXIT) \
+		--format $(SCAN_FORMAT) $$out
+
+k8s-validate: ## Render every kustomization and run kubeconform (needs kubectl; the k8s workflow runs the same script)
+	deploy/k8s/hack/validate.sh
+
+tf-validate: ## terraform fmt -check, init -backend=false and validate for every root module
+	@$(DOCKER_RUN) -e TF_DATA_DIR=/tmp/tfdata -e TF_IN_AUTOMATION=1 --entrypoint sh $(TERRAFORM_IMAGE) -ec ' \
+		terraform fmt -check -recursive -diff $(TF_DIR); \
+		for root in $(TF_DIR)/bootstrap $(TF_DIR)/envs/*; do \
+			[ -d "$$root" ] || continue; \
+			echo "== validate $$root"; \
+			terraform -chdir="$$root" init -backend=false -input=false -no-color >/dev/null; \
+			terraform -chdir="$$root" validate -no-color; \
+		done'
+
+obs-validate: ## promtool: check the config and rules, run the rule unit tests; check dashboard queries
+	$(DOCKER_RUN) --entrypoint sh $(PROMETHEUS_IMAGE) -ec ' \
+		promtool check rules deploy/observability/prometheus/rules/fabguard.rules.yml; \
+		promtool test rules deploy/observability/prometheus/tests/fabguard.rules.test.yml'
+	$(DOCKER_RUN) -v "$(CURDIR)/deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+		-v "$(CURDIR)/deploy/observability/prometheus/rules:/etc/prometheus/rules:ro" \
+		--entrypoint promtool $(PROMETHEUS_IMAGE) check config /etc/prometheus/prometheus.yml
+	uv run python scripts/check_observability.py

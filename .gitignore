@@ -12,3 +12,6 @@ uv.lock.tmp
 *.egg-info/
 .pytest_cache/
 .DS_Store
+.coverage
+coverage.xml
+trivy.sarif
