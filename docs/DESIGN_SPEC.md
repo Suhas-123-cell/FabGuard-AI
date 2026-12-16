@@ -188,6 +188,14 @@ The public README should fit roughly one page: what runs, reproduction steps, a 
 
 The commitment is the local release. There is no cloud rollout or deferred feature catalog. New infrastructure would compete directly with data and investigation evaluation.
 
+> **Superseded in part (2026-12-17).** The paragraph above is the plan as first written and is
+> kept as written. After the local release was built, an operations layer was added on top of it:
+> a container image, Docker Compose, CI and release workflows, Prometheus and Grafana, Kubernetes
+> manifests and AWS infrastructure as code (Terraform). It is described, with how far each part was
+> checked, in [DEVOPS.md](DEVOPS.md). The AWS code has never been applied to an AWS account, so
+> there is still no cloud deployment. Nothing in that layer changes the detector, the investigation
+> graph or any evaluation result.
+
 | Milestone | Effort estimate | Completion evidence |
 |---|---:|---|
 | Data and audio audit | 6–10 h | Manifest, confound table, exclusions, quality plots |
@@ -229,6 +237,26 @@ fabguard-ai/
 ├── tests/                # Integrity, recovery and permissions
 ├── reports/              # Results, ablations and model card
 └── runs/                 # Ignored experiment/model artifacts
+```
+
+### Layout as built (2026-12-17)
+
+The tree above is the layout the plan called for. The repository now also contains the following;
+the modules for the other rigs and for live monitoring (`ims.py`, `paderborn.py`, `ferrara.py`,
+`monitor.py`, `alerting.py`, `calibration.py`) came with the later evaluations.
+
+```text
+Dockerfile, .dockerignore, compose.yaml   # one image for every process; the local stack
+Makefile                                  # make help lists the targets
+src/fabguard/observability.py             # logs, request ids, Prometheus metrics
+src/fabguard/resilience.py                # tells infrastructure failures from domain failures
+migrations/                               # SQL applied by fabguard-init
+scripts/                                  # smoke test and its helpers
+deploy/k8s/                               # kustomize base and overlays
+deploy/observability/                     # Prometheus, alert rules, Grafana
+deploy/terraform/                         # AWS: ECS Fargate, RDS, EFS, ALB (never applied)
+.github/workflows/                        # ci, release, codeql, k8s, terraform, deploy-aws
+docs/DEVOPS.md                            # what each operations layer was checked against
 ```
 
 **First action:** audit raw load, manufacturer, identity, vibration, and audio fields together. Produce the primary-cohort manifest before training or building the dashboard. The raw-file audit and all model/runtime results remain to be performed; literature verification supports this design but does not replace those checks.

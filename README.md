@@ -270,7 +270,7 @@ uv run fabguard-ferrara
 The investigation worker defaults to Groq when run directly. Set `FABGUARD_LLM_API_KEY` in `.env`
 and keep `FABGUARD_LLM_MODEL=openai/gpt-oss-20b`; the worker then uses Groq for planner and report
 calls. The Compose stack defaults to the offline provider instead, so it starts without a key. The
-adapter uses strict JSON Schema output, a per-call timeout, and one transient retry. Run
+adapter uses strict JSON Schema output, a per-call timeout, and one transient retry (skipped once the worker has been told to stop). Run
 `fabguard-evaluate --provider groq` only when intentionally spending provider quota. The explicit
 `offline` provider remains available for deterministic tests and local recovery checks; it is never
 presented as a trained language model. A provider outage is retried by the worker, not turned into a
@@ -288,11 +288,11 @@ ffmpeg ... -f s16le - | docker compose run --rm -T monitor - --rate 48000 --moda
 
 The model is needed only by the UI Replay page and `fabguard-replay`; the API, worker and migrations
 start without it, and the Replay page shows a warning until `fabguard-train` has written
-`runs/<run>/model.joblib` (and its `.sha256`). The Compose UI has no Approve button: the UI only
-loads the reviewer token when `FABGUARD_UI_ALLOW_APPROVE=true`, and Compose does not set it, so a
-reviewer approves through the API. On Linux, `make up` runs the containers as your uid; plain
-`docker compose` needs `FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g)` (see the comments in
-`compose.yaml`).
+`runs/<run>/model.joblib` (and its `.sha256`). The UI has no login. It loads the reviewer token and
+shows an Approve button only when `FABGUARD_UI_ALLOW_APPROVE=true` is set in its environment (a
+local demo bound to 127.0.0.1); by default a reviewer approves through the API, as below. On Linux,
+`make up` runs the containers as your uid; plain `docker compose` needs
+`FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g)` (see the comments in `compose.yaml`).
 
 Or run each process directly:
 
@@ -308,8 +308,45 @@ uv run streamlit run app.py             # terminal 3
 
 `fabguard-replay <opaque-recording-id>` creates an on-disk evidence artifact. Add `--submit` after
 setting `FABGUARD_API_URL` and the producer token in the environment to ingest it idempotently.
-Database credentials and bearer tokens are never accepted on the command line. The UI reads and
-approves incidents through the API; rerenders do not launch investigations.
+Database credentials and bearer tokens are never accepted on the command line. The UI reads
+incidents through the API and approves only when `FABGUARD_UI_ALLOW_APPROVE=true`; rerenders do not
+launch investigations.
+
+### See alarm to ticket without the dataset
+
+On a fresh clone there is no model, so the Replay page cannot create an alarm. This recipe skips
+the detector: it builds the synthetic evidence artifact that `make smoke` uses (a 10-second
+synthetic recording, a throwaway healthy-reference detector; it says nothing about detection
+quality), submits it as an event, lets the worker investigate it with the offline provider, and
+approves the report. It needs the stack from `make up`, `curl` and `jq`, and uses the LOCAL-ONLY
+default tokens from `compose.yaml`; replace them if you set your own.
+
+```bash
+API=http://127.0.0.1:8000
+docker compose exec -T ui python - < scripts/smoke_seed_event.py | jq .event > /tmp/event.json
+
+# 1. Producer: ingest the alarm. Every write needs an Idempotency-Key of 8 or more characters.
+curl -sS -X POST $API/v1/events \
+  -H "Authorization: Bearer insecure-local-producer-token" \
+  -H "Idempotency-Key: demo-event-0001" -H "Content-Type: application/json" \
+  -d @/tmp/event.json | tee /tmp/created.json
+ID=$(jq -r .incident.id /tmp/created.json)
+
+# 2. Reviewer (or analyst): wait for the worker, then read the report. Poll until reports is not empty.
+curl -sS $API/v1/incidents/$ID -H "Authorization: Bearer insecure-local-reviewer-token" \
+  | jq '.reports[] | {revision, status}'
+
+# 3. Reviewer: approve that report revision. Repeating the call with the same key returns the same ticket.
+curl -sS -X POST $API/v1/incidents/$ID/approve \
+  -H "Authorization: Bearer insecure-local-reviewer-token" \
+  -H "Idempotency-Key: demo-approve-0001" -H "Content-Type: application/json" \
+  -d '{"report_revision": 1, "action": "create_internal_ticket"}'
+```
+
+Paste `$ID` into the UI's Incident view to read the same report. A stale `report_revision` is a 409, a producer
+or analyst token on `/approve` is a 403, and an `Idempotency-Key` that is missing or malformed is a
+400 or 422. `make smoke` runs the same sequence (and more) against a throwaway project; it deletes
+that project afterwards.
 
 ## Operations
 
