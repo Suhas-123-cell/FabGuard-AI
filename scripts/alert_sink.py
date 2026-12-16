@@ -5,6 +5,10 @@ The sink prints one JSON line per notification to stdout (``docker compose logs 
 keeps the payloads in memory:
 
     POST /alerts      what Alertmanager calls; answers 200
+    POST /watchdog    the always-firing Watchdog heartbeat (its own Alertmanager route); counted,
+                      not added to /received, so real notifications are not buried under it
+    GET  /watchdog    {"count": n, "seconds_since_last": s or null}: how many heartbeats arrived
+                      and how long ago the last one did
     GET  /received    every payload received so far, as a JSON list
     GET  /healthz     liveness
 
@@ -17,9 +21,11 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RECEIVED: list[dict] = []
+WATCHDOG: dict[str, float | int | None] = {"count": 0, "last": None}
 LOCK = threading.Lock()
 MAX_BODY_BYTES = 1_000_000
 MAX_KEPT = 500
@@ -36,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802 (http.server API)
-        if self.path != "/alerts":
+        if self.path not in ("/alerts", "/watchdog"):
             self._reply(404)
             return
         length = int(self.headers.get("Content-Length") or 0)
@@ -47,6 +53,13 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
             self._reply(400)
+            return
+        if self.path == "/watchdog":
+            with LOCK:
+                WATCHDOG["count"] = int(WATCHDOG["count"] or 0) + 1
+                WATCHDOG["last"] = time.monotonic()
+            print(json.dumps({"event": "watchdog"}), flush=True)
+            self._reply(200)
             return
         with LOCK:
             RECEIVED.append(payload)
@@ -73,6 +86,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (http.server API)
         if self.path == "/healthz":
             self._reply(200)
+        elif self.path == "/watchdog":
+            with LOCK:
+                last = WATCHDOG["last"]
+                body = json.dumps(
+                    {
+                        "count": WATCHDOG["count"],
+                        "seconds_since_last": None if last is None else time.monotonic() - last,
+                    }
+                ).encode()
+            self._reply(200, body)
         elif self.path == "/received":
             with LOCK:
                 body = json.dumps(RECEIVED).encode()

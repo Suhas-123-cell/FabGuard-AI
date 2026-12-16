@@ -1,18 +1,26 @@
 """Fail if a pinned image or tool version is repeated in several files and the copies disagree.
 
-Dependabot updates the Dockerfile and compose.yaml, and nothing else: the pgvector image is also
-pinned in the Makefile (``make test-pg``), in the CI Postgres service and in the Kubernetes
-StatefulSet, and Prometheus in the Makefile (``make obs-validate``). A bump that reaches one copy
-only would make CI test against something other than compose, or the kind job run a different
-database than the one developers use. This check reads every ``repo:tag@sha256:digest`` reference
-in the tracked files and requires one tag and one digest per repository, then compares the few
-versions that live in two forms (a tool version in a workflow, an image tag in the Makefile).
+Dependabot updates the Dockerfile and compose.yaml, and nothing else. The pgvector image is also
+pinned in the CI Postgres service, the Kubernetes manifests and the Terraform ECS module, and
+Prometheus in the Kubernetes example. A bump that reaches one copy only would make CI test against
+something other than compose, or the kind job run a different database than the one developers use.
+This check reads every ``repo:tag@sha256:digest`` reference in the tracked files and requires one
+tag and one digest per repository, then compares the few versions that live in two forms (the
+Terraform CLI version in a workflow and in the Makefile).
+
+Two copies are not copies at all, so they cannot drift: the Makefile reads the pgvector and
+Prometheus pins from compose.yaml, and CI reads the uv version from the Dockerfile
+(.github/actions/uv-version). The rest still needs a follow-up edit after a Dependabot bump, which
+``--fix`` does: every copy of a repository that Dependabot manages (it appears in the Dockerfile or
+compose.yaml) is rewritten to that reference.
 
     python3 scripts/check_pins.py            # from anywhere; exits 1 and lists every mismatch
+    python3 scripts/check_pins.py --fix      # rewrite the stale copies, then check again
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
@@ -28,6 +36,8 @@ IMAGE_REF = re.compile(
 )
 SKIP_SUFFIXES = (".lock", ".hcl", ".png", ".svg", ".joblib", ".json", ".csv")
 SKIP_FILES = {"scripts/check_pins.py"}
+# The files Dependabot reads for images: a reference found here wins over a stale copy elsewhere.
+DEPENDABOT_FILES = ("Dockerfile", "compose.yaml")
 
 
 def tracked_files() -> list[Path]:
@@ -68,16 +78,51 @@ def find(path: str, pattern: str) -> str | None:
     return match.group(1) if match else None
 
 
+def fix_stale_copies(files: list[Path]) -> int:
+    """Rewrite every copy of an image to the reference Dependabot manages; returns files changed."""
+
+    pins = collect_image_pins(files)
+    replacements: dict[str, str] = {}
+    for repo, variants in pins.items():
+        if len(variants) < 2:
+            continue
+        managed = [
+            key
+            for key, places in variants.items()
+            if any(place.split(":")[0] in DEPENDABOT_FILES for place in places)
+        ]
+        if len(managed) != 1:
+            continue  # nothing Dependabot manages, or it is itself inconsistent: a human decides
+        tag, digest = managed[0]
+        wanted = f"{repo}:{tag}@sha256:{digest}" if tag else f"{repo}@sha256:{digest}"
+        for other_tag, other_digest in variants:
+            if (other_tag, other_digest) != managed[0]:
+                old = (
+                    f"{repo}:{other_tag}@sha256:{other_digest}"
+                    if other_tag
+                    else f"{repo}@sha256:{other_digest}"
+                )
+                replacements[old] = wanted
+    changed = 0
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        updated = text
+        for old, new in replacements.items():
+            updated = updated.replace(old, new)
+        if updated != text:
+            path.write_text(updated, encoding="utf-8")
+            print(f"updated {path.relative_to(ROOT)}")
+            changed += 1
+    return changed
+
+
 def version_pairs() -> list[tuple[str, str | None, str, str | None]]:
     """(label of first, value, label of second, value) for versions kept in two forms."""
 
     return [
-        (
-            "Dockerfile uv image tag",
-            find("Dockerfile", r"^FROM ghcr\.io/astral-sh/uv:([0-9][^@\s]*)@"),
-            ".github/workflows/ci.yml UV_VERSION",
-            find(".github/workflows/ci.yml", r'^\s*UV_VERSION:\s*"?([0-9][^"\s]*)"?'),
-        ),
         (
             "Makefile TERRAFORM_IMAGE tag",
             find("Makefile", r"^TERRAFORM_IMAGE\s*:=\s*hashicorp/terraform:([0-9][^@\s]*)@"),
@@ -88,7 +133,26 @@ def version_pairs() -> list[tuple[str, str | None, str, str | None]]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="rewrite stale copies of Dockerfile/compose.yaml image pins, then check",
+    )
+    args = parser.parse_args()
+    if args.fix and not fix_stale_copies(tracked_files()):
+        print("nothing to rewrite")
     problems: list[str] = []
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    if re.search(r"^\s*UV_VERSION:", ci, re.MULTILINE):
+        problems.append(
+            ".github/workflows/ci.yml sets UV_VERSION; it must come from the Dockerfile "
+            "(.github/actions/uv-version) so a uv bump needs no second edit"
+        )
+    if ci.count("astral-sh/setup-uv@") != ci.count("./.github/actions/uv-version"):
+        problems.append(
+            "every setup-uv step in ci.yml must be preceded by ./.github/actions/uv-version"
+        )
     pins = collect_image_pins(tracked_files())
     repeated = 0
     for repo, variants in sorted(pins.items()):
@@ -111,6 +175,8 @@ def main() -> int:
     for problem in problems:
         print(f"FAIL {problem}", file=sys.stderr)
     if problems:
+        if not args.fix:
+            print("hint: `make sync-pins` rewrites stale image copies", file=sys.stderr)
         return 1
     print(
         f"ok: {len(pins)} pinned images ({repeated} referenced more than once) agree; "

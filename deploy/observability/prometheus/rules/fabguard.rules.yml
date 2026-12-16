@@ -31,10 +31,14 @@ groups:
           runbook: >-
             No worker means no investigations are run and deliveries pile up. Check the worker
             container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another
-            worker reclaims the delivery.
+            worker reclaims the delivery. This alert also covers a crash loop (the container exits and
+            is restarted, so most scrapes fail): `docker compose ps worker` shows `Restarting`, and
+            FabGuardRestartLoop names the loop when the process lives long enough to be scraped.
 
       - alert: FabGuardReadinessFailing
-        expr: sum(rate(fabguard_http_requests_total{route=~"/readyz|/health", status="503"}[5m])) > 0
+        # The current state, not the last five minutes: a [5m] window stays true for five minutes
+        # after the last 503, so an outage that lasted about as long as `for` paged after it was over.
+        expr: sum(rate(fabguard_http_requests_total{route=~"/readyz|/health", status="503"}[1m])) > 0
         for: 5m
         labels: {severity: critical}
         annotations:
@@ -42,7 +46,9 @@ groups:
           runbook: >-
             /readyz returns 503 when the event_deliveries table cannot be queried within 3 seconds.
             Check PostgreSQL (`docker compose ps postgres`, connection limits, disk, failover) and
-            whether migrations ran (`fabguard-init`).
+            whether migrations ran (`fabguard-init`). The expression looks at the last minute only, so the
+            alert clears about a minute after the last 503 and is never sent for an outage that is
+            already over.
 
       - alert: FabGuardDatabaseUnreachableFromApi
         expr: up{job="fabguard-api"} == 1 unless on() fabguard_deliveries_pending{job="fabguard-api"}
@@ -154,3 +160,56 @@ groups:
             provider (an unreachable provider shows as infrastructure_error, see
             FabGuardInfrastructureErrors), and the number of workers. The queue is durable and nothing
             is lost.
+
+  # The monitoring path watches itself. A dead Prometheus or Alertmanager sends no alert at all, so
+  # silence looks like health; the Watchdog below is how that silence becomes visible.
+  - name: fabguard-monitoring
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels: {severity: none}
+        annotations:
+          summary: "Always firing: proves that rule evaluation and notification delivery work"
+          runbook: >-
+            This alert is meant to fire all the time. Alertmanager sends it to its own receiver
+            (`watchdog`, repeated every minute), and something outside the failure domain must page when
+            that heartbeat STOPS: if it does, Prometheus, Alertmanager or the route between them is
+            down and no other alert can be trusted. In the Compose stack the receiver is alert-sink
+            (`GET /watchdog` shows the count and the age of the last heartbeat) and nothing pages on its
+            absence; a real deployment needs a dead-man's-switch service for that. Never silence it.
+
+      - alert: FabGuardMonitoringTargetDown
+        expr: up{job=~"prometheus|alertmanager"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Prometheus or Alertmanager is not answering scrapes"
+          runbook: >-
+            `docker compose ps prometheus alertmanager` or the pods in the monitoring namespace, and
+            their logs. A dead Alertmanager cannot deliver this alert: the Watchdog heartbeat stopping
+            is the signal that catches it.
+
+      - alert: FabGuardTargetMissing
+        expr: absent(up{job="fabguard-api"}) or absent(up{job="fabguard-worker"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Prometheus has no scrape target for the API or the worker at all"
+          runbook: >-
+            FabGuardApiDown and FabGuardWorkerDown compare `up` with 0, so they cannot fire when the
+            target is gone from service discovery (a renamed service, a scaled-to-zero Deployment,
+            a broken relabel rule): there is no series to compare. Check Status > Targets and the
+            scrape configuration.
+
+      - alert: FabGuardRestartLoop
+        expr: changes(process_start_time_seconds{job=~"fabguard-api|fabguard-worker"}[15m]) >= 3
+        labels: {severity: warning}
+        annotations:
+          summary: "The API or the worker restarted 3 or more times in 15 minutes"
+          runbook: >-
+            The process start time changed repeatedly: a crash loop, OOM kills or failing liveness
+            probes. `kubectl -n fabguard describe pod` (Last State, Reason, Exit Code) or
+            `docker compose ps` (`Restarting`) and `logs --previous`. A worker that exits after five
+            infrastructure errors in a row (database or LLM provider unreachable) looks like this too.
+            A loop that dies before it can be scraped shows only as FabGuardApiDown or
+            FabGuardWorkerDown.

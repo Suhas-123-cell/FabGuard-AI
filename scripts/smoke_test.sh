@@ -2,8 +2,9 @@
 # End-to-end smoke test of the Docker Compose stack.
 #
 # What it does, in order:
-#   1. starts postgres, init, api, worker and ui in a throwaway Compose project (default
-#      "fabguard-smoke") with the offline LLM provider and freshly generated random role tokens;
+#   1. starts postgres, init, db-roles (three database roles with per-table grants, after init), api,
+#      worker and ui in a throwaway Compose project (default "fabguard-smoke") with the offline LLM
+#      provider, freshly generated role tokens and freshly generated database role passwords;
 #   2. waits for the API (/livez, /readyz, /health) and the UI (/_stcore/health);
 #   3. checks /metrics on the API and on the worker, request-id propagation into JSON logs, the
 #      image's non-root user, and that no secret or raw incident id leaks into the metrics text;
@@ -13,8 +14,8 @@
 #   5. checks that each process received only the credentials it needs (the worker no role token,
 #      the UI no reviewer token and no LLM key, init no token at all);
 #   6. unless SMOKE_OBSERVABILITY=0, also starts Prometheus, Alertmanager and Grafana and checks that
-#      both scrape targets are up, the alert rules loaded, Prometheus has discovered Alertmanager,
-#      every dashboard query evaluates (the ones fed by the traffic above return series) and Grafana
+#      all four scrape targets are up, the alert rules loaded, the Watchdog heartbeat reaches its
+#      receiver and repeats, Prometheus has discovered Alertmanager, every dashboard query evaluates (the ones fed by the traffic above return series) and Grafana
 #      serves the provisioned datasource and dashboard;
 #   7. with SMOKE_CHAOS=1 (needs the observability stack), injects a fault: stops PostgreSQL and checks
 #      that /readyz turns 503 while /livez stays 200, that the dashboard's database panels go red,
@@ -38,13 +39,16 @@
 #
 # Environment knobs:
 #   SMOKE_PROJECT   Compose project name (default fabguard-smoke); never touch another project.
-#   SMOKE_BUILD     1 (default) builds the image; 0 uses FABGUARD_IMAGE as already loaded.
+#   SMOKE_BUILD     1 (default) builds both image targets; 0 uses the loaded FABGUARD_IMAGE and
+#                   FABGUARD_SLIM_IMAGE.
 #   SMOKE_OBSERVABILITY  1 (default) also starts and checks Prometheus and Grafana; 0 skips them.
 #   SMOKE_CHAOS     1 adds the fault-injection phase above (default 0; needs SMOKE_OBSERVABILITY=1).
 #   SMOKE_CHAOS_TIMEOUT  seconds to wait for each step of that phase (default 420).
 #   SMOKE_KEEP      1 leaves the stack running afterwards (debugging only).
 #   SMOKE_TIMEOUT   seconds to wait for each readiness/worker step (default 180).
-#   FABGUARD_IMAGE  image to run (default from compose.yaml).
+#   FABGUARD_IMAGE  full image to run (default from compose.yaml): the UI and the monitor.
+#   FABGUARD_SLIM_IMAGE  slim image: init, API, worker and alert sink (default from compose.yaml).
+#                   With SMOKE_BUILD=0 both must already be loaded.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -126,6 +130,8 @@ configure_environment() {
   FABGUARD_REVIEWER_TOKEN="smoke-reviewer-$(openssl rand -hex 16)"
   POSTGRES_PASSWORD="$(openssl rand -hex 16)"
   FABGUARD_RUNTIME_DB_PASSWORD="$(openssl rand -hex 16)"
+  FABGUARD_WORKER_DB_PASSWORD="$(openssl rand -hex 16)"
+  FABGUARD_UI_DB_PASSWORD="$(openssl rand -hex 16)"
   FABGUARD_LLM_PROVIDER=offline
   FABGUARD_LLM_API_KEY=""
   FABGUARD_API_PORT="${FABGUARD_API_PORT:-8000}"
@@ -150,7 +156,7 @@ configure_environment() {
     export FABGUARD_UID FABGUARD_GID
   fi
   export FABGUARD_PRODUCER_TOKEN FABGUARD_ANALYST_TOKEN FABGUARD_REVIEWER_TOKEN POSTGRES_PASSWORD \
-    FABGUARD_RUNTIME_DB_PASSWORD \
+    FABGUARD_RUNTIME_DB_PASSWORD FABGUARD_WORKER_DB_PASSWORD FABGUARD_UI_DB_PASSWORD \
     FABGUARD_LLM_PROVIDER FABGUARD_LLM_API_KEY FABGUARD_API_PORT FABGUARD_UI_PORT \
     FABGUARD_POSTGRES_PORT FABGUARD_PROMETHEUS_PORT FABGUARD_ALERTMANAGER_PORT FABGUARD_GRAFANA_PORT \
     FABGUARD_GRAFANA_ADMIN_PASSWORD FABGUARD_RUNS_DIR FABGUARD_DATA_DIR
@@ -399,7 +405,8 @@ check_metrics() {
   expect_body_contains 'route="/v1/incidents/\{incident_id\}' "HTTP series use the route template"
   local secret
   for secret in "$FABGUARD_PRODUCER_TOKEN" "$FABGUARD_ANALYST_TOKEN" "$FABGUARD_REVIEWER_TOKEN" \
-    "$POSTGRES_PASSWORD" "$FABGUARD_RUNTIME_DB_PASSWORD" "$INCIDENT_ID"; do
+    "$POSTGRES_PASSWORD" "$FABGUARD_RUNTIME_DB_PASSWORD" "$FABGUARD_WORKER_DB_PASSWORD" \
+    "$FABGUARD_UI_DB_PASSWORD" "$INCIDENT_ID"; do
     if grep -qF -- "$secret" "$SMOKE_DIR/body"; then
       die "/metrics leaks a token, the database password or a raw incident id"
     fi
@@ -420,7 +427,7 @@ check_metrics() {
 
 prometheus_targets_up() {
   curl -fsS --max-time 5 "$PROM/api/v1/targets?state=active" \
-    | jq -e '[.data.activeTargets[] | select(.health == "up") | .labels.job] | (index("fabguard-api") != null and index("fabguard-worker") != null)'
+    | jq -e '[.data.activeTargets[] | select(.health == "up") | .labels.job] | (index("fabguard-api") != null and index("fabguard-worker") != null and index("prometheus") != null and index("alertmanager") != null)'
 }
 
 prometheus_sees_alertmanager() {
@@ -458,11 +465,12 @@ prometheus_rules_are_healthy() {
   jq -e '[.data.groups[].rules[] | select(.health != "ok")] | length == 0' "$SMOKE_DIR/rules.json" >/dev/null
 }
 
+# Watchdog is the one alert that is supposed to fire on a healthy stack (it is the heartbeat).
 all_alerts_inactive() {
   curl -fsS --max-time 10 "$PROM/api/v1/rules" -o "$SMOKE_DIR/rules.json" || return 1
-  jq -e '[.data.groups[].rules[] | select(.type == "alerting" and .state != "inactive")] | length == 0' \
+  jq -e '[.data.groups[].rules[] | select(.type == "alerting" and .name != "Watchdog" and .state != "inactive")] | length == 0' \
     "$SMOKE_DIR/rules.json" >/dev/null || {
-    jq -c '[.data.groups[].rules[] | select(.type == "alerting" and .state != "inactive") | {name, state}]' \
+    jq -c '[.data.groups[].rules[] | select(.type == "alerting" and .name != "Watchdog" and .state != "inactive") | {name, state}]' \
       "$SMOKE_DIR/rules.json" >&2
     return 1
   }
@@ -505,6 +513,14 @@ sink_received() {
       '[.[].alerts[] | select(.labels.alertname == $name and .status == $status)] | length > 0'
 }
 
+# The Watchdog heartbeat is routed to the sink's /watchdog endpoint: at least two arrivals mean the
+# route repeats it, not just that it fired once.
+watchdog_heartbeat_repeats() {
+  compose exec -T alert-sink python -c \
+    "import sys, urllib.request; sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:5001/watchdog', timeout=5).read().decode())" \
+    | jq -e '.count >= 2 and .seconds_since_last < 120'
+}
+
 alertmanager_has_alert() {
   curl -fsS --max-time 10 "$ALERTMANAGER/api/v2/alerts" \
     | jq -e --arg name "$1" '[.[] | select(.labels.alertname == $name)] | length > 0'
@@ -526,7 +542,7 @@ check_alert_delivery() {
 check_observability() {
   log "Prometheus and Grafana"
   wait_for "Prometheus is ready" curl -fsS --max-time 5 "$PROM/-/ready"
-  wait_for "Prometheus scrapes the API and the worker (both targets up)" prometheus_targets_up
+  wait_for "Prometheus scrapes the API, the worker, itself and Alertmanager (all targets up)" prometheus_targets_up
   wait_for "Alertmanager is ready" curl -fsS --max-time 5 "$ALERTMANAGER/-/ready"
   wait_for "Prometheus has discovered Alertmanager" prometheus_sees_alertmanager
   # Prometheus reports health "unknown" for a rule group until its first evaluation, so poll.
@@ -542,6 +558,8 @@ check_observability() {
   wait_for "the dashboard says the database is reachable from the API" \
     dashboard_panel_equals "Database reachable from the API" 1
   check_alert_delivery
+  wait_for "the Watchdog alert is firing in Prometheus" alert_state_is Watchdog firing
+  wait_for "the Watchdog heartbeat reaches its own receiver and repeats" watchdog_heartbeat_repeats
   wait_for "every dashboard query evaluates and the traffic-fed panels have series" \
     dashboard_queries_return_series
   wait_for "Grafana is healthy" curl -fsS --max-time 5 "$GRAFANA/api/health"
@@ -591,31 +609,73 @@ check_least_privilege() {
   check_database_privileges
 }
 
-# The API, worker and UI connect as the data-only role, never as the owner/superuser that runs
-# migrations (compose.yaml, deploy/k8s/base/config/runtime_role.sql).
+# The API, worker and UI each connect as their own data-only role, never as the owner/superuser that
+# runs migrations (compose.yaml, deploy/k8s/base/config/runtime_role.sql).
 check_database_privileges() {
-  local service url
+  local service url user
   for service in api worker ui; do
+    user="$(role_for "$service")"
     url="$(env_value "$service" FABGUARD_DATABASE_URL)"
-    [[ "$url" == *"://fabguard_app:"* ]] || die "$service does not connect as the runtime role fabguard_app"
+    [[ "$url" == *"://$user:"* ]] || die "$service does not connect as its runtime role $user"
     [[ "$url" != *"$POSTGRES_PASSWORD"* ]] || die "$service holds the database owner's password"
   done
-  pass "api, worker and ui connect as the runtime role, not the owner"
-  [[ "$(psql_as_owner "select rolsuper or rolcreaterole or rolcreatedb from pg_roles where rolname = 'fabguard_app'")" = "f" ]] \
-    || die "the runtime role is a superuser or can create roles or databases"
-  pass "the runtime role is not a superuser and cannot create roles or databases"
+  pass "api, worker and ui connect as their own runtime roles, not the owner"
+  for user in fabguard_app fabguard_worker fabguard_ui; do
+    [[ "$(psql_as_owner "select rolsuper or rolcreaterole or rolcreatedb from pg_roles where rolname = '$user'")" = "f" ]] \
+      || die "$user is a superuser or can create roles or databases"
+  done
+  pass "the runtime roles are not superusers and cannot create roles or databases"
   local statement
-  for statement in "drop table incidents" "alter table incidents add column smoke_probe int" \
-    "drop extension vector" "truncate incidents" "delete from reports" \
-    "create table smoke_probe (i int)"; do
-    if psql_as_runtime "$statement" >/dev/null 2>&1; then
-      die "the runtime role was allowed to run: $statement"
+  for user in fabguard_app fabguard_worker fabguard_ui; do
+    for statement in "drop table incidents" "alter table incidents add column smoke_probe int" \
+      "drop extension vector" "truncate incidents" "delete from reports" \
+      "create table smoke_probe (i int)"; do
+      if psql_as "$user" "$statement" >/dev/null 2>&1; then
+        die "$user was allowed to run: $statement"
+      fi
+    done
+    [[ "$(psql_as "$user" "select count(*) from incidents")" =~ ^[0-9]+$ ]] \
+      || die "$user cannot read the incidents table"
+  done
+  pass "no runtime role can drop, alter or create a table, drop an extension, truncate or delete; each can read"
+  # Table-level boundaries (where false: the privilege is checked, no row is touched).
+  # Approvals and tickets: only the API inserts them, and nobody updates them.
+  local table
+  for table in approvals tickets; do
+    psql_as fabguard_app "insert into $table select * from $table where false" >/dev/null 2>&1 \
+      || die "the API role cannot insert into $table"
+    for user in fabguard_worker fabguard_ui; do
+      if psql_as "$user" "insert into $table select * from $table where false" >/dev/null 2>&1; then
+        die "$user can insert into $table"
+      fi
+    done
+    for user in fabguard_app fabguard_worker fabguard_ui; do
+      if psql_as "$user" "update $table set created_at = created_at where false" >/dev/null 2>&1; then
+        die "$user can update $table"
+      fi
+    done
+  done
+  pass "only the API role can insert approvals and tickets, and no runtime role can update them"
+  psql_as fabguard_worker "update event_deliveries set status = status where false" >/dev/null 2>&1 \
+    || die "the worker role cannot update event_deliveries"
+  psql_as fabguard_worker "update reports set status = status where false" >/dev/null 2>&1 \
+    || die "the worker role cannot update reports"
+  psql_as fabguard_worker "update checkpoints set thread_id = thread_id where false" >/dev/null 2>&1 \
+    || die "the worker role cannot update the checkpoints"
+  if psql_as fabguard_app "update checkpoints set thread_id = thread_id where false" >/dev/null 2>&1; then
+    die "the API role can write the worker's checkpoints"
+  fi
+  for table in incidents event_deliveries investigation_revisions reports; do
+    if psql_as fabguard_ui "update $table set created_at = created_at where false" >/dev/null 2>&1; then
+      die "the UI role can update $table"
     fi
   done
-  pass "the runtime role cannot drop, alter or create a table, drop an extension, truncate or delete"
-  [[ "$(psql_as_runtime "select count(*) from incidents")" =~ ^[0-9]+$ ]] \
-    || die "the runtime role cannot read the incidents table"
-  pass "the runtime role can read the application tables"
+  if psql_as fabguard_ui "update checkpoints set thread_id = thread_id where false" >/dev/null 2>&1; then
+    die "the UI role can write the worker's checkpoints"
+  fi
+  psql_as fabguard_ui "insert into artifact_references select * from artifact_references where false" \
+    >/dev/null 2>&1 || die "the UI role cannot register artifacts"
+  pass "the worker writes the pipeline tables, the API cannot write checkpoints, the UI only registers artifacts"
   local applied expected
   applied="$(psql_as_owner "select count(*) from schema_migrations")"
   expected="$(find "$ROOT/migrations" -name '[0-9]*.sql' | wc -l | tr -d ' ')"
@@ -623,15 +683,31 @@ check_database_privileges() {
   pass "fabguard-init recorded all $expected migrations in schema_migrations"
 }
 
+# role_for SERVICE: the PostgreSQL role that service connects as.
+role_for() {
+  case "$1" in
+    api) echo fabguard_app ;;
+    worker) echo fabguard_worker ;;
+    ui) echo fabguard_ui ;;
+  esac
+}
+
 # psql_as_owner SQL: through the local socket of the postgres container (trust authentication).
 psql_as_owner() {
   compose exec -T postgres psql -U fabguard -d fabguard -Atc "$1" | tr -d '\r'
 }
 
-# psql_as_runtime SQL: over TCP with the runtime role's password, like the application does.
-psql_as_runtime() {
-  compose exec -T -e PGPASSWORD="$FABGUARD_RUNTIME_DB_PASSWORD" postgres \
-    psql -h 127.0.0.1 -U fabguard_app -d fabguard -v ON_ERROR_STOP=1 -Atc "$1" | tr -d '\r'
+# psql_as ROLE SQL: over TCP with that runtime role's password, like the application does.
+psql_as() {
+  local password
+  case "$1" in
+    fabguard_app) password="$FABGUARD_RUNTIME_DB_PASSWORD" ;;
+    fabguard_worker) password="$FABGUARD_WORKER_DB_PASSWORD" ;;
+    fabguard_ui) password="$FABGUARD_UI_DB_PASSWORD" ;;
+    *) die "unknown role $1" ;;
+  esac
+  compose exec -T -e PGPASSWORD="$password" postgres \
+    psql -h 127.0.0.1 -U "$1" -d fabguard -v ON_ERROR_STOP=1 -Atc "$2" | tr -d '\r'
 }
 
 api_readyz_is_503() {

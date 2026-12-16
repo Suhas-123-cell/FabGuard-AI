@@ -22,6 +22,8 @@ Image tags and digests are pinned in `compose.yaml` and the `Makefile`.
 | Job | Target | Series |
 | --- | --- | --- |
 | `fabguard-api` | `api:8000/metrics` | `fabguard_http_requests_total{method,route,status}`, `fabguard_http_request_duration_seconds{method,route}`, `fabguard_events_ingested_total{result}`, `fabguard_approvals_total{result}`, `fabguard_deliveries_pending`, `process_*` |
+| `prometheus` | `localhost:9090/metrics` | `up` (for `FabGuardMonitoringTargetDown`) |
+| `alertmanager` | `alertmanager:9093/metrics` | `up` (for `FabGuardMonitoringTargetDown`) |
 | `fabguard-worker` | `worker:9100/metrics` | `fabguard_investigations_total{outcome}`, `fabguard_investigation_duration_seconds`, `fabguard_worker_last_poll_timestamp_seconds`, `fabguard_deliveries_pending`, `process_*` |
 
 Things that are easy to get wrong when querying:
@@ -45,7 +47,7 @@ things to check.
 | --- | --- | --- |
 | `FabGuardApiDown` | the API target is down for 2m | critical |
 | `FabGuardWorkerDown` | the worker target is down for 2m | critical |
-| `FabGuardReadinessFailing` | `/readyz` (or `/health`) returned 503 for 5m | critical |
+| `FabGuardReadinessFailing` | `/readyz` (or `/health`) answered 503 in each of the last 5m of evaluations (the rate is over the last minute, so it clears about a minute after the last 503 and a short outage that is already over does not page) | critical |
 | `FabGuardDatabaseUnreachableFromApi` | the API is up but stopped reporting the pending gauge for 3m | critical |
 | `FabGuardHighServerErrorRate` | more than 5% of non-probe requests are 5xx for 10m, with at least 0.05 non-probe requests/s | warning |
 | `FabGuardHighLatencyP95` | API p95 above 1s for 10m (non-probe routes), with at least 0.05 requests/s | warning |
@@ -54,6 +56,17 @@ things to check.
 | `FabGuardWorkerStalled` | the worker has not completed a poll or graph-node step for 5m (its own `/livez` is 503 from 3m) | critical |
 | `FabGuardDeliveriesBacklogGrowing` | pending above zero and above its value 15m earlier, for 15m | warning |
 | `FabGuardDeliveriesNotDraining` | the backlog never reached zero in 30m | warning |
+| `Watchdog` | always (`vector(1)`): the heartbeat. Routed to its own receiver (`/watchdog` on the sink, about every minute); its absence is the sign that Prometheus, Alertmanager or the route is broken | none |
+| `FabGuardMonitoringTargetDown` | the `prometheus` or `alertmanager` scrape target is down for 2m | critical |
+| `FabGuardTargetMissing` | there is no `up` series for the API or the worker at all for 5m (the `== 0` alerts cannot see a target that service discovery dropped) | critical |
+| `FabGuardRestartLoop` | the API or worker process start time changed 3 or more times in 15m (crash loop, OOM kill, failed liveness probe); works the same on Compose and Kubernetes because it uses `process_start_time_seconds`, not kube-state-metrics | warning |
+
+`FabGuardWorkerDown` also covers a worker that crash-loops (most scrapes fail while it restarts); its
+runbook says so. The Watchdog only helps if something outside this stack pages when the heartbeat
+stops: here the receiver is the local sink, which records the count and the age of the last one
+(`GET /watchdog`) and pages nobody. The Streamlit UI exports no metrics, so nothing in Prometheus
+watches it (the Compose, Kubernetes and ECS health checks restart it; there is no alert for a UI that
+keeps failing them).
 
 The thresholds are starting points for a demo-sized deployment, not tuned against production
 traffic. The worker's `/metrics` keeps answering even when its poll loop is stuck, so `up` alone
@@ -83,12 +96,17 @@ make obs-validate
   that must fire it and one that must not (a single 5xx on an idle API, a backlog that drains, a
   healthy investigation stream, probe-only traffic during a database outage, real 5xx hidden among
   probes, an LLM outage that only shows as `infrastructure_error`).
+- The Watchdog, monitoring-target, missing-target and restart-loop alerts each have a case that
+  fires and one that does not, and `FabGuardReadinessFailing` has cases for an outage that resolves
+  (it must be inactive a minute and a half after the last 503) and a short one that must not page.
 - `scripts/check_observability.py` imports the real metric classes and fails if any dashboard panel
   or alert rule queries a metric or label the code does not export, or an alert has no runbook.
 
-`scripts/smoke_test.sh` (`make smoke`) goes further against a live stack: both targets must be up,
-all rules must load and evaluate without error, Prometheus must have discovered Alertmanager, no
-alert condition may be true (every alert `inactive`) on a healthy stack, the dashboard must say the
+`scripts/smoke_test.sh` (`make smoke`) goes further against a live stack: all four targets (API,
+worker, Prometheus, Alertmanager) must be up, all rules must load and evaluate without error,
+Prometheus must have discovered Alertmanager, no alert condition may be true (every alert `inactive`
+except the Watchdog, which must be `firing` and reach its receiver at least twice) on a healthy
+stack, the dashboard must say the
 database is reachable, an alert handed to Alertmanager must arrive at the webhook receiver, every
 dashboard query must evaluate (the traffic-fed ones must return series), and Grafana must serve the
 provisioned dashboard and a healthy Prometheus datasource.
@@ -98,9 +116,10 @@ provisioned dashboard and a healthy Prometheus datasource.
 `FabGuardDatabaseUnreachableFromApi` to go pending, then firing, appear in Alertmanager and reach the
 webhook receiver; then it starts PostgreSQL again and requires readiness, the panels and the alert to
 recover and the receiver to be told it resolved. The alert waits 3 minutes (`for: 3m`), so the phase
-adds about 5 minutes. It was run once end to end on the Compose stack, on an earlier tree (88 checks passed, 5 minutes;
-the default smoke test has grown since and this phase was not re-run on the current tree).
-It is not part of CI.
+adds about 5 minutes. `.github/workflows/chaos.yml` runs the whole thing weekly (Mondays 03:17 UTC)
+and on demand (`workflow_dispatch`); `ci.yml`'s smoke job does not include it. That workflow has been
+added but has not run on GitHub yet; the same script was run locally on this tree (the result is in
+`docs/DEVOPS.md`).
 
 ## Not covered
 

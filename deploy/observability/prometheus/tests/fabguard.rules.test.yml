@@ -162,19 +162,49 @@ tests:
               summary: "The API is up but cannot report fabguard_deliveries_pending"
               runbook: "The gauge is computed from the database at scrape time and is left out when the database does not answer within 2 seconds. Same causes as FabGuardReadinessFailing, and it fires even when nothing is calling /readyz."
 
-  - interval: 1m
-    name: readiness failing
+  # Probes arrive every 15 s in the real stack, so these series use a 15 s step: a 1 minute rate window
+  # needs at least two samples. 10 failed probes per step for the first 10 minutes, then none.
+  - interval: 15s
+    name: readiness failing fires during the outage and is resolved a minute after it
     input_series:
       - series: 'fabguard_http_requests_total{method="GET", route="/readyz", status="503"}'
-        values: "0+10x20"
+        values: "0+10x40 400x120"
     alert_rule_test:
-      - eval_time: 15m
+      - eval_time: 4m
+        alertname: FabGuardReadinessFailing
+        exp_alerts: []
+      - eval_time: 8m
         alertname: FabGuardReadinessFailing
         exp_alerts:
           - exp_labels: {severity: critical}
             exp_annotations:
               summary: "/readyz has been returning 503 for 5 minutes"
-              runbook: "/readyz returns 503 when the event_deliveries table cannot be queried within 3 seconds. Check PostgreSQL (`docker compose ps postgres`, connection limits, disk, failover) and whether migrations ran (`fabguard-init`)."
+              runbook: "/readyz returns 503 when the event_deliveries table cannot be queried within 3 seconds. Check PostgreSQL (`docker compose ps postgres`, connection limits, disk, failover) and whether migrations ran (`fabguard-init`). The expression looks at the last minute only, so the alert clears about a minute after the last 503 and is never sent for an outage that is already over."
+      # The last 503 is at minute 10. With a 5 minute window the old expression was still true here
+      # and fired a notification for an incident that had ended 90 seconds earlier.
+      - eval_time: 11m30s
+        alertname: FabGuardReadinessFailing
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: FabGuardReadinessFailing
+        exp_alerts: []
+
+  - interval: 15s
+    name: a short readiness outage does not page after it has ended
+    input_series:
+      # 3 minutes of 503s, then healthy
+      - series: 'fabguard_http_requests_total{method="GET", route="/readyz", status="503"}'
+        values: "0+10x12 120x120"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: FabGuardReadinessFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: FabGuardReadinessFailing
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: FabGuardReadinessFailing
+        exp_alerts: []
 
   - interval: 1m
     name: worker down
@@ -188,7 +218,7 @@ tests:
           - exp_labels: {severity: critical, job: fabguard-worker, instance: "worker:9100"}
             exp_annotations:
               summary: "The FabGuard worker target is not answering scrapes"
-              runbook: "No worker means no investigations are run and deliveries pile up. Check the worker container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another worker reclaims the delivery."
+              runbook: "No worker means no investigations are run and deliveries pile up. Check the worker container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another worker reclaims the delivery. This alert also covers a crash loop (the container exits and is restarted, so most scrapes fail): `docker compose ps worker` shows `Restarting`, and FabGuardRestartLoop names the loop when the process lives long enough to be scraped."
 
   - interval: 1m
     name: worker stalled fires when the poll timestamp stops advancing, not while it advances
@@ -284,3 +314,72 @@ tests:
       - eval_time: 25m
         alertname: FabGuardInfrastructureErrors
         exp_alerts: []
+
+  - interval: 1m
+    name: the watchdog always fires
+    input_series:
+      - series: 'up{job="fabguard-api", instance="api:8000"}'
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: none}
+            exp_annotations:
+              summary: "Always firing: proves that rule evaluation and notification delivery work"
+              runbook: "This alert is meant to fire all the time. Alertmanager sends it to its own receiver (`watchdog`, repeated every minute), and something outside the failure domain must page when that heartbeat STOPS: if it does, Prometheus, Alertmanager or the route between them is down and no other alert can be trusted. In the Compose stack the receiver is alert-sink (`GET /watchdog` shows the count and the age of the last heartbeat) and nothing pages on its absence; a real deployment needs a dead-man's-switch service for that. Never silence it."
+
+  - interval: 1m
+    name: a dead Alertmanager or Prometheus target alerts, healthy ones do not
+    input_series:
+      - series: 'up{job="alertmanager", instance="alertmanager:9093"}'
+        values: "1 1 0 0 0 0 0 0"
+      - series: 'up{job="prometheus", instance="prometheus:9090"}'
+        values: "1x8"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FabGuardMonitoringTargetDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: FabGuardMonitoringTargetDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: alertmanager, instance: "alertmanager:9093"}
+            exp_annotations:
+              summary: "Prometheus or Alertmanager is not answering scrapes"
+              runbook: "`docker compose ps prometheus alertmanager` or the pods in the monitoring namespace, and their logs. A dead Alertmanager cannot deliver this alert: the Watchdog heartbeat stopping is the signal that catches it."
+
+  - interval: 1m
+    name: a scrape target that vanished from service discovery alerts, one that is present does not
+    input_series:
+      - series: 'up{job="fabguard-api", instance="api:8000"}'
+        values: "1x12"
+      # no fabguard-worker series at all
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FabGuardTargetMissing
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FabGuardTargetMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-worker}
+            exp_annotations:
+              summary: "Prometheus has no scrape target for the API or the worker at all"
+              runbook: "FabGuardApiDown and FabGuardWorkerDown compare `up` with 0, so they cannot fire when the target is gone from service discovery (a renamed service, a scaled-to-zero Deployment, a broken relabel rule): there is no series to compare. Check Status > Targets and the scrape configuration."
+
+  - interval: 1m
+    name: a restart loop alerts, a single restart does not
+    input_series:
+      # restarted at minutes 3, 5 and 7 (the start time jumps each time)
+      - series: 'process_start_time_seconds{job="fabguard-worker", instance="worker:9100"}'
+        values: "1000 1000 1000 1180 1180 1300 1300 1420 1420 1420 1420 1420"
+      # one restart in the same period
+      - series: 'process_start_time_seconds{job="fabguard-api", instance="api:8000"}'
+        values: "1000 1000 1000 1180 1180 1180 1180 1180 1180 1180 1180 1180"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FabGuardRestartLoop
+        exp_alerts:
+          - exp_labels: {severity: warning, job: fabguard-worker, instance: "worker:9100"}
+            exp_annotations:
+              summary: "The API or the worker restarted 3 or more times in 15 minutes"
+              runbook: "The process start time changed repeatedly: a crash loop, OOM kills or failing liveness probes. `kubectl -n fabguard describe pod` (Last State, Reason, Exit Code) or `docker compose ps` (`Restarting`) and `logs --previous`. A worker that exits after five infrastructure errors in a row (database or LLM provider unreachable) looks like this too. A loop that dies before it can be scraped shows only as FabGuardApiDown or FabGuardWorkerDown."

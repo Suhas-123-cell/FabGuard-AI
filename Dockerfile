@@ -1,26 +1,31 @@
 # syntax=docker/dockerfile:1.7
 #
-# One image for every FabGuard process (API, worker, init, Streamlit UI, monitor); the command is
-# chosen per service in compose.yaml / Kubernetes. Digests pin the multi-arch index, so amd64 CI and
-# arm64 laptops resolve the same reviewed bytes. Bump tag and digest together.
+# Two targets from one file (digests pin the multi-arch index, so amd64 CI and arm64 laptops resolve
+# the same reviewed bytes; bump tag and digest together):
 #
-# Why one image, and what that costs. Measured on the built image (`python -c "import fabguard.api"`
-# and the same for fabguard.worker and fabguard.initialize, then looking at sys.modules): the API,
-# the worker and init import none of streamlit, pyarrow, matplotlib, fontTools, scipy, scikit-learn
-# or pandas (the worker and init import numpy; the API not even that). Only the UI, `fabguard-replay`
-# and `fabguard-monitor` do. Those seven packages are about 400 MB of the 718 MB site-packages
-# (pyarrow 130, scipy 86, scikit-learn 43, streamlit 40, pandas 39, matplotlib 31, fontTools 30 MB),
-# so API and worker pods pull and carry the UI and detector stack they never run. A second, slimmer
-# target is possible (`uv sync --no-install-package ...` for those packages, checked by the three
-# imports above) but would mean two images to build, scan, attest, tag and pin in compose, Kubernetes,
-# ECS and the three workflows. It has not been built; one image keeps every deployment on the exact
-# bytes that CI scanned and smoke-tested.
+#   runtime (the default, the last stage): everything, for the Streamlit UI, `fabguard-replay` and
+#           `fabguard-monitor`, which need streamlit, pyarrow, pandas, matplotlib, scipy and
+#           scikit-learn, plus the packages only they pull in.
+#   slim    (`--target slim`): the same image without those six packages and their exclusive
+#           dependencies (29 packages, the SLIM_EXCLUDED build argument below), and without app.py and
+#           reports/, for the processes that never import them: the API (`fabguard.api`), the worker
+#           (`fabguard.worker`) and init (`fabguard.initialize`). scripts/check_images.sh imports
+#           exactly those three modules in a `docker run` and asserts the excluded packages are
+#           absent from slim and importable in runtime; the CI image job runs it on every build.
+#
+# Measured once, on a local build (linux/arm64, Colima): /opt/venv is 741 MB in runtime and 214 MB in
+# slim; `docker image inspect` reports 274 MB and 113 MB (that is the image store's size, not the
+# uncompressed layer total). Pull time, scan surface and cold start scale with size.
+#
+# compose.yaml runs api, worker, init and alert-sink from `slim` and the UI and monitor from `runtime`.
+# Kubernetes and ECS still run `runtime` for every workload (one image tag to scan, attest and pin);
+# moving them to `slim` means a second image name in ECR/ghcr, the overlays and the three workflows.
 
 # ghcr.io/astral-sh/uv:0.11.16
 FROM ghcr.io/astral-sh/uv:0.11.16@sha256:440fd6477af86a2f1b38080c539f1672cd22acb1b1a47e321dba5158ab08864d AS uv
 
 # python:3.12-slim-bookworm
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder-base
 COPY --from=uv /uv /usr/local/bin/uv
 # Use the image's own interpreter (never download one) and install into /opt/venv, the same path
 # the runtime stage copies it to, so shebangs and pyvenv.cfg stay valid.
@@ -30,9 +35,12 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON=/usr/local/bin/python \
     UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /build
-# Dependencies first so source edits do not invalidate this layer. The optional `bge` extra
-# (fastembed, ONNX) is deliberately not requested; only the locked default dependencies install.
 COPY pyproject.toml uv.lock ./
+
+# The full environment. Dependencies first so source edits do not invalidate this layer. The optional
+# `bge` extra (fastembed, ONNX) is deliberately not requested; only the locked default dependencies
+# install.
+FROM builder-base AS builder
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project --no-editable
 COPY src ./src
@@ -43,8 +51,27 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN find /opt/venv -type d -name tests -prune -exec rm -rf {} + \
     && rm -f /opt/venv/.lock
 
+# The same environment without the UI and detector stack. SLIM_EXCLUDED is the closure of what only
+# streamlit, pyarrow, pandas, matplotlib, scipy and scikit-learn need: the lock's dependency graph
+# minus everything still reachable from the other direct dependencies (29 packages). A package that is
+# missing from this list just installs (a bigger image), so the list cannot break the build; one that
+# is listed but needed fails the import check below and in CI, not at runtime.
+FROM builder-base AS builder-slim
+ARG SLIM_EXCLUDED="altair attrs contourpy cycler fonttools itsdangerous jinja2 jsonschema jsonschema-specifications kiwisolver markupsafe matplotlib narwhals pandas pillow protobuf pyarrow pydeck pyparsing python-dateutil python-multipart referencing rpds-py scikit-learn scipy six streamlit threadpoolctl watchdog"
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eu; set --; \
+    for package in $SLIM_EXCLUDED; do set -- "$@" --no-install-package "$package"; done; \
+    uv sync --frozen --no-dev --no-install-project --no-editable "$@"
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eu; set --; \
+    for package in $SLIM_EXCLUDED; do set -- "$@" --no-install-package "$package"; done; \
+    uv sync --frozen --no-dev --no-editable "$@"
+RUN find /opt/venv -type d -name tests -prune -exec rm -rf {} + \
+    && rm -f /opt/venv/.lock
+
 # python:3.12-slim-bookworm
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime-base
 
 ARG VERSION=dev
 ARG REVISION=unknown
@@ -109,6 +136,21 @@ RUN groupadd --gid 10001 fabguard \
     && install -d -m 0755 /app/data
 
 WORKDIR /app
+
+# The API, the worker and init: no UI, no detector stack, no app.py, no evaluation reports. The
+# probes and the command are defined by the consumers, as for `runtime` below.
+FROM runtime-base AS slim
+COPY --from=builder-slim /opt/venv /opt/venv
+COPY migrations ./migrations
+COPY references ./references
+COPY manifests ./manifests
+
+USER 10001:10001
+EXPOSE 8000
+CMD ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+
+# The last stage, so a plain `docker build .` produces this one: every process, the UI included.
+FROM runtime-base AS runtime
 COPY --from=builder /opt/venv /opt/venv
 COPY app.py ./
 COPY migrations ./migrations

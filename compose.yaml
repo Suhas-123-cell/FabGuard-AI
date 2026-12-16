@@ -11,12 +11,16 @@
 # a LOCAL-ONLY default below so a fresh clone starts; the defaults are not secrets and must never be
 # used anywhere reachable from a network. Host ports are bound to 127.0.0.1 only.
 #
-# Database access (least privilege): `db-roles` creates the data-only role `fabguard_app` as the
-# owner, `init` migrates as the owner, and the API, worker, UI and monitor connect as `fabguard_app`,
-# which cannot drop or alter a table or an extension. Its password is FABGUARD_RUNTIME_DB_PASSWORD
-# (LOCAL-ONLY default below); changing it takes effect the next time `db-roles` runs, which is every
-# `up`. It has no CREATE on schema public either: `init` creates every table, including the LangGraph
-# checkpoint tables, and the worker does not run DDL at start (deploy/k8s/base/config/runtime_role.sql).
+# Database access (least privilege): `init` migrates as the owner, then `db-roles` (also as the owner)
+# creates three data-only roles, one per kind of process, each with only the table privileges it needs
+# (deploy/k8s/base/config/runtime_role.sql lists them): `fabguard_app` for the API (the only role that
+# can insert approvals and tickets, and none can update or delete them), `fabguard_worker` for the
+# worker (investigations, reports and checkpoints, no write to approvals or tickets) and
+# `fabguard_ui` for the UI and the monitor (registers evidence artifacts, nothing else). None can drop
+# or alter a table or an extension, or create anything in schema public. The passwords are
+# FABGUARD_RUNTIME_DB_PASSWORD, FABGUARD_WORKER_DB_PASSWORD and FABGUARD_UI_DB_PASSWORD (LOCAL-ONLY
+# defaults below); a change takes effect the next time `db-roles` runs, which is every `up`. Each role
+# is shared by every container of its kind (and the UI role by the UI and the monitor).
 #
 # The model is not needed to start the stack. API, worker and init never load it. Only the UI replay
 # view and `fabguard-replay` read runs/<run>/model.joblib (+ .sha256) and data/; when the model is
@@ -41,14 +45,21 @@ x-env-base: &env-base
   # Hash vectors only: the bge extra (fastembed) is not part of the image.
   FABGUARD_EMBEDDER: hash
 
-# Two database identities (least privilege, here for the database as well as for the environment).
+# Four database identities (least privilege, here for the database as well as for the environment).
 # `fabguard` is the owner and a superuser: it creates the schema and the extension and is used by
-# `db-roles` and `init` only. `fabguard_app` is created by `db-roles` with data access only (see
-# deploy/k8s/base/config/runtime_role.sql: it cannot drop or alter a table or an extension) and is
-# what the API, the worker, the UI and the monitor connect as.
-x-env-db: &env-db
+# `init` and `db-roles` only. The other three are created by `db-roles` with data access only (see
+# deploy/k8s/base/config/runtime_role.sql for each one's tables): `fabguard_app` is the API's,
+# `fabguard_worker` the worker's, `fabguard_ui` the UI's and the monitor's. The API and the UI do not
+# use LangGraph checkpoints, so they get the one database URL only.
+x-env-db-api: &env-db-api
   FABGUARD_DATABASE_URL: postgresql+psycopg://${FABGUARD_RUNTIME_DB_USER:-fabguard_app}:${FABGUARD_RUNTIME_DB_PASSWORD:-fabguard-app}@postgres:5432/fabguard
-  FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://${FABGUARD_RUNTIME_DB_USER:-fabguard_app}:${FABGUARD_RUNTIME_DB_PASSWORD:-fabguard-app}@postgres:5432/fabguard
+
+x-env-db-worker: &env-db-worker
+  FABGUARD_DATABASE_URL: postgresql+psycopg://${FABGUARD_WORKER_DB_USER:-fabguard_worker}:${FABGUARD_WORKER_DB_PASSWORD:-fabguard-worker}@postgres:5432/fabguard
+  FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://${FABGUARD_WORKER_DB_USER:-fabguard_worker}:${FABGUARD_WORKER_DB_PASSWORD:-fabguard-worker}@postgres:5432/fabguard
+
+x-env-db-ui: &env-db-ui
+  FABGUARD_DATABASE_URL: postgresql+psycopg://${FABGUARD_UI_DB_USER:-fabguard_ui}:${FABGUARD_UI_DB_PASSWORD:-fabguard-ui}@postgres:5432/fabguard
 
 x-env-db-owner: &env-db-owner
   FABGUARD_DATABASE_URL: postgresql+psycopg://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
@@ -91,6 +102,13 @@ x-app: &app
   tmpfs:
     - /tmp:size=64m,mode=1777
 
+# The API, the worker, init and the alert sink import none of the UI and detector stack, so they run the
+# `slim` Dockerfile target (about 40% of the size of the full image; see the Dockerfile header). The UI
+# and the monitor need the full `runtime` image.
+x-app-slim: &app-slim
+  <<: *app
+  image: ${FABGUARD_SLIM_IMAGE:-fabguard-ai:local-slim}
+
 x-limits-small: &limits-small
   limits: {cpus: "1.0", memory: 512M, pids: 256}
 
@@ -126,10 +144,10 @@ services:
       resources:
         limits: {cpus: "1.0", memory: 768M, pids: 256}
 
-  # Creates (or refreshes) the data-only role the API, worker, UI and monitor connect as. One-shot,
-  # as the owner, before `init`, so the tables `init` creates carry the grants (default privileges).
-  # It runs psql from the same pgvector image the database uses; the script reads the role name and
-  # password from the environment (\getenv), so neither is on a command line.
+  # Creates (or refreshes) the three data-only roles (API, worker, UI and monitor). One-shot, as the
+  # owner, AFTER `init`: the grants are per table, so the tables must exist. It runs psql from the same
+  # pgvector image the database uses; the script reads the role names and passwords from the
+  # environment (\getenv), so none is on a command line.
   db-roles:
     image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/runtime_role.sql"]
@@ -149,24 +167,31 @@ services:
       PGDATABASE: fabguard
       FABGUARD_RUNTIME_DB_USER: ${FABGUARD_RUNTIME_DB_USER:-fabguard_app}
       FABGUARD_RUNTIME_DB_PASSWORD: ${FABGUARD_RUNTIME_DB_PASSWORD:-fabguard-app} # LOCAL-ONLY default
+      FABGUARD_WORKER_DB_USER: ${FABGUARD_WORKER_DB_USER:-fabguard_worker}
+      FABGUARD_WORKER_DB_PASSWORD: ${FABGUARD_WORKER_DB_PASSWORD:-fabguard-worker} # LOCAL-ONLY default
+      FABGUARD_UI_DB_USER: ${FABGUARD_UI_DB_USER:-fabguard_ui}
+      FABGUARD_UI_DB_PASSWORD: ${FABGUARD_UI_DB_PASSWORD:-fabguard-ui} # LOCAL-ONLY default
     volumes:
       - ./deploy/k8s/base/config/runtime_role.sql:/runtime_role.sql:ro
     depends_on:
-      postgres:
-        condition: service_healthy
+      init:
+        condition: service_completed_successfully
     deploy:
       resources:
         limits: {cpus: "0.5", memory: 128M, pids: 64}
 
   # Applies migrations, creates the LangGraph checkpoint tables and indexes the reference corpus.
-  # The only service that connects as the owner.
+  # Connects as the owner (`db-roles`, which runs after it, is the only other service that does).
   init:
-    <<: *app
-    # The only service with a build section. Every service runs the same image, and several services
-    # building the same tag at once race on the image store ("image already exists"). All other
-    # services depend on init, directly or through api, so `up --build` still builds exactly once.
+    <<: *app-slim
+    # Two services have a build section, one per image tag: this one builds the slim target for init, api,
+    # worker and alert-sink, and `ui` builds the full image for itself and the monitor. Several services
+    # building the SAME tag at once race on the image store ("image already exists"), so each tag has
+    # exactly one builder. Everything else depends on init or ui, directly or through api, so
+    # `up --build` still builds each image exactly once.
     build:
       context: .
+      target: slim
       args:
         VERSION: ${FABGUARD_VERSION:-dev}
         REVISION: ${FABGUARD_REVISION:-unknown}
@@ -177,18 +202,18 @@ services:
     environment:
       <<: [*env-base, *env-db-owner]
     depends_on:
-      db-roles:
-        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     deploy:
       resources: *limits-small
 
   api:
-    <<: *app
+    <<: *app-slim
     command:
       ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     # The API holds all three role tokens (it authenticates the callers). No LLM key.
     environment:
-      <<: [*env-base, *env-db, *env-tokens]
+      <<: [*env-base, *env-db-api, *env-tokens]
     ports:
       - "127.0.0.1:${FABGUARD_API_PORT:-8000}:8000"
     volumes:
@@ -206,20 +231,20 @@ services:
       retries: 6
       start_period: 20s
     depends_on:
-      init:
+      db-roles:
         condition: service_completed_successfully
     deploy:
       resources: *limits-small
 
   worker:
-    <<: *app
+    <<: *app-slim
     command: ["fabguard-worker"]
     # SIGTERM stops claiming, lets the in-flight investigation run for FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS
     # (20) plus at most one LLM call (FABGUARD_LLM_TIMEOUT_SECONDS, 25), then releases the delivery.
     stop_grace_period: 60s
     # The worker needs the database and the LLM key, and no role token.
     environment:
-      <<: [*env-base, *env-db, *env-llm]
+      <<: [*env-base, *env-db-worker, *env-llm]
       FABGUARD_WORKER_METRICS_PORT: "9100"
     volumes:
       - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs:ro
@@ -237,7 +262,7 @@ services:
       retries: 4
       start_period: 30s
     depends_on:
-      init:
+      db-roles:
         condition: service_completed_successfully
     deploy:
       resources:
@@ -245,6 +270,14 @@ services:
 
   ui:
     <<: *app
+    # Builds the full image (the Dockerfile's last stage), which the monitor reuses.
+    build:
+      context: .
+      target: runtime
+      args:
+        VERSION: ${FABGUARD_VERSION:-dev}
+        REVISION: ${FABGUARD_REVISION:-unknown}
+        CREATED: ${FABGUARD_CREATED:-unknown}
     command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
     # The UI has no login, so it holds the least it can: the producer and analyst tokens, no LLM
     # key, and the reviewer token only when FABGUARD_UI_ALLOW_APPROVE is set to a non-empty value.
@@ -253,7 +286,7 @@ services:
     # token (the UI ignores it unless the flag parses as true). With it on, approving is one click
     # for anyone who can reach 127.0.0.1:8501.
     environment:
-      <<: [*env-base, *env-db]
+      <<: [*env-base, *env-db-ui]
       FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
       FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
       FABGUARD_UI_ALLOW_APPROVE: ${FABGUARD_UI_ALLOW_APPROVE:-0}
@@ -292,7 +325,7 @@ services:
     restart: "no"
     # --submit registers the alarm in the database and posts it with the producer token.
     environment:
-      <<: [*env-base, *env-db]
+      <<: [*env-base, *env-db-ui]
       FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
     profiles: ["tools"]
     volumes:
@@ -353,7 +386,7 @@ services:
   # deploy/observability/alertmanager/alertmanager.yml for how to page a real receiver instead. It
   # runs from the application image (only the Python standard library is used) and publishes no port.
   alert-sink:
-    <<: *app
+    <<: *app-slim
     command: ["python", "/alert_sink.py", "5001"]
     profiles: ["observability"]
     volumes:

@@ -8,15 +8,31 @@
 # PagerDuty target needs credentials this repository cannot ship. To page someone, replace
 # `webhook_configs` with an integration (for example `slack_configs` with `api_url_file` pointing at a
 # mounted secret), remove the `alert-sink` service from compose.yaml, and restart Alertmanager.
+#
+# Watchdog (deploy/observability/prometheus/rules/fabguard.rules.yml) fires all the time and has its own
+# route: it is a heartbeat, not an incident. It goes to `/watchdog` on the sink, repeated about
+# every minute, so the sink can show when it last arrived. If that stops, Prometheus, Alertmanager or the
+# route between them is broken. In this stack nothing acts on that; with a real paging service
+# point the `watchdog` receiver at its dead-man's-switch (heartbeat) endpoint.
 route:
   receiver: local
   group_by: [alertname, job]
   group_wait: 10s
   group_interval: 1m
   repeat_interval: 4h
+  routes:
+    - matchers: ['alertname="Watchdog"']
+      receiver: watchdog
+      group_wait: 0s
+      group_interval: 30s
+      repeat_interval: 1m
 
 receivers:
   - name: local
     webhook_configs:
       - url: http://alert-sink:5001/alerts
         send_resolved: true
+  - name: watchdog
+    webhook_configs:
+      - url: http://alert-sink:5001/watchdog
+        send_resolved: false
