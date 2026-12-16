@@ -6,10 +6,23 @@ locals {
   python_probe = "import urllib.request,sys; urllib.request.urlopen(sys.argv[1], timeout=3)"
   efs_volumes  = { runs = var.efs_runs_access_point_id, data = var.efs_data_access_point_id }
 
-  # Non-secret configuration. The database URL has no password: libpq reads PGPASSWORD from the
-  # environment, and PGPASSWORD is injected from the master-credentials secret below.
+  # The three runtime database roles (created by the migrate task from deploy/k8s/base/config/
+  # runtime_role.sql, which lists the table privileges of each): one per kind of process, so a
+  # compromised worker (it handles LLM output) or the unauthenticated UI cannot write approvals or
+  # tickets, and only the migrate task holds the master user. The names are fixed here; the passwords
+  # are in the database-roles secret.
+  db_roles = {
+    api    = "fabguard_app"
+    worker = "fabguard_worker"
+    ui     = "fabguard_ui"
+  }
+
+  # Non-secret configuration. The database URLs have no password: libpq reads PGPASSWORD from the
+  # environment, and PGPASSWORD is injected from a secret below (the role's own password for the
+  # services, the master password for the migrate task only).
+  database_url = { for kind, user in local.db_roles : kind => "postgresql+psycopg://${user}@${var.database_address}:${var.database_port}/${var.database_name}" }
+
   common_env = {
-    FABGUARD_DATABASE_URL  = "postgresql+psycopg://${var.database_username}@${var.database_address}:${var.database_port}/${var.database_name}"
     FABGUARD_LLM_PROVIDER  = var.llm_provider
     FABGUARD_LLM_MODEL     = var.llm_model
     FABGUARD_LLM_BASE_URL  = var.llm_base_url
@@ -21,7 +34,13 @@ locals {
     PGSSLMODE              = "require" # RDS enforces TLS (rds.force_ssl); the image carries no RDS CA bundle to verify against
   }
 
-  db_secret = [{ name = "PGPASSWORD", valueFrom = "${var.database_master_secret_arn}:password::" }]
+  # PGPASSWORD per kind of process. `master` is for the migrate task alone.
+  db_secret = {
+    api    = [{ name = "PGPASSWORD", valueFrom = "${var.database_roles_secret_arn}:api_password::" }]
+    worker = [{ name = "PGPASSWORD", valueFrom = "${var.database_roles_secret_arn}:worker_password::" }]
+    ui     = [{ name = "PGPASSWORD", valueFrom = "${var.database_roles_secret_arn}:ui_password::" }]
+    master = [{ name = "PGPASSWORD", valueFrom = "${var.database_master_secret_arn}:password::" }]
+  }
   # The API authenticates callers, so it holds all three role tokens. The UI has no login: it gets
   # the producer and analyst tokens it replays and reads with, and the reviewer token only when
   # ui_allow_approve is set (the app ignores that token otherwise, so it would be a credential that
@@ -55,8 +74,8 @@ locals {
       command = ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
       port    = 8000
       probe   = "http://127.0.0.1:8000/livez"
-      env     = local.common_env
-      secrets = concat(local.db_secret, local.api_token_secrets)
+      env     = merge(local.common_env, { FABGUARD_DATABASE_URL = local.database_url["api"], FORWARDED_ALLOW_IPS = join(",", var.load_balancer_cidrs) })
+      secrets = concat(local.db_secret["api"], local.api_token_secrets)
       mounts  = { runs = { path = "/app/runs", read_only = true } }
       role    = var.task_role_arns["api"]
     }
@@ -67,8 +86,8 @@ locals {
       command = ["fabguard-worker"]
       port    = 9100
       probe   = "http://127.0.0.1:9100/livez"
-      env     = merge(local.common_env, { FABGUARD_WORKER_METRICS_PORT = "9100" })
-      secrets = concat(local.db_secret, local.llm_secret)
+      env     = merge(local.common_env, { FABGUARD_DATABASE_URL = local.database_url["worker"], FABGUARD_WORKER_METRICS_PORT = "9100" })
+      secrets = concat(local.db_secret["worker"], local.llm_secret)
       mounts  = { runs = { path = "/app/runs", read_only = true } }
       role    = var.task_role_arns["worker"]
     }
@@ -79,8 +98,8 @@ locals {
       command = ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
       port    = 8501
       probe   = "http://127.0.0.1:8501/_stcore/health"
-      env     = merge(local.common_env, var.ui_allow_approve ? { FABGUARD_UI_ALLOW_APPROVE = "true" } : {})
-      secrets = concat(local.db_secret, local.ui_token_secrets)
+      env     = merge(local.common_env, { FABGUARD_DATABASE_URL = local.database_url["ui"] }, var.ui_allow_approve ? { FABGUARD_UI_ALLOW_APPROVE = "true" } : {})
+      secrets = concat(local.db_secret["ui"], local.ui_token_secrets)
       mounts = {
         runs = { path = "/app/runs", read_only = false }
         data = { path = "/app/data", read_only = true }
@@ -100,14 +119,19 @@ locals {
       command = ["fabguard-replay", "--help"]
       port    = null
       probe   = null
-      env     = local.common_env
-      secrets = concat(local.db_secret, [local.token_secret_producer])
+      env     = merge(local.common_env, { FABGUARD_DATABASE_URL = local.database_url["ui"] })
+      secrets = concat(local.db_secret["ui"], [local.token_secret_producer])
       mounts = {
         runs = { path = "/app/runs", read_only = false }
         data = { path = "/app/data", read_only = true }
       }
       role = var.task_role_arns["replay"]
     }
+    # The only task that holds the master user. Two containers, run in this order: `migrate`
+    # (fabguard-init: migrations, extension, checkpoint tables, reference index) and then `roles`
+    # (psql: creates the three runtime roles and grants each its tables; it needs the tables, so it
+    # waits for `migrate` to exit 0). `migrate` is not essential so that `roles` can depend on its
+    # exit code; the task stops when `roles` does. If `migrate` fails, `roles` never starts.
     migrate = {
       cpu     = 256
       memory  = 512
@@ -115,10 +139,13 @@ locals {
       command = ["fabguard-init"]
       port    = null
       probe   = null
-      env     = local.common_env
-      secrets = local.db_secret
-      mounts  = {}
-      role    = null # no AWS API access needed: database password arrives as a secret
+      env = merge(local.common_env, {
+        FABGUARD_DATABASE_URL = "postgresql+psycopg://${var.database_username}@${var.database_address}:${var.database_port}/${var.database_name}"
+      })
+      secrets          = local.db_secret["master"]
+      mounts           = {}
+      role             = null # no AWS API access needed: database passwords arrive as secrets
+      extra_containers = [local.roles_container]
     }
     seed = {
       cpu     = 256
@@ -139,6 +166,36 @@ locals {
       }
       role = var.task_role_arns["seed"]
     }
+  }
+
+  # The second container of the migrate task. psql comes from the same pinned pgvector image as
+  # compose.yaml and Kubernetes. The SQL is the repository's one runtime_role.sql, piped in on stdin:
+  # ECS has no ConfigMap. The master password and the three role passwords arrive as secrets and the
+  # script reads them from the environment itself, so none is on a command line.
+  roles_container = {
+    name      = "roles"
+    image     = var.database_client_image
+    essential = true
+    user      = "999:999" # `postgres` in the image
+    command   = ["sh", "-c", "printf '%s\\n' \"$ROLE_SQL\" | psql -X -v ON_ERROR_STOP=1 -q -f -"]
+    dependsOn = [{ containerName = "migrate", condition = "SUCCESS" }]
+    environment = [for n, v in {
+      HOME                     = "/tmp"
+      PGHOST                   = var.database_address
+      PGPORT                   = tostring(var.database_port)
+      PGUSER                   = var.database_username
+      PGDATABASE               = var.database_name
+      PGSSLMODE                = "require"
+      FABGUARD_RUNTIME_DB_USER = local.db_roles["api"]
+      FABGUARD_WORKER_DB_USER  = local.db_roles["worker"]
+      FABGUARD_UI_DB_USER      = local.db_roles["ui"]
+      ROLE_SQL                 = file("${path.module}/../../../k8s/base/config/runtime_role.sql")
+    } : { name = n, value = v }]
+    secrets = concat(local.db_secret["master"], [
+      { name = "FABGUARD_RUNTIME_DB_PASSWORD", valueFrom = "${var.database_roles_secret_arn}:api_password::" },
+      { name = "FABGUARD_WORKER_DB_PASSWORD", valueFrom = "${var.database_roles_secret_arn}:worker_password::" },
+      { name = "FABGUARD_UI_DB_PASSWORD", valueFrom = "${var.database_roles_secret_arn}:ui_password::" },
+    ])
   }
 
   seed_script = <<-EOT
@@ -380,31 +437,53 @@ resource "aws_ecs_task_definition" "this" {
     }
   }
 
-  container_definitions = jsonencode([
-    {
-      for k, v in {
-        name                   = each.key
-        image                  = each.value.image
-        essential              = true
-        user                   = each.key == "seed" ? null : "10001:10001"
-        command                = each.key == "seed" ? [local.seed_script] : each.value.command
-        entryPoint             = each.key == "seed" ? ["/bin/sh", "-c"] : null
+  container_definitions = jsonencode(concat(
+    [
+      {
+        for k, v in {
+          name                   = each.key
+          image                  = each.value.image
+          essential              = each.key != "migrate" # `roles` is the migrate task's essential container
+          user                   = each.key == "seed" ? null : "10001:10001"
+          command                = each.key == "seed" ? [local.seed_script] : each.value.command
+          entryPoint             = each.key == "seed" ? ["/bin/sh", "-c"] : null
+          readonlyRootFilesystem = true
+          stopTimeout            = each.key == "worker" ? 60 : null
+          environment            = [for n, val in each.value.env : { name = n, value = val }]
+          secrets                = each.value.secrets
+          portMappings           = each.value.port == null ? null : [{ containerPort = each.value.port, protocol = "tcp" }]
+          healthCheck = each.value.probe == null ? null : {
+            command     = ["CMD", "python", "-c", local.python_probe, each.value.probe]
+            interval    = 15
+            timeout     = 5
+            retries     = 3
+            startPeriod = 30
+          }
+          mountPoints = concat(
+            [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }],
+            [for vol, m in each.value.mounts : { sourceVolume = vol, containerPath = m.path, readOnly = m.read_only }],
+          )
+          linuxParameters = {
+            initProcessEnabled = true
+            capabilities       = { drop = ["ALL"] }
+          }
+          logConfiguration = {
+            logDriver = "awslogs"
+            options = {
+              "awslogs-group"         = var.log_group_names[each.key]
+              "awslogs-region"        = var.region
+              "awslogs-stream-prefix" = each.key
+            }
+          }
+        } : k => v if v != null
+      }
+    ],
+    # Further containers of the same task get the same hardening and the task's log group; their log
+    # streams are <prefix>/<container name>/<task id>.
+    [
+      for c in try(each.value.extra_containers, []) : merge(c, {
         readonlyRootFilesystem = true
-        stopTimeout            = each.key == "worker" ? 60 : null
-        environment            = [for n, val in each.value.env : { name = n, value = val }]
-        secrets                = each.value.secrets
-        portMappings           = each.value.port == null ? null : [{ containerPort = each.value.port, protocol = "tcp" }]
-        healthCheck = each.value.probe == null ? null : {
-          command     = ["CMD", "python", "-c", local.python_probe, each.value.probe]
-          interval    = 15
-          timeout     = 5
-          retries     = 3
-          startPeriod = 30
-        }
-        mountPoints = concat(
-          [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }],
-          [for vol, m in each.value.mounts : { sourceVolume = vol, containerPath = m.path, readOnly = m.read_only }],
-        )
+        mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
         linuxParameters = {
           initProcessEnabled = true
           capabilities       = { drop = ["ALL"] }
@@ -417,9 +496,9 @@ resource "aws_ecs_task_definition" "this" {
             "awslogs-stream-prefix" = each.key
           }
         }
-      } : k => v if v != null
-    }
-  ])
+      })
+    ],
+  ))
 }
 
 # --- Services ----------------------------------------------------------------------------------------

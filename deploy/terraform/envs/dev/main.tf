@@ -97,12 +97,14 @@ module "database" {
 }
 
 module "secrets" {
-  source                    = "../../modules/secrets"
-  name                      = "fabguard/${var.environment}"
-  kms_key_arn               = module.kms.key_arn
-  role_token_version        = var.role_token_version
-  create_llm_api_key_secret = local.uses_llm_key
-  recovery_window_in_days   = var.destroy_data_on_teardown ? 0 : 7
+  source             = "../../modules/secrets"
+  name               = "fabguard/${var.environment}"
+  kms_key_arn        = module.kms.key_arn
+  role_token_version = var.role_token_version
+
+  database_role_password_version = var.database_role_password_version
+  create_llm_api_key_secret      = local.uses_llm_key
+  recovery_window_in_days        = var.destroy_data_on_teardown ? 0 : 7
 }
 
 module "storage" {
@@ -152,7 +154,7 @@ module "iam" {
   kms_key_arn                       = module.kms.key_arn
   ecr_repository_arn                = module.ecr.repository_arn
   log_group_arns                    = module.observability.log_group_arns
-  secret_arns                       = compact([module.database.master_secret_arn, module.secrets.role_tokens_secret_arn, module.secrets.llm_api_key_secret_arn])
+  secret_arns                       = compact([module.database.master_secret_arn, module.secrets.database_roles_secret_arn, module.secrets.role_tokens_secret_arn, module.secrets.llm_api_key_secret_arn])
   efs_file_system_arn               = module.storage.file_system_arn
   efs_runs_access_point_arn         = module.storage.runs_access_point_arn
   efs_data_access_point_arn         = module.storage.data_access_point_arn
@@ -187,6 +189,7 @@ module "ecs" {
   database_name               = module.database.database_name
   database_username           = module.database.master_username
   database_master_secret_arn  = module.database.master_secret_arn
+  database_roles_secret_arn   = module.secrets.database_roles_secret_arn
   database_security_group_id  = module.database.security_group_id
   role_tokens_secret_arn      = module.secrets.role_tokens_secret_arn
   llm_api_key_secret_arn      = module.secrets.llm_api_key_secret_arn
@@ -196,6 +199,7 @@ module "ecs" {
   efs_data_access_point_id    = module.storage.data_access_point_id
   seed_bucket_name            = module.storage.seed_bucket_name
   alb_security_group_id       = module.alb.security_group_id
+  load_balancer_cidrs         = module.network.public_subnet_cidrs
   api_target_group_arn        = module.alb.api_target_group_arn
   expose_ui                   = var.expose_ui
   ui_target_group_arn         = module.alb.ui_target_group_arn

@@ -47,6 +47,11 @@ output "database_master_secret_arn" {
   value       = module.database.master_secret_arn
 }
 
+output "database_roles_secret_arn" {
+  description = "Secrets Manager secret holding the runtime role passwords (api_password, worker_password, ui_password) as JSON."
+  value       = module.secrets.database_roles_secret_arn
+}
+
 output "alarm_topic_arn" {
   value = module.observability.alarm_topic_arn
 }

@@ -13,7 +13,10 @@ variable "public_subnet_ids" {
 variable "allowed_cidrs" {
   description = <<-EOT
     Source CIDRs allowed to reach the load balancer. There is no default on purpose: choose your
-    own address (for example "203.0.113.7/32"). 0.0.0.0/0 and ::/0 are rejected.
+    own address (for example "203.0.113.7/32"). A range wider than /8 (IPv4) or /32 (IPv6) is
+    rejected, which covers 0.0.0.0/0 and ::/0 and also the two /1 halves that add up to them. The check
+    is on the prefix length only: a /8 is still 16 million addresses, so use the narrowest range
+    that covers the people who need access.
   EOT
   type        = list(string)
 
@@ -27,9 +30,14 @@ variable "allowed_cidrs" {
     error_message = "Every allowed_cidrs entry must be a valid CIDR such as 203.0.113.7/32."
   }
 
+  # A literal match on 0.0.0.0/0 and ::/0 is bypassed by 0.0.0.0/1 plus 128.0.0.0/1, so the check is
+  # on the prefix length: nothing wider than a /8 (IPv4) or a /32 (IPv6).
   validation {
-    condition     = !anytrue([for c in var.allowed_cidrs : contains(["0.0.0.0/0", "::/0"], c)])
-    error_message = "The load balancer is not allowed to be open to the whole internet; list specific CIDRs."
+    condition = alltrue([
+      for c in var.allowed_cidrs :
+      try(tonumber(split("/", c)[1]), 0) >= (strcontains(c, ":") ? 32 : 8)
+    ])
+    error_message = "allowed_cidrs entries must be /8 or narrower for IPv4 and /32 or narrower for IPv6, so the load balancer cannot be opened to the whole internet (0.0.0.0/0, ::/0 or two /1 halves); list specific CIDRs."
   }
 }
 

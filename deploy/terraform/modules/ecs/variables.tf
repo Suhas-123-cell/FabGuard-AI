@@ -99,8 +99,29 @@ variable "database_username" {
 }
 
 variable "database_master_secret_arn" {
-  description = "Secrets Manager secret holding the master credentials as JSON; PGPASSWORD is injected from its password key."
+  description = "Secrets Manager secret holding the master credentials as JSON; PGPASSWORD of the migrate task (and only that task) is injected from its password key."
   type        = string
+}
+
+variable "database_roles_secret_arn" {
+  description = <<-EOT
+    Secrets Manager secret holding the runtime role passwords as JSON (api_password, worker_password,
+    ui_password). The services get their own role's password as PGPASSWORD; the migrate task reads all
+    three to set them on the roles it creates.
+  EOT
+  type        = string
+}
+
+variable "database_client_image" {
+  description = <<-EOT
+    Image with psql for the roles container of the migrate task. The same pgvector image, pinned by
+    digest, that compose.yaml and the Kubernetes manifests use (`make sync-pins` keeps the copies
+    equal). It is pulled from Docker Hub, so it needs internet egress for the migrate task's
+    security group: with egress_mode = "vpc_endpoints" mirror it into your own ECR repository and set
+    this to that URL, as for seed_image.
+  EOT
+  type        = string
+  default     = "pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30"
 }
 
 variable "database_security_group_id" {
@@ -139,6 +160,15 @@ variable "seed_bucket_name" {
 
 variable "alb_security_group_id" {
   type = string
+}
+
+variable "load_balancer_cidrs" {
+  description = <<-EOT
+    Subnet CIDRs the load balancer connects from (the public subnets). The API trusts X-Forwarded-For
+    only from these peers (FORWARDED_ALLOW_IPS), so the access log's `client` is the caller's address
+    and not the load balancer's. Other peers (the UI, calling the API directly) are not trusted.
+  EOT
+  type        = list(string)
 }
 
 variable "api_target_group_arn" {

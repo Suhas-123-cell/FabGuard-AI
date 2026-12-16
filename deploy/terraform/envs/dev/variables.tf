@@ -32,7 +32,7 @@ variable "private_aws_endpoints" {
 }
 
 variable "allowed_cidrs" {
-  description = "CIDRs allowed to reach the load balancer. No default; 0.0.0.0/0 is rejected."
+  description = "CIDRs allowed to reach the load balancer. No default; anything wider than /8 (IPv4) or /32 (IPv6) is rejected, which includes 0.0.0.0/0."
   type        = list(string)
 }
 
@@ -158,6 +158,16 @@ variable "database_password_version" {
     Bump to generate a new database master password. It is written to the instance and to its secret
     in one apply, and running tasks keep the old one until the services are redeployed (the deploy
     workflow does that). The password never rotates by itself.
+  EOT
+  type        = number
+  default     = 1
+}
+
+variable "database_role_password_version" {
+  description = <<-EOT
+    Bump to generate new passwords for the three runtime database roles (api, worker, ui). Then run
+    the migrate task (it applies them to the roles) and redeploy the services. They never rotate by
+    themselves.
   EOT
   type        = number
   default     = 1

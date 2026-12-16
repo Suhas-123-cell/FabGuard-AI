@@ -117,8 +117,9 @@ resource "aws_cloudwatch_log_group" "rds" {
 }
 
 resource "aws_db_instance" "this" {
-  # checkov:skip=CKV_AWS_161: Applications authenticate with the master password injected as
-  # PGPASSWORD. IAM database authentication would need application code to mint short-lived tokens.
+  # checkov:skip=CKV_AWS_161: Password authentication: the services use per-role passwords injected
+  # as PGPASSWORD (only the migrate task uses the master password). IAM database authentication
+  # would need application code to mint short-lived tokens.
   # checkov:skip=CKV_AWS_353: Performance Insights is a variable (performance_insights_enabled), off by
   # default: support depends on the engine version and instance class and was not confirmed for the
   # default db.t4g.micro. See the variable.

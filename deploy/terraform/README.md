@@ -76,7 +76,7 @@ flowchart LR
 | Network | `modules/network` | VPC, 2 public + 2 private subnets, flow logs, S3 gateway endpoint, and one NAT gateway, four interface endpoints, or both (`egress_mode`, `private_aws_endpoints`) |
 | Registry | `modules/ecr` | One repository, immutable tags, scan on push, KMS, lifecycle policy |
 | Database | `modules/database` | RDS PostgreSQL 16, private, encrypted, a generated master password in Secrets Manager (write-only, never in state, does not rotate by itself), 7-day backups, TLS enforced, log groups with retention |
-| Secrets | `modules/secrets` | Producer/analyst/reviewer tokens (generated ephemerally, never in state), optional LLM key secret |
+| Secrets | `modules/secrets` | Producer/analyst/reviewer tokens and the three runtime database role passwords (generated ephemerally, never in state), optional LLM key secret |
 | Storage | `modules/storage` | EFS with two access points, plus the S3 bucket used once to seed the model and recordings |
 | Load balancer | `modules/alb` | ALB, API target group, path rules (404 by default), optional OIDC-protected UI rule, security group restricted to `allowed_cidrs` |
 | Compute | `modules/ecs` | Cluster, six task definitions (api, worker, ui, replay, migrate, seed), three services, Cloud Map, security groups, API autoscaling |
@@ -99,10 +99,20 @@ task do that. One file system, two access points pinned to uid/gid 10001:
   and worker** (both the ECS mount flag and the task role grant only `ClientMount`).
 - `data/` mounted at `/app/data`, read-only, UI and replay task only.
 
-**Database credentials without putting the password in the URL.** ECS can inject a secret as an
-environment variable but cannot assemble a URL from parts. The task gets
-`FABGUARD_DATABASE_URL=postgresql+psycopg://fabguard@<host>:5432/fabguard` (no password, not secret)
-and `PGPASSWORD` from the master-credentials secret (`<arn>:password::`, a JSON secret that Terraform writes). libpq reads `PGPASSWORD` when the
+**Database credentials without putting the password in the URL, and three roles instead of the master
+user.** ECS can inject a secret as an environment variable but cannot assemble a URL from parts. Each
+task gets `FABGUARD_DATABASE_URL=postgresql+psycopg://<role>@<host>:5432/fabguard` (no password, not
+secret) and `PGPASSWORD` from the `database-roles` secret (`<arn>:<kind>_password::`, a JSON secret
+that Terraform writes). The role is `fabguard_app` for the API, `fabguard_worker` for the worker and
+`fabguard_ui` for the UI and the replay task. They are created by the migrate task from
+`deploy/k8s/base/config/runtime_role.sql`, the same script Compose and Kubernetes use, which lists
+each role's table privileges: only the API role can insert approvals and tickets and nobody can
+update them, the worker writes the pipeline tables and the checkpoints, the UI only registers
+artifacts, and none can drop or alter anything. **Only the migrate task holds the RDS master user**
+(`PGPASSWORD` from the master secret). The migrate task definition has two containers: `migrate`
+(`fabguard-init`, not essential) and then `roles` (`psql` from the pinned pgvector image, essential,
+`dependsOn` migrate `SUCCESS`, the SQL arrives in an environment variable and is piped to psql, the
+passwords arrive as secrets). libpq reads `PGPASSWORD` when the
 URL has none. I checked this against the project code: `fabguard-init` (migrations, checkpoint setup,
 reference indexing), `fabguard-worker --once` and the SQLAlchemy engine all connect to a
 password-authenticated PostgreSQL 16 + pgvector container this way, and `fabguard-init` fails with
@@ -170,7 +180,9 @@ terraform apply tfplan
 ```
 
 `terraform.tfvars.example` sets `enable_services = false`: the image does not exist in ECR yet and
-the database has no schema. `allowed_cidrs` has no default and rejects `0.0.0.0/0`.
+the database has no schema. `allowed_cidrs` has no default and rejects anything wider than a /8
+(IPv4) or a /32 (IPv6), which includes `0.0.0.0/0`, `::/0` and two `/1` halves; a `/8` is still 16
+million addresses, so list the narrowest ranges that cover the people who need access.
 
 **3. Let GitHub deploy.** Set the repository variable `AWS_DEPLOY_ROLE_ARN` to
 `terraform output -raw github_deploy_role_arn` (Settings, Secrets and variables, Actions, Variables).
@@ -204,8 +216,12 @@ aws ecs run-task --cluster fabguard-dev --task-definition fabguard-dev-seed \
 ```
 
 **5. First deploy.** Run the "Deploy to AWS" workflow (Actions tab, Run workflow, branch `main`). It
-builds and pushes `sha-<commit>` to ECR, runs the migration task (`fabguard-init`) and waits for its
-exit code, registers new revisions and updates the services. With `enable_services = false` every
+builds and pushes `sha-<commit>` to ECR, runs the migration task (`fabguard-init`, then the `roles`
+container that creates the three database roles) and waits for both exit codes, registers new
+revisions and updates the services. The `roles` container pulls the pgvector image from Docker Hub,
+which needs internet egress for the worker security group the task runs in: with
+`egress_mode = "vpc_endpoints"` mirror the image into your own ECR repository and set the ecs
+module's `database_client_image` (same caveat as `seed_image`). With `enable_services = false` every
 service has zero tasks, so the workflow skips the smoke test and says so in the log.
 
 **6. Turn the services on.** Set `enable_services = true` and `image_tag` to the tag the workflow
@@ -242,8 +258,13 @@ publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
 
 ## Day two
 
-- **Deploy:** the workflow. It rolls back to the previous revisions if the post-deploy `/readyz`
-  smoke test fails; ECS rolls back by itself if a service never stabilises. The smoke test needs the
+- **Deploy:** the workflow. It rolls every updated service back to its previous revision if the
+  rollout does not finish (a service's circuit breaker rolled it back, a service never reached
+  `COMPLETED`, or the `services-stable` waiter gave up: 40 checks 15 seconds apart, about 10
+  minutes) or if the post-deploy `/readyz` smoke test fails, so the stack is not left on a mix of
+  images. If the rollback itself fails, the job prints each service's current task definition and
+  the services are on mixed revisions until someone runs `aws ecs update-service` (the workflow
+  has not been run against a real account, so none of this has been observed). The smoke test needs the
   GitHub runner to reach the ALB, so the workflow temporarily adds the runner's `/32` to the ALB
   security group (the deploy role may only edit that one group) and removes it afterwards. The image
   is Trivy-scanned and run once before it is pushed to ECR.
@@ -265,10 +286,11 @@ publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
   failing its connections until someone redeployed. To rotate on purpose, bump
   `database_password_version`, apply, and redeploy the services right away (the deploy workflow, or
   `aws ecs update-service --force-new-deployment`); until then new connections from running tasks
-  fail. **All services, the replay task and the migration task connect as the RDS master user** (the
-  Compose and Kubernetes layers use a data-only runtime role; this one does not yet, because that
-  needs a second generated password and a role-creation step before `fabguard-init`, and neither
-  exists in this tree). A compromised API, worker or UI task can therefore alter or drop any table.
+  fail. Only the migration task connects as the RDS master user; the services and the replay task
+  connect as their own data-only roles (see "Database credentials" above).
+- **Rotate the runtime role passwords:** bump `database_role_password_version`, apply, run the
+  migrate task (its `roles` container sets the new passwords on the roles from the secret) and
+  redeploy the services; until then new connections from running tasks fail.
 - **A failed first apply can leave the database password and its secret out of step.** The password
   is a new ephemeral value on every apply, and it is written to RDS and to the Secrets Manager secret
   only when `database_password_version` changes. The secret version now waits for the instance, so a
@@ -326,14 +348,14 @@ them.
 | RDS storage | 20 GB gp3 at $0.115 (backups within allocated size) | 2.30 |
 | RDS enhanced monitoring logs | estimate | 0.10 |
 | EFS | about 1 GB, backup, elastic throughput; estimate | 0.50 |
-| Secrets Manager | 2 secrets at $0.40 | 0.80 |
+| Secrets Manager | 3 secrets at $0.40 (master, database roles, role tokens) | 1.20 |
 | KMS | 1 customer key plus requests | 1.10 |
 | CloudWatch Logs | about 1 GB ingested; estimate | 0.60 |
 | CloudWatch alarms | 12 at $0.10 (the EventBridge rule is free) | 1.20 |
 | ECR | about 1.5 GB; image size not measured | 0.15 |
 | S3 seed bucket | about 1 GB | 0.02 |
 | Cloud Map | private namespace plus one instance; estimate | 0.60 |
-| **Total** | | **about 107** |
+| **Total** | | **about 108** |
 
 Levers (same assumptions):
 
@@ -364,7 +386,10 @@ Levers (same assumptions):
 ## Security posture and the scanner exceptions
 
 - **Ingress:** the ALB security group admits only `allowed_cidrs`; the variable has no default and
-  `0.0.0.0/0` / `::/0` fail validation. Tasks accept traffic only from the ALB (and the UI to the
+  an entry wider than /8 (IPv4) or /32 (IPv6) fails validation (so `0.0.0.0/0`, `::/0` and a pair
+  of `/1` halves are all rejected; the check is on the prefix length, not on who the range is).
+  The API trusts `X-Forwarded-For` only from the public subnets (`FORWARDED_ALLOW_IPS`), so its
+  access log carries the caller's address as `client`; ALB access logs are still off. Tasks accept traffic only from the ALB (and the UI to the
   API). RDS and EFS accept traffic only from the task security groups.
 - **Egress:** each task security group may reach the database (5432), EFS (2049) and, for the UI,
   the API (8000). On 443, `egress_mode = "vpc_endpoints"` and `private_aws_endpoints = true` allow only
@@ -394,7 +419,7 @@ Levers (same assumptions):
   definitions, update these three services, run the migration task, pass these roles to ECS, read
   the migration log group and edit the ALB security group. `RegisterTaskDefinition`,
   `DescribeTaskDefinition` and `DescribeLoadBalancers` accept only `*` as a resource.
-- **Role token values and the database master password** never enter the plan or state: ephemeral
+- **Role token values, the database role passwords and the database master password** never enter the plan or state: ephemeral
   `random_password` resources feed write-only `secret_string_wo` and `password_wo` arguments. The
   one secret that does reach the state is the OIDC client secret, and only when `expose_ui` is on.
 
@@ -404,7 +429,7 @@ Checkov reports 0 failed checks. 28 checks are skipped, each with its reason in 
 | Skipped check | Where | Why |
 | --- | --- | --- |
 | CKV_AWS_109, 111, 356 | KMS key policy | Account-root statement that enables IAM policies; `*` means "this key" |
-| CKV_AWS_161 | RDS | Password auth with the injected master password; IAM DB auth needs application changes |
+| CKV_AWS_161 | RDS | Password auth with per-role passwords (the master password only in the migrate task); IAM DB auth needs application changes (the code would have to mint short-lived tokens) |
 | CKV_AWS_353 | RDS | Performance Insights is a variable, off by default (support for db.t4g.micro unconfirmed) |
 | CKV_AWS_157 | RDS | Multi-AZ is the `db_multi_az` variable, off in dev for cost |
 | CKV_AWS_2, 103, CKV2_AWS_20 | ALB | Dev default is HTTP without a certificate; with one, 80 redirects to 443 |
