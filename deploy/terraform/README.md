@@ -399,7 +399,7 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
   hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64 (aws 6.75.0, random 3.9.1).
 - **Application assumptions** checked locally against PostgreSQL 16 + pgvector in Docker: the
-  passwordless URL plus `PGPASSWORD` (above); all four migrations apply, including
+  passwordless URL plus `PGPASSWORD` (above); all five migrations apply (the Compose smoke test runs them against pgvector), including
   `CREATE EXTENSION vector` and the HNSW index; a container started with `--read-only` and `/tmp`
   as a tmpfs can have a volume mounted at `/app/data` although the image has no such directory; the
   AWS CLI v2.44.1 image runs with a read-only root filesystem and `HOME=/tmp`, which is how the

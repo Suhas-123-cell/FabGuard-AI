@@ -40,6 +40,7 @@ flowchart LR
   vol[("Evidence artifacts<br/>shared volume")]
   llm["LLM provider<br/>(offline template by default)"]
   prom["Prometheus :9090"] --> graf["Grafana :3000"]
+  prom --> am["Alertmanager :9093<br/>groups and shows alerts;<br/>no notification receiver"]
 
   mon -->|"POST /v1/events"| api
   ui -->|"reads via API"| api
@@ -103,7 +104,10 @@ Behaviour the operations depend on (all implemented and covered by tests; see `s
   report; a provider outage does not.
 - **Schema.** `fabguard-init` applies `migrations/*.sql` and indexes the reference corpus under a
   session advisory lock, so concurrent runs are safe. Run it once, before the API and worker of a
-  new image start: the image needs migration 005.
+  new image start: the image needs migration 005. There is no applied-migrations ledger: every
+  script is idempotent SQL and `fabguard-init` re-runs all of them each time, so a deploy cannot
+  tell which migration an old database last saw. A `schema_migrations` table was considered and not
+  built.
 - **Artifacts.** The API and worker read the evidence file the UI replay wrote, so every service
   that reads artifacts must mount the same volume as the producer. A missing file gives the API a
   503, not an integrity error.
@@ -121,14 +125,14 @@ flowchart LR
     obs["observability: promtool,<br/>dashboard queries"]
     aud["audit: pip-audit"]
     img["image: build linux/amd64"] --> scan["scan: Trivy,<br/>fixable CRITICAL/HIGH"]
-    img --> smoke["smoke: Compose stack,<br/>58 checks"]
+    img --> smoke["smoke: Compose stack,<br/>67 checks"]
   end
   dev --> side["codeql.yml, k8s.yml,<br/>terraform.yml"]
   ci -->|"merge to main"| tag["git tag vX.Y.Z"]
   tag --> rel["release.yml<br/>verify tag, build amd64+arm64,<br/>SBOM, provenance"]
   rel --> ghcr[("ghcr.io/suhas-123-cell/<br/>fabguard-ai")]
   rel --> gh["GitHub release"]
-  gh -->|"published, or manual"| dep["deploy-aws.yml<br/>OIDC, build to ECR,<br/>migrate, roll out, smoke"]
+  gh -.->|"manual dispatch only"| dep["deploy-aws.yml<br/>OIDC, build to ECR,<br/>migrate, roll out, smoke"]
   dep --> aws[("AWS: ECS Fargate<br/>never applied")]
   ghcr -.->|"image reference"| k8s["Kubernetes overlays<br/>(local run on kind;<br/>production is a sketch)"]
 ```
@@ -140,21 +144,22 @@ flowchart LR
 | Layer | Status | Evidence in one line |
 |---|---|---|
 | Container image | **run** | Built, hadolint clean, Trivy found no fixable CRITICAL/HIGH, ran in Compose and on kind. arm64 only. |
-| Docker Compose | **run** | `make smoke` passed 58 checks against the live stack, including Prometheus and Grafana. |
+| Docker Compose | **run** | `make smoke` passed 67 checks against the live stack, including Prometheus, Alertmanager and Grafana (4 of 4 consecutive runs). |
 | CI (`ci.yml`) | **validated** | actionlint clean; each job's command was run locally. Never run on GitHub. |
 | Release (`release.yml`) | **unrun** | Tag-verification logic checked in bash; nothing built, pushed or attested. |
-| Observability | **run** | Live Prometheus and Grafana; 10 alerts unit-tested; one (worker down) fired by a real outage. |
+| Observability | **run** | Live Prometheus, Alertmanager and Grafana; 11 alerts unit-tested; on an earlier tree one (worker down) fired by a real outage. |
 | Kubernetes, local overlay | **run** | Deployed on kind, replay to approved ticket, NetworkPolicy and HPA exercised. Before the last probe change. |
 | Kubernetes, production overlay | **validated** | Renders, passes kubeconform. Never applied. |
-| AWS Terraform | **validated** | fmt, validate, tflint, Checkov, Trivy, offline plan of 128 resources. Never applied. |
+| AWS Terraform | **validated** | fmt, validate, Checkov and Trivy config on the current tree; tflint and an offline plan of 128 resources on an earlier tree. Never applied. |
 | `deploy-aws.yml`, `terraform.yml`, `k8s.yml` | **unrun** | actionlint only. Never run on GitHub. |
 | Security and supply chain | **run** locally, **unrun** on GitHub | Scanners ran on a laptop; CodeQL, Dependabot, SBOM and attestations have not run. |
 
 ### Last verified
 
-Date: 2026-12-17 (UTC+5:30). Tree: commit `81c867b` plus the uncommitted working-tree changes of
-the review round that followed it; the commit that contains them supersedes this base. Host: Apple
-Silicon (aarch64), Colima with Docker, Python 3.12, uv.
+Date: 2026-12-17 (UTC+5:30). Tree: commit `e3d23f5` plus the uncommitted repair changes that follow
+it (the smoke-test rule wait, the gitleaks allowlist, `.env.example` and these docs); the commit that
+contains them supersedes this base. Host: Apple Silicon (aarch64), Colima with Docker, Python 3.12,
+uv.
 
 | Check | Command | Result |
 |---|---|---|
@@ -164,23 +169,24 @@ Silicon (aarch64), Colima with Docker, Python 3.12, uv.
 | Tests with PostgreSQL, local dataset and model | `make test-pg` | 257 passed, 1 skipped, 75.86% branch coverage (floor 73%) |
 | Python lint | `make lint-py` | ruff check and format clean |
 | Shell, workflow and Dockerfile lint | `make lint-shell`, `make lint-workflows`, `make lint-docker` | no findings |
-| Observability | `make obs-validate` | promtool: 10 rules, rule unit tests pass; 29 dashboard and alert queries use only exported metrics |
+| Observability | `make obs-validate` | promtool: 11 rules, rule unit tests pass; 30 dashboard and alert queries use only exported metrics |
+| Compose end to end | `SMOKE_BUILD=0 scripts/smoke_test.sh` four times in a row, image built from this tree | 67 checks passed each time (before the rule-health wait, 2 of 4 runs failed with "a rule is unhealthy") |
+| Secret scan | `make secrets` (gitleaks 8.30.1, 78 commits) | no leaks |
+| Terraform scanners | Checkov 3.4.15; Trivy 0.77.0 config, HIGH and CRITICAL | Checkov 429 passed, 0 failed, 28 skipped; Trivy 0 findings |
 | Dependency audit | `make audit` | no known vulnerabilities, 4 ignored (below) |
 | Terraform | `make tf-validate` | both roots valid, fmt clean |
 | Kubernetes | `make k8s-validate` | base, local and production overlays: 25 resources each valid against Kubernetes 1.34 schemas |
 | Compose file | `docker compose --env-file /dev/null config -q` | valid |
-| README "See alarm to ticket without the dataset" | the seed command and three `curl` calls, on a Compose stack of `81c867b` under a private project name and ports (torn down afterwards) | event created, report `ready`, ticket created |
+| README "See alarm to ticket without the dataset" | the seed command and three `curl` calls, on a Compose stack of the earlier commit `81c867b` (not repeated by hand since; `make smoke` runs the same sequence) | event created, report `ready`, ticket created |
 
 The two skips that differ between a clean clone and a developer machine are
 `tests/test_real_data.py`, which needs the downloaded dataset and the trained model. Without
 PostgreSQL, ten tests skip and coverage is about 71%, which is why CI provides a database.
 
-Checked on an earlier tree and **not** repeated for the table above: the image build and
-`make scan` (Trivy), `make smoke` (58 checks, Compose with Prometheus and Grafana), the kind
-deployment, the live observability stack, and the Terraform scanners (tflint, Checkov, Trivy config)
-and offline plan. Each section below says what was observed. The image and the live stacks were
-built from the tree before the review round, so they do not include its changes to the API access
-log, the worker's retry-after-SIGTERM behaviour and the compose and manifest edits.
+Checked on an earlier tree and **not** repeated for the table above: `make scan` (Trivy on the
+image), the kind deployment (no `kind` binary was available for the last checks), the real
+worker-down outage, tflint and the offline `terraform plan` of 128 resources. Each section below
+says what was observed.
 
 ## Container image
 
@@ -194,8 +200,8 @@ writable. It works with a read-only root filesystem. OCI labels take `VERSION`, 
 `.dockerignore` is an allow-list. The `bge` extra is not installed, so the image uses the `hash`
 embedder.
 
-**Size, measured 2026-12-17** on the image built from `81c867b` (arm64): `docker images` reports
-1.26 GB on disk and a content size of 274 MB (`docker image inspect` Size 274081429 bytes). That
+**Size, measured 2026-12-17** on the image built from the current tree (arm64): `docker images` reports
+1.26 GB on disk and a content size of 274 MB (`docker image inspect` Size 274086061 bytes). That
 includes the `apt-get upgrade` layer; before it the image was about 1.21 GB. An earlier Dockerfile
 built from the same sources was 1.45 GB. The virtualenv is about 747 MB, mostly pyarrow, scipy,
 pandas, scikit-learn, numpy, matplotlib and streamlit; the data-pipeline dependencies are in the
@@ -225,7 +231,7 @@ so it is not bit-for-bit reproducible. Delete the layer when the base digest is 
 
 **What exists.** `compose.yaml` runs PostgreSQL 16 + pgvector (digest-pinned), `init` (the only
 service with a build section, so one build serves all), `api`, `worker`, `ui`, and two optional
-profiles: `tools` (the `monitor`) and `observability` (Prometheus and Grafana). Every app service has
+profiles: `tools` (the `monitor`) and `observability` (Prometheus, Alertmanager and Grafana). Every app service has
 `read_only`, a 64 MB `/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`, `init`, CPU, memory and pid
 limits and a healthcheck (api `/readyz`, ui `/_stcore/health`, worker `/livez` on 9100). Order is
 `init` completed, then `api` healthy, then `ui` and `monitor`. Worker `stop_grace_period` is 60 s.
@@ -238,14 +244,15 @@ and `fabguard-replay`; without it the stack starts and the Replay page shows a w
 
 ```bash
 make up                        # mkdir -p runs data; docker compose up -d --build
-make up-observability          # the same plus Prometheus 127.0.0.1:9090 and Grafana 127.0.0.1:3000
-make smoke                     # throwaway project fabguard-smoke; needs ports 8000, 8501, 5432, 9090, 3000
+make up-observability          # the same plus Prometheus 127.0.0.1:9090, Alertmanager :9093 and Grafana :3000
+make smoke                     # throwaway project fabguard-smoke; needs ports 8000, 8501, 5432, 9090, 9093, 3000
 make down                      # stops everything, keeps the volumes
 docker compose --env-file /dev/null config -q     # file is valid
 ```
 
 UI 127.0.0.1:8501, API 127.0.0.1:8000. Override ports with `FABGUARD_API_PORT`, `FABGUARD_UI_PORT`,
-`FABGUARD_POSTGRES_PORT`, `FABGUARD_PROMETHEUS_PORT`, `FABGUARD_GRAFANA_PORT`. The Grafana admin
+`FABGUARD_POSTGRES_PORT`, `FABGUARD_PROMETHEUS_PORT`, `FABGUARD_ALERTMANAGER_PORT`,
+`FABGUARD_GRAFANA_PORT`. The Grafana admin
 password is `FABGUARD_GRAFANA_ADMIN_PASSWORD` (LOCAL-ONLY default). `runs/` is a bind mount written
 by the container user: macOS (Docker Desktop, Colima) maps ownership and needs nothing. On Linux run
 `FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g) docker compose up -d --build` after `mkdir -p runs data`;
@@ -255,15 +262,20 @@ by the container user: macOS (Docker Desktop, Colima) maps ownership and needs n
 offline provider, then checks: the probes, request ids in the JSON logs, the non-root image user,
 role boundaries (401, 403, 400), one event through the worker to a report and an approved ticket
 with idempotent replays, `/metrics` on both processes with no secret or raw incident id in them,
-the worker's `/livez` and heartbeat gauge, both Prometheus targets, loaded rules, every dashboard
-query and the Grafana datasource. It tears the project down, volumes included, and dumps logs on
+the worker's `/livez` and heartbeat gauge, which credentials each container holds (the worker no
+role token, the UI no reviewer token or LLM key by default, the API no LLM key), both Prometheus
+targets, Prometheus's link to Alertmanager, every alert rule loaded and evaluating (it waits for each
+rule group's first evaluation instead of reading the rules once), every dashboard query and the
+Grafana datasource. It tears the project down, volumes included, and dumps logs on
 failure. **It does not exercise the detector.** No model or dataset exists on a fresh clone, so the
 evidence artifact is a 10-second synthetic recording run through the real `replay_recording()` with
 a throwaway healthy-reference detector. Everything after the detector is the real code; the result
 says nothing about detection quality.
 
-**Status: run.** On the tree of the integration run the smoke test passed 58 checks. A worker stopped on purpose exited 0 and
-`FabGuardWorkerDown` fired about 135 s later. Not covered: a real Linux host or GitHub runner (the
+**Status: run.** On the current tree the smoke test passed 67 checks, four runs in a row. An earlier
+version of it read the rule list once and failed 2 of 4 runs because Prometheus had not yet
+evaluated every rule group; it now polls until all rules report health `ok`. On an earlier tree a
+worker stopped on purpose exited 0 and `FabGuardWorkerDown` fired about 135 s later. Not covered: a real Linux host or GitHub runner (the
 Linux uid case was simulated on a VM-local directory owned by uid 1001), `docker compose up
 --no-build` against a registry image, and a browser session against the UI (it was driven through
 Streamlit's `AppTest` and the replay command inside the container).
@@ -310,7 +322,7 @@ see those pins; bump them by hand.
 above were run locally with the results in [Last verified](#last-verified). The workflows
 themselves have never run on GitHub, so these are untested there: setup-uv caching, the Buildx cache, the artifact
 hand-off between `image`, `scan` and `smoke`, SARIF upload, the Trivy database download on a runner
-and the 58-check smoke job's port use (9090 and 3000 must be free on the runner). The coverage floor
+and the 67-check smoke job's port use (9090, 9093 and 3000 must be free on the runner). The coverage floor
 (73, in `pyproject.toml`) measures 75.86% with PostgreSQL (see Last verified). The lowest-covered
 modules are the data-preparation and training commands (`train`, `retrieval_eval`, `audit`,
 `download`), which need the dataset.
@@ -339,10 +351,11 @@ verify the attestation with `gh attestation verify`; the repository does not enf
 ## Observability
 
 **What exists.** `deploy/observability/`: a Prometheus config scraping `api:8000` and `worker:9100`,
-10 alert rules with runbook annotations (`prometheus/rules/fabguard.rules.yml`), promtool unit tests
-for them, Grafana provisioning (datasource uid `fabguard-prometheus`) and one read-only dashboard
+11 alert rules with runbook annotations (`prometheus/rules/fabguard.rules.yml`), promtool unit tests
+for them, an Alertmanager config, Grafana provisioning (datasource uid `fabguard-prometheus`) and one read-only dashboard
 `FabGuard overview` (16 panels, uid `fabguard-overview`). Both run as the Compose `observability`
-profile, digest-pinned, read-only, bound to 127.0.0.1.
+profile, digest-pinned, read-only, bound to 127.0.0.1. Prometheus sends firing alerts to
+Alertmanager, which groups them and shows them on `127.0.0.1:9093`.
 
 ```bash
 make up-observability           # then Prometheus > Status > Targets and Alerts; Grafana user admin
@@ -351,15 +364,17 @@ make obs-validate               # promtool check rules/config, promtool test rul
 ```
 
 `scripts/check_observability.py` imports the real metric classes and fails if a dashboard panel or
-alert queries a metric or label the code does not export, or an alert lacks a runbook; 29 queries
+alert queries a metric or label the code does not export, or an alert lacks a runbook; 30 queries
 passed. It was shown to reject a bad metric and a bad label.
 
 **Status: run**, with limits. On a live stack both targets were up, all rules loaded and none fired
 on a healthy stack, every dashboard query evaluated, and Grafana served the provisioned dashboard.
-Of the 10 alerts, nine were exercised only by promtool unit tests (a series that must fire and one
-that must not); `FabGuardWorkerDown` was also fired by a real outage. The thresholds are starting
-points for a demo-sized deployment, not tuned against traffic. There is **no Alertmanager**, so
-nothing is notified: alerts are only visible in Prometheus and Grafana. Logs are JSON on stdout with
+Of the 11 alerts, ten were exercised only by promtool unit tests (a series that must fire and one
+that must not); `FabGuardWorkerDown` was also fired by a real outage, on an earlier tree. The
+thresholds are starting points for a demo-sized deployment, not tuned against traffic.
+Alertmanager runs, and the smoke test checks that Prometheus has discovered it, but its only
+receiver has no integration (an e-mail, Slack or PagerDuty target needs credentials this repository
+cannot ship), so **nothing is notified**: alerts are visible in Prometheus, Alertmanager and Grafana. Logs are JSON on stdout with
 no aggregation. Grafana was checked through its HTTP API, not a browser.
 
 ## Kubernetes
@@ -387,6 +402,9 @@ kind delete cluster --name fabguard-k8s
 ```
 
 The full sequence, including the replay and approval, is in [deploy/k8s/README.md](../deploy/k8s/README.md).
+To install or upgrade with the migration Job ordered before the Deployments (a plain `kubectl apply -k`
+fails on the immutable Job yet still rolls the Deployments), use
+`deploy/k8s/hack/deploy.sh [overlay]`; set `IMAGE` to override the image.
 
 **Status.** `make k8s-validate` is **run** (Last verified): base, local and production render and pass
 kubeconform against Kubernetes 1.34 schemas (25 resources each). The local overlay was **run** on
@@ -419,14 +437,19 @@ validated. It has never been applied to an AWS account.
 `secrets`, `storage`, `iam`, `alb`, `ecs`, `observability`), a `bootstrap/` root for the S3 state
 bucket, and `envs/dev/` (S3 backend with native locking). Providers are pinned (aws `~> 6.75`,
 random `~> 3.8`) with committed lock files, and `required_version` is `>= 1.11`. Three ECS services
-(API, worker, UI) run the one image behind one ALB. EFS holds `runs/` and `data/` because the UI
-writes artifacts as files that the API and worker read back. Database credentials reach tasks as
-`PGPASSWORD` from the RDS-managed secret with a password-less URL. Role tokens are generated
-ephemerally and written through a write-only secret argument, so they never enter plan or state.
-The GitHub deploy role is trusted only for this repository's `main` and `v*` tags through OIDC;
-no AWS keys are stored in GitHub. Container health checks use `/livez` and not `/readyz`, so a
-database failover does not put every task in a restart loop. `deploy-aws.yml` does nothing unless
-the repository variable `AWS_DEPLOY_ROLE_ARN` is set; it builds and pushes to ECR, runs the
+(API, worker, UI) run the one image; the ALB publishes only the API (`/v1/*`, `/livez`, `/readyz`,
+`/health`) and answers 404 for everything else, including `/metrics`. **The UI is not published by
+default**: its service runs no tasks unless `expose_ui` is set together with HTTPS and an OIDC login,
+because it has no login of its own. EFS holds `runs/` and `data/` because the UI writes artifacts as
+files that the API and worker read back. The database master password is generated by Terraform
+(ephemeral, write-only, never in state) and reaches tasks as `PGPASSWORD` with a password-less URL;
+it does **not** rotate by itself (see Known limits). Role tokens are generated the same way. The
+GitHub deploy role is trusted only for the OIDC subject of one GitHub Environment of this
+repository, so a branch, a tag or a pull request alone cannot assume it; no AWS keys are stored in
+GitHub. Container health checks use `/livez` and not `/readyz`, so a
+database failover does not put every task in a restart loop. `deploy-aws.yml` runs only on manual
+dispatch (never on a push or a published release) and does nothing unless the repository variable
+`AWS_DEPLOY_ROLE_ARN` is set; it builds and pushes to ECR, runs the
 migration task, rolls out, smoke-tests `/livez` and `/readyz` through the ALB and rolls back to the
 previous task-definition revisions if that fails. `terraform.yml` runs fmt, validate, tflint and
 Checkov with no credentials and never plans or applies.
@@ -441,10 +464,10 @@ docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRI
 Apply and destroy steps, the first-run order and the scanner-exception table are in
 [deploy/terraform/README.md](../deploy/terraform/README.md).
 
-**Status: validated, never applied.** `make tf-validate` passes on both roots (Last verified). On an
-earlier tree, and not repeated since, tflint reported no issues, Checkov reported 416 passed, 0
-failed and 24 skipped (each skip justified beside the resource), Trivy config reported 0
-HIGH/CRITICAL after three commented ignores, and an offline `terraform plan` of `envs/dev` with mock
+**Status: validated, never applied.** `make tf-validate`, Checkov (429 passed, 0 failed, 28 skipped,
+each skip justified beside the resource) and Trivy config (0 HIGH/CRITICAL) were run on the current
+tree (Last verified). On an earlier tree, and not repeated since, tflint reported no issues and an
+offline `terraform plan` of `envs/dev` with mock
 credentials and a local stand-in for the single STS call gave: 128 resources to add, 131 with `egress_mode=vpc_endpoints`, 132
 with an HTTPS certificate, a Groq provider, a Spot worker and an alarm e-mail. Variable validation
 rejects `allowed_cidrs` of `0.0.0.0/0` or empty. A first plan attempt with mock
@@ -454,27 +477,40 @@ Fargate creating `/app/data` under a read-only root, EFS access points with IAM 
 secret injection syntax, Cloud Map registration, autoscaling and circuit-breaker behaviour, every
 alarm, the IAM sufficiency of the deploy role, `deploy-aws.yml` and the pgvector version RDS ships
 for PostgreSQL 16 (the HNSW index needs 0.5.0 or newer; the migration task is the first real test).
+The infrastructure changed after that plan (the UI is no longer published and the database password
+is generated), so the 128 is not a count for the current tree.
 
-**Cost, estimated and not checked.** About **$125 per month** for the dev configuration always on
-in us-east-1. These are list prices recalled from memory, not fetched from the AWS Pricing
+**Cost, estimated and not checked.** About **$107 per month** for the dev configuration always on
+in us-east-1, with the UI not published. These are list prices recalled from memory, not fetched from the AWS Pricing
 API; task sizes were not load-tested; the Cloud Map, EFS, CloudWatch and ECR lines are estimates.
 Check against the AWS Pricing Calculator.
 
 | Group | USD / month |
 |---|---:|
-| Fargate: api 0.25 vCPU, worker 0.5, ui 0.5 | 45.05 |
+| Fargate: api 0.25 vCPU, worker 0.5 (the UI service runs no tasks) | 27.03 |
 | ALB hours and LCUs | 17.01 |
 | NAT gateway hours and data | 33.07 |
 | Public IPv4 addresses (3) | 10.95 |
 | RDS db.t4g.micro single-AZ, 20 GB gp3, monitoring | 14.08 |
-| EFS, Secrets Manager, KMS, CloudWatch logs and 13 alarms, ECR, S3, Cloud Map | 5.07 |
-| **Total** | **125.23** |
+| EFS, Secrets Manager, KMS, CloudWatch logs and 12 alarms, ECR, S3, Cloud Map | 4.97 |
+| **Total** | **107.11** |
 
-`enable_services = false` brings it to about 80; `egress_mode = "vpc_endpoints"` costs about 22
-more at this size, not less. Per-line figures are in the Terraform README.
+Publishing the UI adds 18.02. `enable_services = false` brings it to about 80;
+`egress_mode = "vpc_endpoints"` costs about 22 more at this size, not less. Per-line figures are in
+the Terraform README.
 
-Known limits: RDS-managed password rotation requires a forced redeploy, because tasks read the
-secret once at start. Plain HTTP on the ALB in dev unless a certificate ARN is set. No WAF, no ALB
+**A shared filesystem is a design constraint.** Evidence artifacts are files: the UI replay writes
+them and the API and worker read them back through `pathlib` and re-hash them. That is why the
+design carries EFS on AWS (and a ReadWriteMany volume on Kubernetes) and why API, worker and UI
+cannot be spread over hosts without one. An S3-backed artifact store would remove the constraint
+and was considered and not built.
+
+Known limits: the database password is generated once and does not rotate by itself. An RDS-managed
+secret would rotate about weekly, but tasks read `PGPASSWORD` once at start and the health checks
+never touch the database, so every task would keep running and keep failing its connections until
+someone redeployed. To rotate on purpose, bump `database_password_version`, apply and redeploy
+straight away. All services connect as the master user. Plain HTTP on the ALB in dev unless a
+certificate ARN is set. No WAF, no ALB
 access logs, single-AZ database by default, no staging or production environment.
 
 ## Security and supply chain
@@ -484,15 +520,15 @@ access logs, single-AZ database by default, no staging or production environment
 | Base and tool images pinned by digest | `Dockerfile`, `compose.yaml`, `Makefile` | validated |
 | Actions pinned to full commit SHAs, `permissions: {}` per workflow | `.github/workflows/` | validated (SHAs resolved with `gh api`) |
 | Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
-| Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks; five historical false positives allowlisted in `.github/gitleaks.toml` |
+| Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks; six historical `generic-api-key` false positives (dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
 | Image vulnerability gate | `make scan` (Trivy, fixable CRITICAL/HIGH) | run: clean on the tree of the integration run (not repeated since) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
-| Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | validated; Pod Security enforcement run on kind |
+| Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run on the current tree (0 failed checks, 0 HIGH/CRITICAL); kubeconform run; Pod Security enforcement run on kind (earlier tree) |
 | Static analysis | `.github/workflows/codeql.yml` (python and actions, weekly and on push and PR) | unrun: never ran on GitHub |
 | Dependency updates | `.github/dependabot.yml` | unrun: GitHub has not parsed it |
 | SBOM, provenance attestation | `release.yml` | unrun |
-| No stored cloud credentials | GitHub OIDC role trusted for `main` and `v*` only | validated, never assumed |
+| No stored cloud credentials | GitHub OIDC role trusted only for the `environment:<name>` subject of this repository, so a branch, a tag or a pull request cannot assume it | validated, never assumed |
 | Role-separated bearer tokens (producer, analyst, reviewer) | application | run in tests and the smoke test |
 | LLM-output safety checks | application (`graph.py` verifier) | run in tests; **best-effort** |
 
@@ -504,6 +540,7 @@ authenticated human can approve a ticket.
 What is not done: image signatures are not verified at deploy time, the UI has no authentication
 and must stay off any shared network, the Compose and local Kubernetes defaults are public
 placeholders, and the UI keeps the producer and analyst tokens it needs for replays (see above).
+On AWS the UI is not published at all unless `expose_ui` is set together with HTTPS and an OIDC login.
 
 ## Runbook
 
@@ -540,7 +577,8 @@ through a real outage.
   exist yet.
 - No production traffic, no load test, and no SLOs measured. Alert thresholds and task sizes are
   untuned starting points.
-- No Alertmanager, no log aggregation and no tracing backend. Nothing pages anyone.
+- Alertmanager runs but has no notification receiver, and there is no log aggregation or tracing
+  backend. Nothing pages anyone.
 - The Kubernetes production overlay is a sketch that has never been applied. kind ran one node;
   multi-node behaviour and multiple worker replicas were not tested.
 - No amd64 build or run was made here (aarch64 only), and the CI image job builds amd64 for the first

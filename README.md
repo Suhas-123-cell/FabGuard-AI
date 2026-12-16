@@ -288,16 +288,20 @@ ffmpeg ... -f s16le - | docker compose run --rm -T monitor - --rate 48000 --moda
 
 The model is needed only by the UI Replay page and `fabguard-replay`; the API, worker and migrations
 start without it, and the Replay page shows a warning until `fabguard-train` has written
-`runs/<run>/model.joblib` (and its `.sha256`). The UI has no login. It loads the reviewer token and
-shows an Approve button only when `FABGUARD_UI_ALLOW_APPROVE=true` is set in its environment (a
-local demo bound to 127.0.0.1); by default a reviewer approves through the API, as below. On Linux,
+`runs/<run>/model.joblib` (and its `.sha256`). The UI has no login. By default the Compose UI holds
+the producer and analyst tokens but neither the reviewer token nor an LLM key, and shows no Approve
+button. Setting `FABGUARD_UI_ALLOW_APPROVE` in the shell that runs Compose passes it the reviewer
+token and enables the button (a local demo bound to 127.0.0.1 only); by default a reviewer approves
+through the API, as below. Compose uses the offline LLM provider unless you export
+`FABGUARD_LLM_PROVIDER` and a key. On Linux,
 `make up` runs the containers as your uid; plain `docker compose` needs
 `FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g)` (see the comments in `compose.yaml`).
 
 Or run each process directly:
 
 ```bash
-cp .env.example .env                    # set three distinct, long role tokens
+cp .env.example .env                    # set three distinct, long role tokens; the LLM variables are
+                                        # commented out (Compose stays on the offline provider)
 docker compose up -d postgres
 uv run fabguard-init                    # migrations/*.sql plus the reference index; reads .env
 
@@ -355,21 +359,25 @@ there is marked **run**, **validated** (static checks only) or **unrun**. The AW
 [deploy/terraform/README.md](deploy/terraform/README.md).
 
 - **Image and Compose:** one digest-pinned image (uid 10001, read-only root) for every process.
-  `make up`, `make up-observability`, and `make smoke` (58 checks through a live stack; it uses a
+  `make up`, `make up-observability`, and `make smoke` (67 checks through a live stack; it uses a
   synthetic evidence artifact, so it does not test the detector).
 - **Probes, metrics, logs:** `/livez`, `/readyz`, `/metrics` on the API; `/livez` and `/metrics` on
   the worker (port 9100); `FABGUARD_LOG_FORMAT=json` and an `X-Request-ID` on every response.
-- **Observability:** 10 Prometheus alerts (unit-tested with promtool) and a Grafana dashboard in
-  `deploy/observability/`. There is no Alertmanager, so nothing is notified.
+- **Observability:** 11 Prometheus alerts (unit-tested with promtool), Alertmanager and a Grafana
+  dashboard in `deploy/observability/`. Alertmanager only groups and shows alerts at
+  `127.0.0.1:9093`; its one receiver has no integration, so nothing is notified.
 - **CI and release:** `ci.yml` (lint, secret scan, tests with PostgreSQL, audit, image, Trivy, smoke
   test), `codeql.yml`, `release.yml` (GHCR image, SBOM, provenance). `make lint`, `make test-pg`,
   `make audit` and `make scan` run the same commands locally.
 - **Kubernetes:** a local overlay run on kind; a production overlay that renders and passes
   kubeconform but was never applied (`deploy/k8s/README.md`, `make k8s-validate`).
+  `deploy/k8s/hack/deploy.sh` runs the migration Job before it rolls the Deployments.
 - **AWS:** Terraform for ECS on Fargate, RDS PostgreSQL 16 + pgvector, EFS, ALB, Secrets Manager,
-  KMS, CloudWatch alarms and a GitHub OIDC deploy pipeline. Written and statically validated
-  (`make tf-validate`, Checkov, an offline plan of 128 resources); **never applied to an AWS
-  account**. Its roughly $125 per month figure is an unchecked estimate.
+  KMS, CloudWatch alarms and a manually dispatched GitHub OIDC deploy workflow. The ALB publishes
+  only the API; the UI is off unless you set `expose_ui` and an OIDC provider. The database
+  password is generated and does not rotate by itself. Written and statically validated
+  (`make tf-validate`, Checkov; an offline plan of 128 resources on an earlier tree); **never applied to an AWS
+  account**. Its roughly $107 per month figure (UI not published) is an unchecked estimate.
 - **Not yet run:** the new GitHub workflows have never run (the badges show "no status" until they
   do), no release exists, and there are no production traffic or SLO measurements.
 
