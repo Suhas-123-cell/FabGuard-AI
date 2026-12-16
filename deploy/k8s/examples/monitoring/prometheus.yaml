@@ -18,6 +18,11 @@ data:
       - /etc/prometheus/rules/fabguard.rules.yml
 
     scrape_configs:
+      # Prometheus itself (FabGuardMonitoringTargetDown). There is no Alertmanager in this example.
+      - job_name: prometheus
+        static_configs:
+          - targets: ["localhost:9090"]
+
       - job_name: fabguard-api
         kubernetes_sd_configs:
           - role: pod

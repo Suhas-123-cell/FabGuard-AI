@@ -1,0 +1,133 @@
+# Creates (or refreshes) the three data-only PostgreSQL roles the Deployments connect as and grants
+# each its table privileges (config/runtime_role.sql: fabguard_app for the API, fabguard_worker for the
+# worker, fabguard_ui for the UI). It connects as the database owner, so with fabguard-init
+# (migrate-job.yaml) it is one of the two workloads that hold the owner's password.
+#
+# It must run after fabguard-init, because the grants are per table: hack/deploy.sh deletes both Jobs,
+# creates this one only after fabguard-init completed, and waits for it before rolling the
+# Deployments. A bare `kubectl apply -k` (first install only) starts both at once, so the first
+# container here waits until the schema and the corpus index exist. The script is idempotent and
+# re-applies the passwords and the grants on every run.
+#
+# psql comes from the same pinned pgvector image as the bundled PostgreSQL. The owner login is read
+# from PGHOST, PGUSER, PGPASSWORD and PGDATABASE, and the role names and passwords by the script
+# itself from the environment, so no password is ever an argument (a command line is visible in the
+# process list and in a container-runtime inspect).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fabguard-roles
+  labels:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: migrate
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fabguard
+        app.kubernetes.io/component: migrate
+      annotations:
+        kubectl.kubernetes.io/default-container: roles
+    spec:
+      serviceAccountName: fabguard
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-schema
+          image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+          command:
+            - sh
+            - -c
+            - |
+              until [ "$(psql -X -At -c "SELECT to_regclass('public.checkpoint_writes') IS NOT NULL AND to_regclass('public.reference_passages') IS NOT NULL AND EXISTS (SELECT 1 FROM public.reference_passages)")" = t ]; do
+                echo "waiting for fabguard-init to finish"; sleep 2
+              done
+              echo "schema and reference index are ready"
+          env:
+            - name: HOME
+              value: /tmp
+            - name: PGHOST
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_HOST}
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_USER}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_PASSWORD}
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_NAME}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: roles
+          image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+          command: ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/opt/role/runtime_role.sql"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: PGHOST
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_HOST}
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_USER}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_PASSWORD}
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_NAME}
+            - name: FABGUARD_RUNTIME_DB_USER
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_RUNTIME_DB_USER}
+            - name: FABGUARD_RUNTIME_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_RUNTIME_DB_PASSWORD}
+            - name: FABGUARD_WORKER_DB_USER
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_WORKER_DB_USER}
+            - name: FABGUARD_WORKER_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_WORKER_DB_PASSWORD}
+            - name: FABGUARD_UI_DB_USER
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_UI_DB_USER}
+            - name: FABGUARD_UI_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_UI_DB_PASSWORD}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: role, mountPath: /opt/role, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: role
+          configMap:
+            name: fabguard-role

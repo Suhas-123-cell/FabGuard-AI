@@ -57,7 +57,7 @@ spec:
           env:
             - name: FABGUARD_DATABASE_URL
               valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_DATABASE_URL}
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_WORKER_DATABASE_URL}
           resources:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {memory: 128Mi}
@@ -83,10 +83,10 @@ spec:
           env:
             - name: FABGUARD_DATABASE_URL
               valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_DATABASE_URL}
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_WORKER_DATABASE_URL}
             - name: FABGUARD_CHECKPOINT_DATABASE_URL
               valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_CHECKPOINT_DATABASE_URL}
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_WORKER_CHECKPOINT_DATABASE_URL}
             - name: FABGUARD_LLM_API_KEY
               valueFrom:
                 secretKeyRef: {name: fabguard-runtime, key: FABGUARD_LLM_API_KEY, optional: true}

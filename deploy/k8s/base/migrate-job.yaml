@@ -1,8 +1,9 @@
 # Runs `fabguard-init`: applies migrations/*.sql, creates the LangGraph checkpoint tables and indexes
 # the reviewed reference corpus. All of it is idempotent, like the compose `init` service.
-# The Job is the only workload that connects as the database owner: its first step (runtime-role)
-# creates or refreshes the data-only role the Deployments use (config/runtime_role.sql), and init
-# then creates the tables, which carry that role's grants through default privileges.
+# With the fabguard-roles Job (roles-job.yaml) it is the only workload that connects as the database
+# owner. This Job creates the tables; the roles Job then creates or refreshes the three data-only
+# roles the Deployments use and grants each its per-table privileges (config/runtime_role.sql), so it
+# must run after this one. hack/deploy.sh runs them in that order.
 # Jobs are immutable, so a changed image cannot be applied over a finished one. Use
 # deploy/k8s/hack/deploy.sh: it deletes this Job, runs it again with the new image, waits for it to
 # complete and only then rolls the Deployments (see deploy/k8s/README.md).
@@ -53,35 +54,6 @@ spec:
           volumeMounts:
             - {name: wait, mountPath: /opt/wait, readOnly: true}
             - {name: tmp, mountPath: /tmp}
-        # Creates (or refreshes) the runtime role as the owner. psql comes from the same pinned
-        # pgvector image as the bundled PostgreSQL; the role name and password are read by the script
-        # from the environment, so only the owner's connection string is an argument.
-        - name: runtime-role
-          image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
-          command: ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/opt/role/runtime_role.sql", "$(OWNER_URL)"]
-          env:
-            - name: HOME
-              value: /tmp
-            - name: OWNER_URL
-              valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_CHECKPOINT_DATABASE_URL}
-            - name: FABGUARD_RUNTIME_DB_USER
-              valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_RUNTIME_DB_USER}
-            - name: FABGUARD_RUNTIME_DB_PASSWORD
-              valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_RUNTIME_DB_PASSWORD}
-          resources:
-            requests: {cpu: 10m, memory: 32Mi}
-            limits: {memory: 128Mi}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          volumeMounts:
-            - {name: role, mountPath: /opt/role, readOnly: true}
-            - {name: tmp, mountPath: /tmp}
       containers:
         - name: init
           image: ghcr.io/suhas-123-cell/fabguard-ai
@@ -112,6 +84,3 @@ spec:
         - name: wait
           configMap:
             name: fabguard-wait
-        - name: role
-          configMap:
-            name: fabguard-role

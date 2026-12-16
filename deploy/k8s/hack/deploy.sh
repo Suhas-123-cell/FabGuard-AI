@@ -9,10 +9,12 @@
 # finished Job fails with "field is immutable", yet the same apply still rolls the Deployments to the
 # new image, so new code would run against a schema that was never migrated. This script orders it:
 #
-#   1. everything except the Job and the Deployments (config, Secret, storage, PostgreSQL, Services,
+#   1. everything except the Jobs and the Deployments (config, Secret, storage, PostgreSQL, Services,
 #      PDB, HPA, NetworkPolicies);
-#   2. delete the previous migration Job, create it again with the new image, wait for it to complete
-#      (it is idempotent; if it fails the Deployments are left on the old image and the script stops);
+#   2. delete the previous Jobs and run them again one after the other, each waited for until it
+#      completes: fabguard-init (migrations, new image), then fabguard-roles (the per-process database
+#      roles and their grants, which are per table and so need the tables). Both are idempotent; if
+#      one fails the Deployments are left on the old image and the script stops;
 #   3. the Deployments, then wait for every rollout.
 #
 # IMAGE (optional) replaces the image of every FabGuard container and init container in the render.
@@ -24,7 +26,8 @@ KUBECTL=${KUBECTL:-kubectl}
 JOB_TIMEOUT=${JOB_TIMEOUT:-300s}
 ROLLOUT_TIMEOUT=${ROLLOUT_TIMEOUT:-300s}
 IMAGE=${IMAGE:-}
-JOB_NAME=fabguard-init
+# Order matters: the roles Job grants privileges on tables that fabguard-init creates.
+JOB_NAMES=(fabguard-init fabguard-roles)
 
 cd "$(dirname "$0")/.."
 overlay=${1:-overlays/local}
@@ -47,19 +50,21 @@ select_items() { jq -c "[.items[] | select($1)] | .[]" <<<"$rendered"; }
 echo "== 1/3 configuration, storage, database and policies"
 select_items '.kind != "Job" and .kind != "Deployment"' | "$KUBECTL" apply -f -
 
-namespace="$(jq -r '[.items[] | select(.kind == "Job" and .metadata.name == "'"$JOB_NAME"'")][0].metadata.namespace // empty' <<<"$rendered")"
-if [[ -n $namespace ]]; then
-  echo "== 2/3 migration Job $namespace/$JOB_NAME"
-  "$KUBECTL" -n "$namespace" delete job "$JOB_NAME" --ignore-not-found --wait=true
-  select_items '.kind == "Job"' | "$KUBECTL" apply -f -
-  if ! "$KUBECTL" -n "$namespace" wait --for=condition=complete "job/$JOB_NAME" --timeout="$JOB_TIMEOUT"; then
-    echo "migration Job did not complete; the Deployments were not touched. Logs:" >&2
-    "$KUBECTL" -n "$namespace" logs "job/$JOB_NAME" --all-containers --tail=100 >&2 || true
-    exit 1
+for JOB_NAME in "${JOB_NAMES[@]}"; do
+  namespace="$(jq -r '[.items[] | select(.kind == "Job" and .metadata.name == "'"$JOB_NAME"'")][0].metadata.namespace // empty' <<<"$rendered")"
+  if [[ -n $namespace ]]; then
+    echo "== 2/3 Job $namespace/$JOB_NAME"
+    "$KUBECTL" -n "$namespace" delete job "$JOB_NAME" --ignore-not-found --wait=true
+    select_items '.kind == "Job" and .metadata.name == "'"$JOB_NAME"'"' | "$KUBECTL" apply -f -
+    if ! "$KUBECTL" -n "$namespace" wait --for=condition=complete "job/$JOB_NAME" --timeout="$JOB_TIMEOUT"; then
+      echo "Job $JOB_NAME did not complete; the Deployments were not touched. Logs:" >&2
+      "$KUBECTL" -n "$namespace" logs "job/$JOB_NAME" --all-containers --tail=100 >&2 || true
+      exit 1
+    fi
+  else
+    echo "== 2/3 no Job $JOB_NAME in $overlay; skipping"
   fi
-else
-  echo "== 2/3 no migration Job in $overlay; skipping"
-fi
+done
 
 echo "== 3/3 deployments"
 select_items '.kind == "Deployment"' | "$KUBECTL" apply -f -

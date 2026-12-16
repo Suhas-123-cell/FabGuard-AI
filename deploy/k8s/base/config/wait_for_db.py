@@ -35,12 +35,13 @@ def main() -> int:
                     return 0
                 try:
                     ready = connection.execute(SCHEMA_READY).fetchone()[0]
-                except psycopg.errors.UndefinedTable:
+                except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+                    # No schema yet, or the roles Job has not granted this role its privileges yet.
                     ready = False
                 if ready:
                     print("database schema and reference index are ready", flush=True)
                     return 0
-                reason = "migrations have not finished"
+                reason = "migrations or the role grants have not finished"
         except psycopg.OperationalError as exc:
             reason = str(exc).strip().splitlines()[0]
         print(f"waiting for database: {reason}", flush=True)

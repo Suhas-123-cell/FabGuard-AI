@@ -98,24 +98,45 @@ jobs:
           kubectl -n "$NAMESPACE" exec deploy/fabguard-worker -c worker -- python -c \
             "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:9100/metrics').read().decode(); assert 'fabguard_deliveries_pending' in body; print('worker metrics: ok')"
 
-      # The Deployments connect as fabguard_app (created by the migration Job's runtime-role step), not
-      # as the owner: it must be unable to drop or alter a table or an extension.
-      - name: The workloads use the data-only database role
+      # Each Deployment connects as its own role (created by the fabguard-roles Job), not as the owner:
+      # none may drop or alter a table or an extension, only the API may insert approvals and tickets,
+      # and nobody may update them.
+      - name: The workloads use their own data-only database roles
         run: |
           kubectl -n "$NAMESPACE" exec -i fabguard-postgres-0 -- sh -s <<'SCRIPT'
           set -eu
-          export PGPASSWORD=example-not-a-secret-app-password
-          psql -h 127.0.0.1 -U fabguard_app -d fabguard -Atc "select rolsuper from pg_roles where rolname = current_user" | grep -qx f
-          for statement in "drop table incidents" "alter table incidents add column probe int" "drop extension vector"; do
-            if psql -h 127.0.0.1 -U fabguard_app -d fabguard -c "$statement" >/dev/null 2>&1; then
-              echo "::error::the runtime role was allowed to run: $statement"; exit 1
-            fi
+          as() { # as ROLE PASSWORD SQL
+            PGPASSWORD="$2" psql -h 127.0.0.1 -U "$1" -d fabguard -v ON_ERROR_STOP=1 -Atc "$3"
+          }
+          denied() { # denied ROLE PASSWORD SQL
+            if as "$1" "$2" "$3" >/dev/null 2>&1; then echo "::error::$1 was allowed to run: $3"; exit 1; fi
+          }
+          for pair in fabguard_app:example-not-a-secret-app-password \
+            fabguard_worker:example-not-a-secret-worker-password \
+            fabguard_ui:example-not-a-secret-ui-password; do
+            role=${pair%%:*}; password=${pair#*:}
+            as "$role" "$password" "select rolsuper from pg_roles where rolname = current_user" | grep -qx f
+            for statement in "drop table incidents" "alter table incidents add column probe int" "drop extension vector" "delete from reports"; do
+              denied "$role" "$password" "$statement"
+            done
+            for table in approvals tickets; do
+              denied "$role" "$password" "update $table set created_at = created_at where false"
+            done
           done
-          echo "runtime role: not a superuser; drop, alter and drop extension are refused"
+          for role_password in fabguard_worker:example-not-a-secret-worker-password fabguard_ui:example-not-a-secret-ui-password; do
+            for table in approvals tickets; do
+              denied "${role_password%%:*}" "${role_password#*:}" "insert into $table select * from $table where false"
+            done
+          done
+          as fabguard_app example-not-a-secret-app-password "insert into approvals select * from approvals where false"
+          as fabguard_worker example-not-a-secret-worker-password "update reports set status = status where false"
+          denied fabguard_ui example-not-a-secret-ui-password "update incidents set created_at = created_at where false"
+          echo "runtime roles: not superusers; drop, alter, delete refused; approvals and tickets insert-only and API-only"
           SCRIPT
           for d in api worker ui; do
+            case "$d" in api) want=FABGUARD_DATABASE_URL ;; worker) want=FABGUARD_WORKER_DATABASE_URL ;; ui) want=FABGUARD_UI_DATABASE_URL ;; esac
             key="$(kubectl -n "$NAMESPACE" get "deployment/fabguard-$d" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FABGUARD_DATABASE_URL")].valueFrom.secretKeyRef.key}')"
-            [ "$key" = FABGUARD_DATABASE_URL ] || { echo "::error::$d reads $key, not the runtime URL"; exit 1; }
+            [ "$key" = "$want" ] || { echo "::error::$d reads $key, not its own role's $want"; exit 1; }
           done
 
       # A re-deploy with a new image tag is what a release does: the immutable migration Job must be

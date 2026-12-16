@@ -4,8 +4,8 @@ Plain kustomize (no Helm). One container image runs every process; the command i
 workload.
 
 ```
-base/                      namespace, config, example Secret, PostgreSQL, migration Job, api, worker, ui,
-                           PVCs, PDB, HPA, NetworkPolicies
+base/                      namespace, config, example Secret, PostgreSQL, migration Job, roles Job, api,
+                           worker, ui, PVCs, PDB, HPA, NetworkPolicies
 overlays/local/            kind / laptop: image built from the working tree, HPA 1..2
 overlays/production/       sketch: release image, managed database, external Secret, RWX storage, ingress
 hack/validate.sh           kustomize build + kubeconform for all three, and a check that every namespaced
@@ -25,7 +25,7 @@ Needs docker, kind and kubectl. These are the commands that were run to verify t
 docker build -t fabguard-ai:kind .
 kind create cluster --name fabguard-k8s
 kind load docker-image fabguard-ai:kind --name fabguard-k8s
-deploy/k8s/hack/deploy.sh overlays/local     # config and database, then the migration Job, then the Deployments
+deploy/k8s/hack/deploy.sh overlays/local     # config and database, then the migration and roles Jobs, then the Deployments
 
 kubectl -n fabguard port-forward svc/fabguard-api 8000:8000 &     # pick any free local port
 curl localhost:8000/livez; curl localhost:8000/readyz; curl localhost:8000/metrics | head
@@ -116,19 +116,30 @@ not draining remains the alert-side backstop.
 - Least privilege per workload: the API holds the three role tokens and the database URL; the worker
   holds the database URLs and the LLM key and no token; the UI holds the producer and analyst tokens
   and the database URL, and not the reviewer token (an unauthenticated UI must not be able to approve).
-- **Least privilege in the database.** Two logins. The owner (`fabguard`, a superuser in the bundled
-  PostgreSQL) is used by the migration Job only: its first step, the `runtime-role` init container
-  (`psql` from the pinned pgvector image, `base/config/runtime_role.sql`), creates or refreshes the
-  role `fabguard_app`, and `fabguard-init` then creates the tables with default privileges that
-  grant it `SELECT, INSERT, UPDATE`. The api, worker and ui Deployments get `fabguard_app` in
-  `FABGUARD_DATABASE_URL` and `FABGUARD_CHECKPOINT_DATABASE_URL`; the owner's URLs are the
-  `FABGUARD_OWNER_*` keys, which only the Job reads. Observed on kind: the role is not a superuser,
-  `drop table`, `alter table` and `drop extension` fail with "must be owner", the API reports ready
-  and the worker starts. The role has no `CREATE` on schema `public`: `fabguard-init` creates every
-  table, including the checkpoint tables, and the worker runs no DDL at start (observed on Compose
-  only; the kind run above predates that change). The password is re-applied by every `deploy.sh`
-  run (the Job repeats `ALTER ROLE`), so rotating it means editing the Secret, deploying, and restarting the
-  Deployments. The production overlay needs the same two logins in its external Secret.
+- **Least privilege in the database.** Four logins. The owner (`fabguard`, a superuser in the bundled
+  PostgreSQL) is used by two Jobs only: `fabguard-init` creates the tables, then `fabguard-roles`
+  (`base/roles-job.yaml`: `psql` from the pinned pgvector image running `base/config/runtime_role.sql`)
+  creates or refreshes three data-only roles and grants each exactly the table privileges its process
+  needs (the file lists them): `fabguard_app` for the API (the only role that can insert approvals and
+  tickets; nobody can update or delete them), `fabguard_worker` for the worker (pipeline tables and
+  LangGraph checkpoints, read-only on approvals and tickets) and `fabguard_ui` for the UI (it only
+  registers evidence artifacts). Each Deployment reads only its own URL from `fabguard-runtime`:
+  `FABGUARD_DATABASE_URL` (api), `FABGUARD_WORKER_DATABASE_URL` and
+  `FABGUARD_WORKER_CHECKPOINT_DATABASE_URL` (worker), `FABGUARD_UI_DATABASE_URL` (ui); the owner's
+  URLs and `FABGUARD_OWNER_DB_*` are read by the two Jobs only. The roles Job passes the owner login
+  to `psql` as `PGHOST`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` and the script reads the role names
+  and passwords itself from the environment, so no password is on a command line. Each role is still
+  shared by every replica of its Deployment. `hack/deploy.sh` runs the two Jobs in order and waits
+  for each before rolling the Deployments; a bare `kubectl apply -k` starts both at once and the
+  roles Job waits for the schema first. The passwords are re-applied by every `deploy.sh` run, so
+  rotating one means editing the Secret, deploying and restarting the Deployments. Upgrading a
+  cluster that ran the single shared `fabguard_app` role: the roles Job narrows `fabguard_app` to the
+  API's privileges, so the previous worker and UI pods (still logging in as it) fail until
+  `deploy.sh` rolls them a minute later. What was run on this revision: the SQL against PostgreSQL 16
+  in Docker and the Compose smoke test (see `docs/DEVOPS.md`); the kind run of the Jobs, the
+  `deploy.sh` ordering and the `k8s.yml` role checks has not been run since this change (only the
+  manifests were rendered and schema-validated). The production overlay needs the same four logins
+  in its external Secret.
 - `enableServiceLinks: false` on every pod. Otherwise Kubernetes injects `FABGUARD_API_PORT=tcp://...`
   and similar variables for each Service into the `FABGUARD_` prefix the settings classes read.
 - `base/secrets.example.env` holds public placeholders so the local overlay boots. It is not a
@@ -137,7 +148,7 @@ not draining remains the alert-side backstop.
 ## NetworkPolicy
 
 Default deny in both directions, then: every pod to cluster DNS; ui to api:8000; api, worker, ui and
-the migration Job to postgres:5432; the `monitoring` namespace to api:8000 and worker:9100. In kind
+the two migration-component Jobs (`fabguard-init`, `fabguard-roles`) to postgres:5432; the `monitoring` namespace to api:8000 and worker:9100. In kind
 (kindnet enforces NetworkPolicy) a probe matrix produced exactly that: a pod in another namespace
 could reach none of api, postgres or worker; a pod labelled as `ui` reached api and postgres but not
 the worker or the internet; a pod labelled as `worker` reached only postgres; a pod in `monitoring`
@@ -183,11 +194,12 @@ under the same load also dropped nothing. The result depends on the cluster's en
 time, so the 8 s is a measured-on-kind default, not a guarantee for a large cluster or a slow
 ingress controller.
 
-**Upgrades.** `hack/deploy.sh <overlay>` applies everything except the migration Job and the
-Deployments, deletes the previous Job, creates it again with the new image and waits for it to
-complete, and only then applies the Deployments and waits for each rollout. If the migration fails
-the Deployments are not touched (checked with a nonexistent image: the Job never completed, the
-script stopped, the Deployments stayed on the previous image). `IMAGE=<repo>:<tag>` replaces the
+**Upgrades.** `hack/deploy.sh <overlay>` applies everything except the two Jobs and the
+Deployments, deletes the previous `fabguard-init` Job, creates it again with the new image and waits
+for it to complete, does the same for `fabguard-roles` (which needs the tables), and only then applies
+the Deployments and waits for each rollout. If either Job fails the Deployments are not touched
+(checked with a nonexistent image and the single migration Job: the Job never completed, the script
+stopped, the Deployments stayed on the previous image; the two-Job loop was not run on a cluster). `IMAGE=<repo>:<tag>` replaces the
 image of every FabGuard container in the render, which is how CI exercises the upgrade path.
 The old pods keep serving against the migrated schema until they are replaced, so a migration must
 stay backward compatible with the previous release (none of the five current ones drops or renames
@@ -226,9 +238,11 @@ by digest). It survived pod deletion with its data. It is the demo database: pro
 managed service (RDS or Aurora PostgreSQL with the `vector` extension; `migrations/001_runtime.sql`
 runs `CREATE EXTENSION IF NOT EXISTS vector`). The production overlay deletes the StatefulSet, its
 Service and its NetworkPolicy and points the workloads at `fabguard-runtime`, which must provide
-`FABGUARD_DATABASE_URL` and `FABGUARD_CHECKPOINT_DATABASE_URL` (the data-only role's) and the
-`FABGUARD_OWNER_*` pair, `FABGUARD_RUNTIME_DB_USER` and `FABGUARD_RUNTIME_DB_PASSWORD` (the owner's,
-for the migration Job) for that database.
+`FABGUARD_DATABASE_URL`, `FABGUARD_WORKER_DATABASE_URL`, `FABGUARD_WORKER_CHECKPOINT_DATABASE_URL`
+and `FABGUARD_UI_DATABASE_URL` (the three data-only roles'), the `FABGUARD_OWNER_*` URLs and
+`FABGUARD_OWNER_DB_HOST`, `_USER`, `_PASSWORD` and `_NAME` (the owner's, for the two Jobs), and the
+`FABGUARD_RUNTIME_DB_*`, `FABGUARD_WORKER_DB_*` and `FABGUARD_UI_DB_*` user and password pairs (for
+the roles Job) for that database.
 
 ## Production overlay (sketch)
 
