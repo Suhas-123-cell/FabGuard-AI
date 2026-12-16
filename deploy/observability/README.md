@@ -98,7 +98,8 @@ provisioned dashboard and a healthy Prometheus datasource.
 `FabGuardDatabaseUnreachableFromApi` to go pending, then firing, appear in Alertmanager and reach the
 webhook receiver; then it starts PostgreSQL again and requires readiness, the panels and the alert to
 recover and the receiver to be told it resolved. The alert waits 3 minutes (`for: 3m`), so the phase
-adds about 5 minutes. It was run once end to end on the Compose stack (88 checks passed, 5 minutes).
+adds about 5 minutes. It was run once end to end on the Compose stack, on an earlier tree (88 checks passed, 5 minutes;
+the default smoke test has grown since and this phase was not re-run on the current tree).
 It is not part of CI.
 
 ## Not covered

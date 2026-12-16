@@ -124,11 +124,10 @@ not draining remains the alert-side backstop.
   `FABGUARD_DATABASE_URL` and `FABGUARD_CHECKPOINT_DATABASE_URL`; the owner's URLs are the
   `FABGUARD_OWNER_*` keys, which only the Job reads. Observed on kind: the role is not a superuser,
   `drop table`, `alter table` and `drop extension` fail with "must be owner", the API reports ready
-  and the worker starts. **A known gap:** the role also has `CREATE` on schema `public`, because the
-  worker runs the LangGraph checkpointer's `setup()` at start and its `CREATE TABLE IF NOT EXISTS`
-  needs that privilege even when the table exists; a compromised pod can add objects to `public`
-  though not change existing ones. The password is re-applied by every `deploy.sh` run (the Job
-  repeats `ALTER ROLE`), so rotating it means editing the Secret, deploying, and restarting the
+  and the worker starts. The role has no `CREATE` on schema `public`: `fabguard-init` creates every
+  table, including the checkpoint tables, and the worker runs no DDL at start (observed on Compose
+  only; the kind run above predates that change). The password is re-applied by every `deploy.sh`
+  run (the Job repeats `ALTER ROLE`), so rotating it means editing the Secret, deploying, and restarting the
   Deployments. The production overlay needs the same two logins in its external Secret.
 - `enableServiceLinks: false` on every pod. Otherwise Kubernetes injects `FABGUARD_API_PORT=tcp://...`
   and similar variables for each Service into the `FABGUARD_` prefix the settings classes read.

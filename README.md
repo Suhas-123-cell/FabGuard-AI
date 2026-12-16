@@ -282,7 +282,12 @@ Runtime setup with Docker. This starts with no configuration; the database passw
 role tokens default to public placeholder values that are for a laptop only (set your own in the
 environment or `.env` for anything else). The API refuses to start with a placeholder token
 (`insecure-local-*` or `example-*`) unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, which the
-Compose defaults rely on and a real deployment must never set:
+Compose defaults rely on and a real deployment must never set. Besides PostgreSQL and the four app
+services, Compose runs `db-roles`, a one-shot job that creates the data-only database role
+`fabguard_app` (password `FABGUARD_RUNTIME_DB_PASSWORD`, LOCAL-ONLY default; user
+`FABGUARD_RUNTIME_DB_USER`) before `init` migrates as the owner; the API, worker, UI and monitor
+connect as that role. With `make up-observability` it also runs `alert-sink`, a local webhook that
+receives Alertmanager's notifications:
 
 ```bash
 make up                                 # mkdir -p runs data; docker compose up -d --build
@@ -363,18 +368,19 @@ there is marked **run**, **validated** (static checks only) or **unrun**. The AW
 [deploy/terraform/README.md](deploy/terraform/README.md).
 
 - **Image and Compose:** one digest-pinned image (uid 10001, read-only root) for every process.
-  `make up`, `make up-observability`, and `make smoke` (67 checks through a live stack; it uses a
+  `make up`, `make up-observability`, and `make smoke` (74 checks through a live stack, one run on 2026-12-17; it uses a
   synthetic evidence artifact, so it does not test the detector). The Trivy gate fails only on
-  findings that have a fix; the image still carries 2 CRITICAL and 75 HIGH Debian findings with no
+  findings that have a fix; the image still carries 2 CRITICAL and 71 HIGH Debian findings with no
   fix yet (counts in [docs/DEVOPS.md](docs/DEVOPS.md#container-image)).
 - **Probes, metrics, logs:** `/livez`, `/readyz`, `/metrics` on the API; `/livez` and `/metrics` on
   the worker (port 9100); `FABGUARD_LOG_FORMAT=json` and an `X-Request-ID` on every response.
 - **Observability:** 11 Prometheus alerts (unit-tested with promtool), Alertmanager and a Grafana
-  dashboard in `deploy/observability/`. Alertmanager only groups and shows alerts at
-  `127.0.0.1:9093`; its one receiver has no integration, so nothing is notified.
+  dashboard in `deploy/observability/`. Alertmanager groups alerts, shows them at `127.0.0.1:9093`
+  and posts them to the local `alert-sink` webhook; nothing leaves the machine, and no e-mail,
+  Slack or paging service is configured, so nothing pages a person.
 - **CI and release:** `ci.yml` (lint, secret scan, tests with PostgreSQL, audit, amd64 image, Trivy,
-  smoke test), `codeql.yml`, `k8s.yml`, `terraform.yml` and `release.yml` (GHCR image, SBOM,
-  provenance). All but `release.yml` ran green on `main` commit `e6a8fba` (CI run 49892405213,
+  smoke test), `codeql.yml`, `k8s.yml`, `terraform.yml` and `release.yml` (GHCR image pushed by
+  digest, scanned and run on amd64 and arm64, then tagged, with SBOM and provenance). All but `release.yml` ran green on `main` commit `e6a8fba` (CI run 49892405213,
   [run table](docs/DEVOPS.md#last-verified)). `make lint`, `make test-pg`, `make audit` and
   `make scan` run the same commands locally.
 - **Kubernetes:** a local overlay run on kind (on a laptop, and by `k8s.yml` on a GitHub runner); a production overlay that renders and passes

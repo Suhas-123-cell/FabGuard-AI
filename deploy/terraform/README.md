@@ -444,7 +444,7 @@ done
 tflint --init && tflint --recursive                               # no issues
 docker run --rm -v "$PWD:/tf:ro" bridgecrew/checkov:3.4.15 \
   -d /tf --framework terraform --compact --quiet --skip-path .terraform
-                                                                   # 429 passed, 0 failed, 28 skipped
+                                                                   # 441 passed, 0 failed, 28 skipped
 docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --skip-dirs .terraform /tf
                                                                    # 0 findings
 docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
@@ -498,14 +498,14 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
 - Performance Insights is off by default because support for the default `db.t4g.micro` was not
   confirmed; it is a variable.
 - **pgvector on RDS.** The migrations need `CREATE EXTENSION vector` and an HNSW index (pgvector
-  0.5.0 or newer). From AWS documentation as I remember it, RDS for PostgreSQL 15.2+ supports
-  pgvector and 16.x ships a version that has HNSW; I did not confirm which version the default 16
-  minor carries. The master user is `rds_superuser`, which is allowed to create trusted extensions.
+  0.5.0 or newer). RDS for PostgreSQL 15.2 and later supports pgvector (see the AWS documentation page on
+  extension versions for Amazon RDS for PostgreSQL). The pgvector version RDS ships for the default
+  PostgreSQL 16 minor version was not confirmed. The master user is `rds_superuser`, which is allowed to create trusted extensions.
   The migration task is the first real test.
 - Task sizes, the cost estimate and the container image size are estimates (above).
 - The seed task image is `public.ecr.aws/aws-cli/aws-cli:2.44.1`, now pinned to the multi-arch index
-  digest that `docker buildx imagetools inspect` returned for that tag. I tested the same tag from
-  Docker Hub and assumed the two registries carry identical images.
+  digest that `docker buildx imagetools inspect` returned for that tag. The same tag was pulled from
+  Docker Hub; that the two registries serve identical images was assumed, not checked.
 - `PGSSLMODE=require` encrypts the database connection but does not verify the server certificate,
   so a host inside the VPC that could impersonate the database address would not be detected.
   `verify-full` needs the RDS CA bundle in the image and a database to test against; neither was
