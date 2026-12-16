@@ -8,7 +8,10 @@ base/                      namespace, config, example Secret, PostgreSQL, migrat
                            PVCs, PDB, HPA, NetworkPolicies
 overlays/local/            kind / laptop: image built from the working tree, HPA 1..2
 overlays/production/       sketch: release image, managed database, external Secret, RWX storage, ingress
-hack/validate.sh           kustomize build + kubeconform for all three
+hack/validate.sh           kustomize build + kubeconform for all three, and a check that every namespaced
+                           object renders with a namespace
+hack/deploy.sh             install or upgrade an overlay, migrations first (see "Upgrades")
+hack/rollout-test.sh       restart the API under load and fail if one request is dropped
 hack/load-assets.sh        copy the trained model and raw recordings into the cluster's volumes
 ```
 
@@ -20,11 +23,7 @@ Needs docker, kind and kubectl. These are the commands that were run to verify t
 docker build -t fabguard-ai:kind .
 kind create cluster --name fabguard-k8s
 kind load docker-image fabguard-ai:kind --name fabguard-k8s
-kubectl apply -k deploy/k8s/overlays/local
-
-kubectl -n fabguard wait --for=condition=complete job/fabguard-init --timeout=300s
-kubectl -n fabguard rollout status statefulset/fabguard-postgres
-kubectl -n fabguard rollout status deployment/fabguard-api deployment/fabguard-worker deployment/fabguard-ui
+deploy/k8s/hack/deploy.sh overlays/local     # config and database, then the migration Job, then the Deployments
 
 kubectl -n fabguard port-forward svc/fabguard-api 8000:8000 &     # pick any free local port
 curl localhost:8000/livez; curl localhost:8000/readyz; curl localhost:8000/metrics | head
@@ -32,7 +31,9 @@ kubectl -n fabguard port-forward svc/fabguard-ui 8501:8501 &      # Streamlit
 ```
 
 `deploy/k8s/hack/validate.sh` renders the three kustomizations and validates them with kubeconform
-(Kubernetes 1.34 schemas) without needing a cluster.
+(Kubernetes 1.34 schemas) without needing a cluster. It also fails when a namespaced object renders
+without a namespace, which kubeconform cannot see (that is how the production overlay once put its
+Ingress and NetworkPolicies in `default`).
 
 ### Exercise the whole pipeline
 
@@ -46,9 +47,21 @@ kubectl -n fabguard exec deploy/fabguard-ui -- fabguard-replay uored-ea1d6c921bb
 ```
 
 The example tokens are in `base/secrets.example.env`. The worker investigates the new incident on
-its own; poll `GET /v1/incidents/<id>` with the analyst token until `state` is `review`, then
-`POST /v1/incidents/<id>/approve` with the reviewer token (see the README for the request bodies).
-The Streamlit UI does the same from a browser.
+its own. Read it with the analyst token until `reports` is not empty, then approve it with the
+reviewer token. The UI cannot do this here: it does not hold the reviewer token and
+`FABGUARD_UI_ALLOW_APPROVE` is not set, so it shows no Approve button.
+
+```bash
+kubectl -n fabguard port-forward svc/fabguard-api 8000:8000 &
+API=http://127.0.0.1:8000
+tok() { kubectl -n fabguard get secret fabguard-runtime -o jsonpath="{.data.$1}" | base64 -d; }
+ID=<the incident id printed by fabguard-replay>
+curl -sS $API/v1/incidents/$ID -H "Authorization: Bearer $(tok FABGUARD_ANALYST_TOKEN)" | jq '.reports[] | {revision, status}'
+curl -sS -X POST $API/v1/incidents/$ID/approve \
+  -H "Authorization: Bearer $(tok FABGUARD_REVIEWER_TOKEN)" \
+  -H "Idempotency-Key: k8s-approve-0001" -H "Content-Type: application/json" \
+  -d '{"report_revision": 1, "action": "create_internal_ticket"}'
+```
 
 ## Who touches which volume
 
@@ -98,7 +111,11 @@ not draining remains the alert-side backstop.
   `drop: [ALL]`, seccomp `RuntimeDefault`. Checked in a running pod: `CapEff` all zero,
   `NoNewPrivs 1`, `Seccomp 2`, writes to `/app` rejected.
 - The ServiceAccount has no permissions and no token is mounted.
-- The worker receives only the database URLs and the LLM key; the role tokens go to the API and the UI.
+- Least privilege per workload: the API holds the three role tokens and the database URL; the worker
+  holds the database URLs and the LLM key and no token; the UI holds the producer and analyst tokens
+  and the database URL, and not the reviewer token (an unauthenticated UI must not be able to approve).
+- `enableServiceLinks: false` on every pod. Otherwise Kubernetes injects `FABGUARD_API_PORT=tcp://...`
+  and similar variables for each Service into the `FABGUARD_` prefix the settings classes read.
 - `base/secrets.example.env` holds public placeholders so the local overlay boots. It is not a
   secret and must never be reused. The production overlay deletes that Secret.
 
@@ -119,19 +136,48 @@ are accepted and do nothing.
   indexed, i.e. until `fabguard-init` finished. The API needs no ordering: `/readyz` keeps it out of
   the Service until the schema exists.
 - **Jobs are immutable.** `kubectl apply` of a changed `fabguard-init` fails with "field is
-  immutable". Delete it first: `kubectl -n fabguard delete job fabguard-init`, then apply again. The
-  init steps are idempotent, as in compose.
+  immutable", yet the same apply still rolls the Deployments to the new image: new code against a
+  schema nobody migrated. That is why installs and upgrades go through `hack/deploy.sh` (see
+  "Upgrades"); a bare `kubectl apply -k` is fine only for the first install.
 - **Secret changes do not roll pods.** The Secret has a stable name so overlays can replace it. Run
   `kubectl -n fabguard rollout restart deployment` after changing a value. (ConfigMap changes do roll
   pods: that name carries a content hash.)
 - **Worker shutdown.** The worker handles SIGTERM: it stops claiming work and finishes or releases
   the investigation in flight. `terminationGracePeriodSeconds: 60` exceeds
   `FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS` (20) plus `FABGUARD_LLM_TIMEOUT_SECONDS` (25).
-- **One worker replica.** Claiming uses `FOR UPDATE SKIP LOCKED` plus a lease, so more replicas are
-  safe in principle; that has not been load-tested, so the manifests do not ask for it.
+- **One worker replica, rolled with a surge.** Claiming uses `FOR UPDATE SKIP LOCKED` plus a lease
+  and a per-incident advisory lock, so two workers cannot take the same delivery. The Deployment
+  therefore rolls with `maxUnavailable: 0, maxSurge: 1`: the new worker must be Ready before the old
+  one stops, and a bad image (checked with a nonexistent tag) leaves the old worker running. More
+  replicas are safe in principle; that has not been load-tested, so the manifests do not ask for it.
+  On a multi-node cluster the surge pod needs the artifacts volume to be `ReadWriteMany`.
 - **HPA** needs metrics-server. kind does not ship it. With it installed (v0.9.1, `--kubelet-insecure-tls`),
   sustained load on `/readyz` raised the API from 1 to 2 replicas.
 - **The UI has no authentication.** Do not publish it. The production overlay exposes only `/v1`.
+
+## Rolling updates and upgrades
+
+**API rollouts.** The Deployment uses `maxUnavailable: 0, maxSurge: 1`, but that alone dropped
+requests: the old pod got SIGTERM while kube-proxy still routed to it. Each API pod now sleeps 8 s in
+`preStop` (the `sleep` action needs Kubernetes 1.30 or newer), uvicorn drains in-flight requests for
+up to 20 s (`--timeout-graceful-shutdown`), and the grace period is 45 s. `hack/rollout-test.sh`
+measures it: a pod in the cluster calls `/readyz` about 50 times a second while the Deployment is
+restarted. On kind (Kubernetes 1.34) the run without the `preStop` sleep returned 1853 x 200 and 11
+connection errors; with it, 2608 and 2991 x 200 and no error, and a full upgrade with a new image tag
+under the same load also dropped nothing. The result depends on the cluster's endpoint propagation
+time, so the 8 s is a measured-on-kind default, not a guarantee for a large cluster or a slow
+ingress controller.
+
+**Upgrades.** `hack/deploy.sh <overlay>` applies everything except the migration Job and the
+Deployments, deletes the previous Job, creates it again with the new image and waits for it to
+complete, and only then applies the Deployments and waits for each rollout. If the migration fails
+the Deployments are not touched (checked with a nonexistent image: the Job never completed, the
+script stopped, the Deployments stayed on the previous image). `IMAGE=<repo>:<tag>` replaces the
+image of every FabGuard container in the render, which is how CI exercises the upgrade path.
+The old pods keep serving against the migrated schema until they are replaced, so a migration must
+stay backward compatible with the previous release (none of the five current ones drops or renames
+anything; this is a convention, nothing enforces it). Nothing rolls the schema back:
+`kubectl rollout undo` reverts a Deployment, not the database.
 
 ## PostgreSQL
 
@@ -144,7 +190,8 @@ Service and its NetworkPolicy and points the workloads at `fabguard-runtime`, wh
 
 ## Production overlay (sketch)
 
-Renders and passes kubeconform. It has **not** been applied to a cluster. Every `REPLACE` marker is
+Renders, passes kubeconform and the namespace check in `hack/validate.sh`. It has **not** been applied
+to a cluster. Every `REPLACE` marker is
 a value this repository cannot know: the release tag, the EFS storage class, the database subnet
 CIDR for the egress policy, the ingress host. It assumes an NGINX ingress controller and cert-manager
 are already installed, and a Secret named `fabguard-runtime` created out of band (for example by

@@ -41,6 +41,7 @@ spec:
       serviceAccountName: fabguard
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         # 999 is the `postgres` user baked into the official image. Started as non-root the

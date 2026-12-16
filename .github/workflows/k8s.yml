@@ -75,16 +75,11 @@ jobs:
       - name: Load the image into the cluster
         run: kind load docker-image "$IMAGE" --name "$CLUSTER"
 
-      - name: Apply the local overlay
-        run: kubectl apply -k deploy/k8s/overlays/local
-
-      - name: Wait for migrations and rollouts
-        run: |
-          kubectl -n "$NAMESPACE" wait --for=condition=complete job/fabguard-init --timeout=300s
-          kubectl -n "$NAMESPACE" rollout status statefulset/fabguard-postgres --timeout=300s
-          kubectl -n "$NAMESPACE" rollout status deployment/fabguard-api --timeout=300s
-          kubectl -n "$NAMESPACE" rollout status deployment/fabguard-worker --timeout=300s
-          kubectl -n "$NAMESPACE" rollout status deployment/fabguard-ui --timeout=300s
+      # deploy.sh applies the configuration and database first, runs the migration Job with the image
+      # it is about to roll out, waits for it to complete, then applies the Deployments and waits
+      # for every rollout. The same script performs the upgrade below.
+      - name: Install the local overlay (migrations first)
+        run: deploy/k8s/hack/deploy.sh overlays/local
 
       - name: Probe the API and the worker through the cluster
         run: |
@@ -101,6 +96,22 @@ jobs:
           # The worker serves /metrics on 9100 inside its pod; fetch it from there.
           kubectl -n "$NAMESPACE" exec deploy/fabguard-worker -c worker -- python -c \
             "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:9100/metrics').read().decode(); assert 'fabguard_deliveries_pending' in body; print('worker metrics: ok')"
+
+      # A re-deploy with a new image tag is what a release does: the immutable migration Job must be
+      # replaced and must finish before the Deployments move to the new image.
+      - name: Upgrade path (new image tag, migration Job replaced)
+        run: |
+          docker tag "$IMAGE" "$IMAGE-next"
+          kind load docker-image "$IMAGE-next" --name "$CLUSTER"
+          IMAGE="$IMAGE-next" deploy/k8s/hack/deploy.sh overlays/local
+          for workload in job/fabguard-init deployment/fabguard-api deployment/fabguard-worker deployment/fabguard-ui; do
+            image="$(kubectl -n "$NAMESPACE" get "$workload" -o jsonpath='{.spec.template.spec.containers[0].image}')"
+            echo "$workload: $image"
+            [ "$image" = "$IMAGE-next" ] || { echo "::error::$workload did not move to $IMAGE-next"; exit 1; }
+          done
+
+      - name: Restarting the API drops no requests
+        run: deploy/k8s/hack/rollout-test.sh
 
       - name: Dump cluster state on failure
         if: failure()

@@ -1,6 +1,6 @@
 # Synchronous investigation worker: polls PostgreSQL for pending events, runs the bounded LangGraph
 # investigation and writes the report. It claims work with FOR UPDATE SKIP LOCKED and a lease, so a
-# second replica is safe in principle, but this has not been load-tested: one replica by default.
+# second replica is safe by design, but it has not been load-tested: one replica by default.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,9 +10,15 @@ metadata:
     app.kubernetes.io/component: worker
 spec:
   replicas: 1
-  # Recreate: never run the old and new worker side by side during a rollout.
+  # Start the new worker and wait for it to be Ready before the old one is stopped. Two workers
+  # side by side cannot claim the same delivery (FOR UPDATE SKIP LOCKED plus a lease, and a session
+  # advisory lock per incident in storage.py). A bad image then never takes the only worker
+  # offline: the new pod never becomes Ready and the old one keeps investigating.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: fabguard
@@ -36,6 +42,7 @@ spec:
       # grace period must exceed their sum or the kubelet SIGKILLs a run that was about to be
       # released cleanly (it would still be re-claimed after its lease expires).
       terminationGracePeriodSeconds: 60
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

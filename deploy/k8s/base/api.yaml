@@ -32,6 +32,8 @@ spec:
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
+  # A new pod only takes traffic once /readyz passes, and an old pod is only removed after the
+  # preStop delay below, so a rollout keeps serving (see the "Rolling updates" section of the README).
   template:
     metadata:
       labels:
@@ -44,7 +46,12 @@ spec:
     spec:
       serviceAccountName: fabguard
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 30
+      # SIGTERM arrives after the preStop sleep (8 s). Uvicorn then has 20 s to finish requests in
+      # flight (--timeout-graceful-shutdown), so 8 + 20 plus headroom must fit in the grace period.
+      terminationGracePeriodSeconds: 45
+      # Service links would inject FABGUARD_API_PORT=tcp://... and similar variables into the
+      # FABGUARD_ prefix that the settings classes read. Every service is reached by DNS name.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -63,7 +70,7 @@ spec:
       containers:
         - name: api
           image: ghcr.io/suhas-123-cell/fabguard-ai
-          command: ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+          command: ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "20"]
           ports:
             - name: http
               containerPort: 8000
@@ -83,6 +90,13 @@ spec:
             - name: FABGUARD_REVIEWER_TOKEN
               valueFrom:
                 secretKeyRef: {name: fabguard-runtime, key: FABGUARD_REVIEWER_TOKEN}
+          # The kubelet sends SIGTERM and the endpoints controller removes the pod from the Service at
+          # the same moment, but kube-proxy and the ingress controller need a few seconds to stop
+          # routing to it. Keep serving through that window (the sleep action needs Kubernetes 1.30+).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 8
           # /livez never touches the database, so a Postgres outage does not restart healthy pods.
           # /readyz does, so a pod that cannot reach the database is taken out of the Service.
           startupProbe:

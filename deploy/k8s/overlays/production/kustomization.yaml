@@ -9,6 +9,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
+# The base sets this too, but it applies only to the base's own resources. Without it here, the
+# Ingress and this overlay's NetworkPolicies render with no namespace and land in `default`, which
+# kubeconform cannot notice because each object is valid on its own (hack/validate.sh checks it).
+namespace: fabguard
+
 resources:
   - ../../base
   - ingress.yaml

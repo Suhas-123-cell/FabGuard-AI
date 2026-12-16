@@ -1,7 +1,8 @@
 # Runs `fabguard-init`: applies migrations/*.sql, creates the LangGraph checkpoint tables and indexes
 # the reviewed reference corpus. All of it is idempotent, like the compose `init` service.
-# Jobs are immutable: to re-run after changing the image, `kubectl delete job fabguard-init` first
-# (see deploy/k8s/README.md).
+# Jobs are immutable, so a changed image cannot be applied over a finished one. Use
+# deploy/k8s/hack/deploy.sh: it deletes this Job, runs it again with the new image, waits for it to
+# complete and only then rolls the Deployments (see deploy/k8s/README.md).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -23,6 +24,7 @@ spec:
       serviceAccountName: fabguard
       automountServiceAccountToken: false
       restartPolicy: Never
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

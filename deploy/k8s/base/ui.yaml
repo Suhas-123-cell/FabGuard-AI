@@ -39,6 +39,7 @@ spec:
       serviceAccountName: fabguard
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -57,7 +58,9 @@ spec:
             - configMapRef:
                 name: fabguard-config
           # The UI replays recordings (writes artifacts through the database layer) and drives the API
-          # with all three role tokens, as app.py does.
+          # with the producer and analyst tokens. It has no login, so it does not get the reviewer
+          # token: the app only loads it when FABGUARD_UI_ALLOW_APPROVE is true, which nothing here
+          # sets. Approvals go through the API (see the README).
           env:
             - name: FABGUARD_DATABASE_URL
               valueFrom:
@@ -68,9 +71,6 @@ spec:
             - name: FABGUARD_ANALYST_TOKEN
               valueFrom:
                 secretKeyRef: {name: fabguard-runtime, key: FABGUARD_ANALYST_TOKEN}
-            - name: FABGUARD_REVIEWER_TOKEN
-              valueFrom:
-                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_REVIEWER_TOKEN}
           startupProbe:
             httpGet: {path: /_stcore/health, port: http}
             periodSeconds: 3
