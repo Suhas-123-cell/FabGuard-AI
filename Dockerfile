@@ -5,10 +5,10 @@
 # arm64 laptops resolve the same reviewed bytes. Bump tag and digest together.
 
 # ghcr.io/astral-sh/uv:0.11.16
-FROM ghcr.io/astral-sh/uv:0.11.16@sha256:440fd6477af86a2f1b38080c539f1672cd22acb1b1a47e321dba5158ab08864d AS uv
+FROM ghcr.io/astral-sh/uv:0.13.16@sha256:492bbd8e3e2c99944a4c1d7b27710e89394d969552b744997797029223094c09 AS uv
 
 # python:3.12-slim-bookworm
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS builder
 COPY --from=uv /uv /usr/local/bin/uv
 # Use the image's own interpreter (never download one) and install into /opt/venv, the same path
 # the runtime stage copies it to, so shebangs and pyvenv.cfg stay valid.
@@ -32,7 +32,7 @@ RUN find /opt/venv -type d -name tests -prune -exec rm -rf {} + \
     && rm -f /opt/venv/.lock
 
 # python:3.12-slim-bookworm
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS runtime
 
 ARG VERSION=dev
 ARG REVISION=unknown
