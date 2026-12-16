@@ -150,16 +150,15 @@ flowchart LR
 | Observability | **run** | Live Prometheus, Alertmanager and Grafana; 11 alerts unit-tested; on an earlier tree one (worker down) fired by a real outage. |
 | Kubernetes, local overlay | **run** | Deployed on kind, replay to approved ticket, NetworkPolicy and HPA exercised. Before the last probe change. |
 | Kubernetes, production overlay | **validated** | Renders, passes kubeconform. Never applied. |
-| AWS Terraform | **validated** | fmt, validate, Checkov and Trivy config on the current tree; tflint and an offline plan of 128 resources on an earlier tree. Never applied. |
+| AWS Terraform | **validated** | fmt, validate, tflint, Checkov and Trivy config on the current tree; an offline plan of 128 resources on an earlier tree. Never applied. |
 | `deploy-aws.yml`, `terraform.yml`, `k8s.yml` | **unrun** | actionlint only. Never run on GitHub. |
 | Security and supply chain | **run** locally, **unrun** on GitHub | Scanners ran on a laptop; CodeQL, Dependabot, SBOM and attestations have not run. |
 
 ### Last verified
 
-Date: 2026-12-17 (UTC+5:30). Tree: commit `e3d23f5` plus the uncommitted repair changes that follow
-it (the smoke-test rule wait, the gitleaks allowlist, `.env.example` and these docs); the commit that
-contains them supersedes this base. Host: Apple Silicon (aarch64), Colima with Docker, Python 3.12,
-uv.
+Date: 2026-12-17 (UTC+5:30). Tree: commit `1840162`, clean. Host: Apple Silicon (aarch64), Colima
+with Docker, Python 3.12, uv. The image was built for arm64; CI builds amd64, which was not exercised
+here.
 
 | Check | Command | Result |
 |---|---|---|
@@ -171,10 +170,13 @@ uv.
 | Shell, workflow and Dockerfile lint | `make lint-shell`, `make lint-workflows`, `make lint-docker` | no findings |
 | Observability | `make obs-validate` | promtool: 11 rules, rule unit tests pass; 30 dashboard and alert queries use only exported metrics |
 | Compose end to end | `SMOKE_BUILD=0 scripts/smoke_test.sh` four times in a row, image built from this tree | 67 checks passed each time (before the rule-health wait, 2 of 4 runs failed with "a rule is unhealthy") |
-| Secret scan | `make secrets` (gitleaks 8.30.1, 78 commits) | no leaks |
+| Secret scan | `make secrets` (gitleaks 8.30.1, full git history) | no leaks |
 | Terraform scanners | Checkov 3.4.15; Trivy 0.77.0 config, HIGH and CRITICAL | Checkov 429 passed, 0 failed, 28 skipped; Trivy 0 findings |
 | Dependency audit | `make audit` | no known vulnerabilities, 4 ignored (below) |
 | Terraform | `make tf-validate` | both roots valid, fmt clean |
+| Terraform lint | tflint 0.66.0, `--recursive`, aws ruleset 0.50.0 | no issues |
+| Image vulnerability gate | `make scan` (Trivy 0.77.0, fixable CRITICAL and HIGH) | clean |
+| Kubernetes on kind | kind 0.33.0, one node: `deploy/k8s/hack/deploy.sh` with the local overlay, then `deploy/k8s/hack/rollout-test.sh` | migration Job completed, api, worker and ui rolled out, `/livez` and `/readyz` 200; 1073 requests during an API restart, none failed |
 | Kubernetes | `make k8s-validate` | base, local and production overlays: 25 resources each valid against Kubernetes 1.34 schemas |
 | Compose file | `docker compose --env-file /dev/null config -q` | valid |
 | README "See alarm to ticket without the dataset" | the seed command and three `curl` calls, on a Compose stack of the earlier commit `81c867b` (not repeated by hand since; `make smoke` runs the same sequence) | event created, report `ready`, ticket created |
@@ -183,10 +185,8 @@ The two skips that differ between a clean clone and a developer machine are
 `tests/test_real_data.py`, which needs the downloaded dataset and the trained model. Without
 PostgreSQL, ten tests skip and coverage is about 71%, which is why CI provides a database.
 
-Checked on an earlier tree and **not** repeated for the table above: `make scan` (Trivy on the
-image), the kind deployment (no `kind` binary was available for the last checks), the real
-worker-down outage, tflint and the offline `terraform plan` of 128 resources. Each section below
-says what was observed.
+Checked on an earlier tree and **not** repeated for the table above: the real worker-down outage
+and the offline `terraform plan` of 128 resources. Each section below says what was observed.
 
 ## Container image
 
@@ -196,7 +196,8 @@ stage copies only the virtualenv (no uv, pip or build tools), prunes third-party
 directories and runs `apt-get upgrade` so fixable Debian CVEs in the pinned base are patched at
 build time. User and group `10001:10001`, no home, no shell, app code root-owned, only `/app/runs`
 writable. It works with a read-only root filesystem. OCI labels take `VERSION`, `REVISION` and
-`CREATED` build arguments. `HEALTHCHECK` defaults to `/livez`; each service overrides it.
+`CREATED` build arguments. The image has no `HEALTHCHECK` of its own, because one image runs five
+different commands; Compose, Kubernetes and ECS each define the check per service.
 `.dockerignore` is an allow-list. The `bge` extra is not installed, so the image uses the `hash`
 embedder.
 
@@ -464,9 +465,9 @@ docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRI
 Apply and destroy steps, the first-run order and the scanner-exception table are in
 [deploy/terraform/README.md](../deploy/terraform/README.md).
 
-**Status: validated, never applied.** `make tf-validate`, Checkov (429 passed, 0 failed, 28 skipped,
-each skip justified beside the resource) and Trivy config (0 HIGH/CRITICAL) were run on the current
-tree (Last verified). On an earlier tree, and not repeated since, tflint reported no issues and an
+**Status: validated, never applied.** `make tf-validate`, tflint (no issues), Checkov (429 passed,
+0 failed, 28 skipped, each skip justified beside the resource) and Trivy config (0 HIGH/CRITICAL)
+were run on the current tree (Last verified). On an earlier tree, and not repeated since, an
 offline `terraform plan` of `envs/dev` with mock
 credentials and a local stand-in for the single STS call gave: 128 resources to add, 131 with `egress_mode=vpc_endpoints`, 132
 with an HTTPS certificate, a Groq provider, a Spot worker and an alarm e-mail. Variable validation
@@ -522,7 +523,7 @@ access logs, single-AZ database by default, no staging or production environment
 | Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
 | Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks; six historical `generic-api-key` false positives (dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
-| Image vulnerability gate | `make scan` (Trivy, fixable CRITICAL/HIGH) | run: clean on the tree of the integration run (not repeated since) |
+| Image vulnerability gate | `make scan` (Trivy, fixable CRITICAL/HIGH) | run: clean on the current tree (Last verified) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
 | Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run on the current tree (0 failed checks, 0 HIGH/CRITICAL); kubeconform run; Pod Security enforcement run on kind (earlier tree) |
 | Static analysis | `.github/workflows/codeql.yml` (python and actions, weekly and on push and PR) | unrun: never ran on GitHub |
