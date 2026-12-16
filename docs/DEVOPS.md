@@ -208,7 +208,7 @@ image is arm64; the amd64 image was built and run by GitHub Actions (next table)
 | Image vulnerabilities without the `--ignore-unfixed` filter | Trivy 0.77.0 (vulnerability database updated 2026-12-16 13:30 UTC) on `fabguard-ai:local`, arm64, built 2026-12-17 (this round, `trivy image` through the Docker socket, `--scanners vuln --severity CRITICAL,HIGH`, no `--ignore-unfixed`) | 2 CRITICAL and 71 HIGH, none with a fixed version in Debian 12 (64 `affected`, 8 `fix_deferred`, 1 `will_not_fix`). CRITICAL: `libsqlite3-0` CVE-2025-7458 and `zlib1g` CVE-2023-45853. HIGH: Kerberos libraries (`libgssapi-krb5-2`, `libk5crypto3`, `libkrb5-3`, `libkrb5support0`, 14 each), `libsqlite3-0` (5, so 6 in all with the CRITICAL one) and single findings in `dpkg`, `gzip`, `libacl1`, `libncursesw6`, `libsystemd0`, `libtinfo6`, `libudev1`, `ncurses-base`, `ncurses-bin`, `perl-base`. The count moves with the database date: an earlier run on the same image content reported 75 HIGH |
 | Kubernetes on kind, laptop, commit `1840162` | kind 0.33.0, one node: `deploy/k8s/hack/deploy.sh` with the local overlay, then `deploy/k8s/hack/rollout-test.sh` | migration Job completed, api, worker and ui rolled out, `/livez` and `/readyz` 200; 1073 requests during an API restart, none failed |
 | Kubernetes on kind, GitHub runner (linux/amd64), commit `e6a8fba` | `k8s.yml`, job 153756785562, same two scripts | passed; 2504 requests during an API restart, none failed |
-| Kubernetes | `make k8s-validate` | base, local and production overlays: 25 resources each valid against Kubernetes 1.34 schemas |
+| Kubernetes | `make k8s-validate` | base, local and production overlays: 26 resources each valid against Kubernetes 1.34 schemas |
 | Compose file | `docker compose --env-file /dev/null config -q` | valid |
 | README "See alarm to ticket without the dataset" | the seed command and three `curl` calls, on a Compose stack of the earlier commit `81c867b` (not repeated by hand since; `make smoke` runs the same sequence) | event created, report `ready`, ticket created |
 
@@ -478,7 +478,7 @@ fails on the immutable Job yet still rolls the Deployments), use
 `deploy/k8s/hack/deploy.sh [overlay]`; set `IMAGE` to override the image.
 
 **Status.** `make k8s-validate` is **run** (Last verified): base, local and production render and pass
-kubeconform against Kubernetes 1.34 schemas (25 resources each). The local overlay was **run** on
+kubeconform against Kubernetes 1.34 schemas (26 resources each; the monitoring example renders 7). The local overlay was **run** on
 kind (v0.33.0) three ways. On an earlier tree, by hand (node v1.34.11): all rollouts completed in about 16 s on a warm VM, `/livez`, `/readyz` and `/metrics` behaved as specified, a replayed recording reached review
 through the worker and an approval created a ticket, NetworkPolicy allowed exactly the intended
 flows, Pod Security rejected a non-compliant pod, the HPA scaled the API from 1 to 2 under load once
