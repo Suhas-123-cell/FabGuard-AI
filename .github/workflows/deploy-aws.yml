@@ -18,6 +18,18 @@ name: Deploy to AWS
 #      Environments). Without those protection rules the environment is only a name;
 #   2. the first step refuses a commit that is not on main, or on which CI did not succeed.
 #
+# The migration task has two containers (modules/ecs): `migrate` (fabguard-init, as the database master
+# user) and then `roles` (psql: creates the api, worker and ui database roles and their grants). It
+# is the only task that holds the master credentials. The step below fails unless both exited 0.
+#
+# Rollback. The services are rolled one update-service call each, then waited for. If that fails
+# for ANY reason (a service's circuit breaker rolled it back, a service did not reach COMPLETED, or
+# the services-stable waiter gave up after its 40 checks 15 seconds apart, about 10 minutes), or the
+# smoke test fails afterwards, the rollback step puts every service that was updated back on its
+# previous task definition, so the stack does not stay on a mix of images. If the rollback itself
+# fails the job fails again and the step prints each service's current task definition: the stack is
+# then on mixed revisions and needs a manual `aws ecs update-service`.
+#
 # Migrations are forward-only. The migration task runs first and is never undone: the rollback
 # below (and the ECS circuit breaker) restore only the task definitions of the services. During every
 # rollout the previous API and worker also run against the new schema, and after a rollback they keep
@@ -181,14 +193,15 @@ jobs:
           set -euo pipefail
 
           # register_revision FAMILY IMAGE: copy the family's latest ACTIVE revision, swap the image
-          # of every container, register it and print the new task definition ARN. Everything else
+          # of every FabGuard container (not the `roles` container of the migrate task, which runs the
+          # pinned psql image), register it and print the new task definition ARN. Everything else
           # (roles, secrets, volumes, limits) is inherited from what Terraform created.
           register_revision() {
             local family=$1 image=$2
             aws ecs describe-task-definition --task-definition "$family" \
                 --query taskDefinition --output json \
               | jq --arg image "$image" '
-                  .containerDefinitions |= map(.image = $image)
+                  .containerDefinitions |= map(if .name == "roles" then . else .image = $image end)
                   | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                         .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)' \
               > "$RUNNER_TEMP/$family.json"
@@ -226,19 +239,25 @@ jobs:
           echo "Migration task: $task_arn"
           aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$task_arn"
 
-          exit_code=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task_arn" \
-            --query 'tasks[0].containers[0].exitCode' --output text)
-          if [ "$exit_code" != "0" ]; then
+          # Both containers (migrate, then roles) must have exited 0. A container that never started
+          # (roles, when migrate failed) has no exit code at all.
+          codes=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task_arn" \
+            --query 'tasks[0].containers[].[name, to_string(exitCode)]' --output text)
+          echo "$codes"
+          if [ -z "$codes" ] || echo "$codes" | awk '$2 != "0" {bad = 1} END {exit !bad}'; then
             reason=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task_arn" \
               --query 'tasks[0].stoppedReason' --output text)
-            echo "::error::Migration task exited with code $exit_code ($reason)"
+            echo "::error::Migration task did not finish cleanly (container exit codes above; $reason)"
             task_id=${task_arn##*/}
-            aws logs get-log-events --log-group-name "/fabguard/$FABGUARD_ENVIRONMENT/migrate" \
-              --log-stream-name "migrate/migrate/$task_id" --limit 50 \
-              --query 'events[].message' --output text || true
+            for container in migrate roles; do
+              echo "--- $container"
+              aws logs get-log-events --log-group-name "/fabguard/$FABGUARD_ENVIRONMENT/migrate" \
+                --log-stream-name "migrate/$container/$task_id" --limit 50 \
+                --query 'events[].message' --output text || true
+            done
             exit 1
           fi
-          echo "Migration finished with exit code 0"
+          echo "Migration finished: migrate and roles both exited 0"
 
       # The replay task is the one-off producer (`fabguard-replay --submit`, see the Terraform README).
       # It is not a service, so nothing rolls it. Registering a revision here keeps the family's
@@ -273,10 +292,16 @@ jobs:
           done
 
           # The deployment circuit breaker rolls a failing deployment back by itself, and the waiter
-          # then returns normally. So check the outcome explicitly after waiting.
-          aws ecs wait services-stable --cluster "$CLUSTER" \
-            --services "$PREFIX-api" "$PREFIX-worker" "$PREFIX-ui"
+          # then returns normally. So check the outcome explicitly after waiting. The waiter itself
+          # gives up after 40 checks 15 seconds apart (about 10 minutes) and exits non-zero. Either
+          # way the step fails and the rollback step below restores the previous revisions of every
+          # service updated here, so a half-finished rollout is not left behind.
           status=0
+          if ! aws ecs wait services-stable --cluster "$CLUSTER" \
+              --services "$PREFIX-api" "$PREFIX-worker" "$PREFIX-ui"; then
+            echo "::warning::services did not become stable within the waiter's limit (about 10 minutes)"
+            status=1
+          fi
           while IFS=$'\t' read -r svc new; do
             state=$(aws ecs describe-services --cluster "$CLUSTER" --services "$PREFIX-$svc" \
               --query "services[0].deployments[?taskDefinition=='$new'].rolloutState | [0]" --output text)
@@ -284,7 +309,7 @@ jobs:
             [ "$state" = "COMPLETED" ] || status=1
           done < "$RUNNER_TEMP/current.tsv"
           if [ "$status" -ne 0 ]; then
-            echo "::error::At least one service did not finish rolling out (circuit breaker rollback?)"
+            echo "::error::The rollout did not finish on every service (circuit breaker rollback, or the waiter timed out); rolling the updated services back to their previous revisions"
             exit 1
           fi
 
@@ -369,14 +394,28 @@ jobs:
           curl -sS --max-time 10 -i "$BASE/readyz" || true
           exit 1
 
-      # The services reached steady state but the application is not ready: put the previous
-      # revisions back so a bad release does not stay live.
-      - name: Roll back to the previous revisions after a failed smoke test
-        if: failure() && steps.smoke.outcome == 'failure'
+      # Either the rollout did not finish (a circuit-breaker rollback, a service that never reached
+      # COMPLETED, or the services-stable waiter timing out) or the services reached steady state but the
+      # application is not ready: put the previous revisions back on every service that was updated, so a
+      # bad release does not stay live and the stack is not left on mixed images.
+      - name: Roll back to the previous revisions after a failed rollout or smoke test
+        if: failure() && (steps.rollout.outcome == 'failure' || steps.smoke.outcome == 'failure')
         env:
           CLUSTER: ${{ steps.names.outputs.cluster }}
           PREFIX: ${{ steps.names.outputs.prefix }}
         run: |
+          show_state() {
+            for svc in api worker ui; do
+              printf '%s: ' "$svc"
+              aws ecs describe-services --cluster "$CLUSTER" --services "$PREFIX-$svc" \
+                --query 'services[0].taskDefinition' --output text
+            done
+          }
+          trap 'echo "::error::The rollback did not finish. The services may be on different revisions; current state:"; show_state' ERR
+          if [ ! -s "$RUNNER_TEMP/previous.tsv" ]; then
+            echo "No service had been updated yet; nothing to roll back."
+            exit 0
+          fi
           while IFS=$'\t' read -r svc previous; do
             aws ecs update-service --cluster "$CLUSTER" --service "$PREFIX-$svc" \
               --task-definition "$previous" >/dev/null
@@ -384,6 +423,7 @@ jobs:
           done < "$RUNNER_TEMP/previous.tsv"
           aws ecs wait services-stable --cluster "$CLUSTER" \
             --services "$PREFIX-api" "$PREFIX-worker" "$PREFIX-ui"
+          show_state
 
       - name: Remove the temporary load balancer rule
         if: always() && steps.access.outputs.added == 'true'

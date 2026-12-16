@@ -14,8 +14,9 @@ concurrency:
 # No job gets more than it declares below.
 permissions: {}
 
+# UV_VERSION is not set here: .github/actions/uv-version reads it from the Dockerfile (the one place
+# Dependabot updates), so a uv bump needs no second edit.
 env:
-  UV_VERSION: "0.11.16"
   IMAGE: ghcr.io/suhas-123-cell/fabguard-ai
   CI_TAG: ci
 
@@ -30,6 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/uv-version
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
@@ -87,6 +89,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/uv-version
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
@@ -118,6 +121,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/uv-version
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
@@ -137,13 +141,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/uv-version
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: make audit
 
   image:
-    name: Build image (Buildx, GitHub Actions cache)
+    name: Build both image targets (Buildx, GitHub Actions cache)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -169,15 +174,37 @@ jobs:
             CREATED=${{ steps.stamp.outputs.created }}
           cache-from: type=gha,scope=ci-image
           cache-to: type=gha,mode=max,scope=ci-image
-      - name: Export image for the scan and smoke jobs
+      # The `slim` target (API, worker, init: no UI and detector stack, see the Dockerfile header).
+      - name: Build linux/amd64 slim image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: slim
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.CI_TAG }}-slim
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.stamp.outputs.created }}
+          cache-from: type=gha,scope=ci-image-slim
+          cache-to: type=gha,mode=max,scope=ci-image-slim
+      # The slim image must import what the API, the worker and init import and carry none of the six
+      # packages it was built without; the full image must still have them.
+      - name: scripts/check_images.sh
+        run: scripts/check_images.sh "$IMAGE:$CI_TAG-slim" "$IMAGE:$CI_TAG"
+      - name: Export images for the scan and smoke jobs
         run: |
           mkdir -p runs
           docker save "$IMAGE:$CI_TAG" -o runs/image.tar
-          ls -lh runs/image.tar
+          docker save "$IMAGE:$CI_TAG-slim" -o runs/image-slim.tar
+          ls -lh runs/image.tar runs/image-slim.tar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-tar
-          path: runs/image.tar
+          path: |
+            runs/image.tar
+            runs/image-slim.tar
           retention-days: 1
           compression-level: 0
 
@@ -207,6 +234,8 @@ jobs:
           category: trivy-image
       - name: Gate on fixable CRITICAL/HIGH findings
         run: make scan SCAN_TAR=runs/image.tar
+      - name: Gate on fixable CRITICAL/HIGH findings (slim image)
+        run: make scan SCAN_TAR=runs/image-slim.tar
 
   smoke:
     name: Compose smoke test (ingest, investigate, approve)
@@ -223,14 +252,17 @@ jobs:
         with:
           name: image-tar
           path: runs
-      - name: Load the image built by the image job
-        run: docker load --input runs/image.tar
+      - name: Load the images built by the image job
+        run: |
+          docker load --input runs/image.tar
+          docker load --input runs/image-slim.tar
       # The script creates its own runs/ and data/ directories and runs the containers as the
       # runner's uid on Linux (FABGUARD_UID/GID), so no chown or chmod is needed. It also starts
       # Prometheus and Grafana (SMOKE_OBSERVABILITY defaults to 1) and checks both scrape targets.
       - name: scripts/smoke_test.sh
         env:
           FABGUARD_IMAGE: ${{ env.IMAGE }}:${{ env.CI_TAG }}
+          FABGUARD_SLIM_IMAGE: ${{ env.IMAGE }}:${{ env.CI_TAG }}-slim
           SMOKE_BUILD: "0"
           SMOKE_OBSERVABILITY: "1"
         run: scripts/smoke_test.sh

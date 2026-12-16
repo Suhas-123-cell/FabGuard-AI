@@ -1,0 +1,17 @@
+name: uv version from the Dockerfile
+description: >-
+  Sets UV_VERSION for the following steps to the tag of the uv image in the Dockerfile, so a
+  Dependabot bump of that image is the only edit a uv upgrade needs (the version used by CI and by
+  the image build cannot drift apart). Run it after checkout and before astral-sh/setup-uv.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        version="$(sed -n 's|^FROM ghcr\.io/astral-sh/uv:\([0-9][^@[:space:]]*\)@.*|\1|p' Dockerfile | head -n 1)"
+        if [ -z "$version" ]; then
+          echo "::error::no 'FROM ghcr.io/astral-sh/uv:<version>@sha256:...' line found in the Dockerfile"
+          exit 1
+        fi
+        echo "UV_VERSION=$version" >> "$GITHUB_ENV"
+        echo "uv $version (from the Dockerfile)"

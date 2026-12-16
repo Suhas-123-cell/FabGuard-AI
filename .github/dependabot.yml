@@ -1,4 +1,11 @@
 version: 2
+# Pins that appear in more than one file. Dependabot edits only the Dockerfile and compose.yaml:
+#   - uv (Dockerfile): CI reads the version from the Dockerfile (.github/actions/uv-version), so the
+#     bump needs no second edit and its pull request goes green on its own;
+#   - pgvector and Prometheus (compose.yaml): the Makefile reads them from compose.yaml. The copies in
+#     ci.yml, deploy/k8s and deploy/terraform/modules/ecs are not visible to Dependabot, and
+#     `make lint-pins` fails on that pull request until `make sync-pins` rewrites them and the
+#     result is committed to the branch. That one follow-up commit is expected for those two images.
 updates:
   - package-ecosystem: uv
     directory: "/"

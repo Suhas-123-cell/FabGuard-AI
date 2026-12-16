@@ -1,0 +1,42 @@
+name: Chaos smoke test
+
+# The end-to-end alerting path that ci.yml's smoke job does not run: SMOKE_CHAOS=1 stops PostgreSQL
+# in a throwaway Compose project and requires /readyz to answer 503 while /livez stays 200, the
+# dashboard's database panels to go red, FabGuardDatabaseUnreachableFromApi to go pending, then firing,
+# to reach Alertmanager and the webhook receiver, and then, after PostgreSQL is started again, readiness,
+# the panels and the alert to recover and the receiver to be told it resolved
+# (scripts/smoke_test.sh, "fault injection"). It also starts the observability stack and checks the
+# Watchdog heartbeat. It takes about 10 minutes on a runner (an image build, the default checks and
+# the 3 minute `for:` window of the alert), so it runs weekly and on demand, not on every push.
+#
+# A scheduled workflow runs on the default branch only, and GitHub disables schedules in a repository
+# with no activity for 60 days; the manual dispatch always works.
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: chaos
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  chaos:
+    name: Compose smoke test with a database outage (SMOKE_CHAOS=1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The script builds the image itself (SMOKE_BUILD defaults to 1), creates its own runs/ and data/
+      # directories and runs the containers as the runner's uid, like the smoke job in ci.yml.
+      - name: SMOKE_CHAOS=1 scripts/smoke_test.sh
+        env:
+          SMOKE_CHAOS: "1"
+          SMOKE_OBSERVABILITY: "1"
+        run: scripts/smoke_test.sh

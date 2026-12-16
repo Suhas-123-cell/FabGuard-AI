@@ -1,7 +1,10 @@
 # Daily commands. Every target here runs the same command CI runs; `make help` lists them.
 # Tool images are pinned by digest (Dependabot does not see them; bump deliberately). The pgvector
-# and Prometheus pins are repeated in compose.yaml, ci.yml and deploy/k8s/base/postgres.yaml, and
-# `make lint-pins` fails when the copies disagree.
+# and Prometheus pins are NOT written here: they are read from compose.yaml, the file Dependabot
+# updates, so a bump there reaches `make test-pg` and `make obs-validate` with no second edit. They
+# are still repeated in ci.yml, the Kubernetes manifests and the Terraform ECS module, which
+# Dependabot does not see: `make lint-pins` fails when those copies disagree and `make sync-pins`
+# rewrites them from compose.yaml (one command after merging or checking out a Dependabot branch).
 
 SHELL := bash
 .SHELLFLAGS := -euo pipefail -c
@@ -13,7 +16,7 @@ IMAGE_NAME    ?= ghcr.io/suhas-123-cell/fabguard-ai
 LOCAL_IMAGE   ?= fabguard-ai:local
 GIT_SHA       := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 
-PGVECTOR_IMAGE   := pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+PGVECTOR_IMAGE   := $(shell sed -n 's|.*\(pgvector/pgvector:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 SHELLCHECK_IMAGE := koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
 ACTIONLINT_IMAGE := rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 HADOLINT_IMAGE   := hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
@@ -21,7 +24,7 @@ TRIVY_IMAGE      := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880
 GITLEAKS_IMAGE   := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
 TERRAFORM_IMAGE  := hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
 PIP_AUDIT_VERSION := 2.10.1
-PROMETHEUS_IMAGE := prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+PROMETHEUS_IMAGE := $(shell sed -n 's|.*\(prom/prometheus:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 
 # Bind mounts are owned by the host user on Linux, so run the containers as that user there
 # (macOS Docker maps ownership; leave the variables unset). Exported so every compose call sees them.
@@ -45,7 +48,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
-.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins secrets format test test-cov \
+.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov \
 	test-pg audit build up up-observability down smoke scan k8s-validate k8s-up tf-validate obs-validate
 
 help: ## List the targets
@@ -69,8 +72,11 @@ lint-workflows: ## actionlint on .github/workflows
 lint-docker: ## hadolint on the Dockerfile
 	$(DOCKER_RUN) $(HADOLINT_IMAGE) hadolint Dockerfile
 
-lint-pins: ## the pgvector, Prometheus, Python, uv and Terraform pins repeated across files must agree
+lint-pins: ## the pgvector, Prometheus, Python and Terraform pins repeated across files must agree
 	python3 scripts/check_pins.py
+
+sync-pins: ## rewrite every copy of an image pin to the one in compose.yaml or the Dockerfile (after a Dependabot bump)
+	python3 scripts/check_pins.py --fix
 
 secrets: ## gitleaks over the git history (needs the full clone)
 	$(DOCKER_RUN) $(GITLEAKS_IMAGE) git --config /mnt/.github/gitleaks.toml --redact --verbose /mnt
