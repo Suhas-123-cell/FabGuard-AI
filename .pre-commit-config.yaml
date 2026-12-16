@@ -31,3 +31,12 @@ repos:
     hooks:
       - id: gitleaks
         args: ["--config=.github/gitleaks.toml"]
+  - repo: local
+    hooks:
+      # The pgvector, Prometheus, Python, uv and Terraform pins repeated across files must agree.
+      - id: pinned-images-agree
+        name: pinned images and tool versions repeated across files agree
+        entry: python3 scripts/check_pins.py
+        language: system
+        pass_filenames: false
+        files: ^(Makefile|compose\.yaml|Dockerfile|\.github/workflows/|deploy/k8s/)

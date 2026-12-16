@@ -21,7 +21,7 @@ env:
 
 jobs:
   lint:
-    name: Lint (ruff, shellcheck, actionlint, hadolint, compose)
+    name: Lint (ruff, shellcheck, actionlint, hadolint, compose, pins)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -45,6 +45,8 @@ jobs:
         run: make lint-docker
       - name: docker compose config
         run: docker compose config --quiet
+      - name: pinned images and tool versions repeated across files agree
+        run: make lint-pins
 
   secrets:
     name: Secret scan (gitleaks)

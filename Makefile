@@ -1,5 +1,7 @@
 # Daily commands. Every target here runs the same command CI runs; `make help` lists them.
-# Tool images are pinned by digest (Dependabot does not see them; bump deliberately).
+# Tool images are pinned by digest (Dependabot does not see them; bump deliberately). The pgvector
+# and Prometheus pins are repeated in compose.yaml, ci.yml and deploy/k8s/base/postgres.yaml, and
+# `make lint-pins` fails when the copies disagree.
 
 SHELL := bash
 .SHELLFLAGS := -euo pipefail -c
@@ -43,7 +45,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
-.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker secrets format test test-cov \
+.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins secrets format test test-cov \
 	test-pg audit build up up-observability down smoke scan k8s-validate k8s-up tf-validate obs-validate
 
 help: ## List the targets
@@ -52,7 +54,7 @@ help: ## List the targets
 setup: ## Install the locked dev environment (Python 3.12) with uv
 	uv sync --frozen --extra dev --python 3.12
 
-lint: lint-py lint-shell lint-workflows lint-docker ## Everything the CI lint job runs
+lint: lint-py lint-shell lint-workflows lint-docker lint-pins ## Everything the CI lint job runs
 
 lint-py: ## ruff check and ruff format --check
 	uv run ruff check $(PY_PATHS)
@@ -66,6 +68,9 @@ lint-workflows: ## actionlint on .github/workflows
 
 lint-docker: ## hadolint on the Dockerfile
 	$(DOCKER_RUN) $(HADOLINT_IMAGE) hadolint Dockerfile
+
+lint-pins: ## the pgvector, Prometheus, Python, uv and Terraform pins repeated across files must agree
+	python3 scripts/check_pins.py
 
 secrets: ## gitleaks over the git history (needs the full clone)
 	$(DOCKER_RUN) $(GITLEAKS_IMAGE) git --config /mnt/.github/gitleaks.toml --redact --verbose /mnt

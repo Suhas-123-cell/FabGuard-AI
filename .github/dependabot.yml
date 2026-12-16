@@ -28,6 +28,12 @@ updates:
     groups:
       docker-base-images:
         patterns: ["*"]
+    # pyproject.toml requires Python >=3.12,<3.14, and uv sync fails on any other interpreter, so a
+    # bump of the python base image to a new minor or major would only ever open a red pull request.
+    # Patch and digest updates still arrive; move the minor by hand together with requires-python.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: docker-compose
     directory: "/"
