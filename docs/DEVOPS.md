@@ -1,0 +1,516 @@
+# FabGuard operations and delivery
+
+This page describes how FabGuard is packaged, tested, shipped, observed and deployed, what each
+layer was checked against, and what has not been done. It is written to be checked: every command
+below exists in the working tree, and every layer carries one of three status words.
+
+| Status | Meaning |
+|---|---|
+| **run** | Executed end to end on a laptop (Apple Silicon, Colima, Docker) and the result observed. |
+| **validated** | Checked statically only (linter, schema validation, unit tests of rules, offline plan). Nothing was started. |
+| **unrun** | Written but not exercised. The reason is given. |
+
+Read the [Not here](#not-here) list before relying on any of it.
+
+For the application itself (detector, investigation graph, evaluation) see the [README](../README.md)
+and [DESIGN_SPEC.md](DESIGN_SPEC.md). Per-layer detail lives next to the code:
+[deploy/k8s/README.md](../deploy/k8s/README.md),
+[deploy/observability/README.md](../deploy/observability/README.md) and
+[deploy/terraform/README.md](../deploy/terraform/README.md).
+
+## Runtime architecture
+
+One container image runs every process; the command is chosen per service.
+
+```mermaid
+flowchart LR
+  subgraph clients["Producers and people"]
+    mon["fabguard-monitor<br/>or any producer"]
+    ui["Streamlit UI :8501<br/>replay, review"]
+    rev["Reviewer<br/>(API, reviewer token)"]
+  end
+  subgraph app["FabGuard image, uid 10001, read-only root"]
+    api["API :8000<br/>/livez /readyz /metrics"]
+    worker["Worker<br/>claims deliveries, LangGraph<br/>:9100 /metrics /livez"]
+    init["fabguard-init<br/>migrations, index corpus"]
+  end
+  pg[("PostgreSQL 16 + pgvector<br/>incidents, deliveries,<br/>checkpoints, passages")]
+  vol[("Evidence artifacts<br/>shared volume")]
+  llm["LLM provider<br/>(offline template by default)"]
+  prom["Prometheus :9090"] --> graf["Grafana :3000"]
+
+  mon -->|"POST /v1/events"| api
+  ui -->|"reads via API"| api
+  ui -->|"replay writes artifact"| vol
+  rev -->|"POST .../approve"| api
+  api --> pg
+  worker -->|"claim, lease, checkpoint"| pg
+  init --> pg
+  api -.->|"read-only"| vol
+  worker -.->|"read-only"| vol
+  worker -->|"bounded: 2 calls"| llm
+  prom -.->|"scrape"| api
+  prom -.->|"scrape"| worker
+```
+
+Ports and probes:
+
+| Process | Port | Liveness | Readiness | Metrics |
+|---|---|---|---|---|
+| API | 8000 | `GET /livez` (no database) | `GET /readyz` (database; `/health` is an alias) | `GET /metrics` |
+| Worker | 9100 (`FABGUARD_WORKER_METRICS_PORT`, 0 or unset disables) | `GET /livez` (poll-loop progress; 503 when stalled) | `GET /metrics` | `GET /metrics` |
+| UI | 8501 | `GET /_stcore/health` | same | none |
+
+Behaviour the operations depend on (all implemented and covered by tests; see `src/fabguard/observability.py`,
+`worker.py`, `resilience.py`):
+
+- **Logs.** `FABGUARD_LOG_FORMAT=json` writes one JSON object per line to stdout, with `request_id`
+  on request logs. `X-Request-ID` is honoured if it matches `^[A-Za-z0-9._-]{1,128}$`, otherwise
+  generated, and echoed on the response. Bearer tokens, URL passwords and the configured token and
+  key values are redacted from every formatted line. uvicorn's own start-up lines come out before
+  the app factory runs and stay in uvicorn's text format.
+- **Metrics.** `fabguard_http_requests_total{method,route,status}` (route template, never the raw
+  path), `fabguard_http_request_duration_seconds`, `fabguard_events_ingested_total{result}`,
+  `fabguard_approvals_total{result}`, `fabguard_investigations_total{outcome}`,
+  `fabguard_investigation_duration_seconds`, `fabguard_deliveries_pending` and
+  `fabguard_worker_last_poll_timestamp_seconds`. `fabguard_deliveries_pending` is the same
+  database-wide number on the API and the worker, so always aggregate it with `max()`.
+- **Shutdown.** On SIGTERM the worker stops claiming work and lets the in-flight investigation run
+  for `FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS` (20). After that it hands the delivery back, without
+  spending an attempt, at the next graph-node boundary, and exits 0. A SIGKILL loses nothing: the
+  lease expires and the delivery is reclaimed. Stop timeouts are 60 s everywhere (grace 20 s plus
+  `FABGUARD_LLM_TIMEOUT_SECONDS` 25 s plus margin).
+- **Retries.** A provider outage or a lost database connection releases the delivery with a 15 s
+  delay and no attempt spent, and the retry resumes from the LangGraph checkpoint. Other failures
+  retry with 5 s, 10 s, 20 s backoff and are dead-lettered after 3 attempts (the incident becomes
+  `failed`, no report is produced). A lease that expires three times (a worker killed by the OOM
+  killer, for example) is dead-lettered when it is next claimed. After five consecutive
+  infrastructure errors the worker exits 1 so a supervisor restarts it. Domain failures (invalid
+  model output, empty retrieval, the investigation deadline) still become an insufficient-evidence
+  report; provider outages no longer do.
+- **Schema.** `fabguard-init` applies `migrations/*.sql` and indexes the reference corpus under a
+  session advisory lock, so concurrent runs are safe. Run it once, before the API and worker of a
+  new image start: the image needs migration 005.
+- **Artifacts.** The API and worker read the evidence file the UI replay wrote, so every service
+  that reads artifacts must mount the same volume as the producer. A missing file gives the API a
+  503, not an integrity error.
+
+## Delivery architecture
+
+```mermaid
+flowchart LR
+  dev["Developer<br/>pre-commit: ruff, gitleaks"] -->|"pull request"| ci
+  subgraph ci["ci.yml (also on push to main)"]
+    direction TB
+    lint["lint: ruff, shellcheck,<br/>actionlint, hadolint, compose"]
+    sec["secrets: gitleaks"]
+    test["test: pytest + PostgreSQL,<br/>branch coverage floor"]
+    obs["observability: promtool,<br/>dashboard queries"]
+    aud["audit: pip-audit"]
+    img["image: build linux/amd64"] --> scan["scan: Trivy,<br/>fixable CRITICAL/HIGH"]
+    img --> smoke["smoke: Compose stack,<br/>58 checks"]
+  end
+  dev --> side["codeql.yml, k8s.yml,<br/>terraform.yml"]
+  ci -->|"merge to main"| tag["git tag vX.Y.Z"]
+  tag --> rel["release.yml<br/>verify tag, build amd64+arm64,<br/>SBOM, provenance"]
+  rel --> ghcr[("ghcr.io/suhas-123-cell/<br/>fabguard-ai")]
+  rel --> gh["GitHub release"]
+  gh -->|"published, or manual"| dep["deploy-aws.yml<br/>OIDC, build to ECR,<br/>migrate, roll out, smoke"]
+  dep --> aws[("AWS: ECS Fargate<br/>never applied")]
+  ghcr -.->|"image reference"| k8s["Kubernetes overlays<br/>(local run on kind;<br/>production is a sketch)"]
+```
+
+`deploy-aws.yml` builds its own `linux/amd64` image into ECR; it does not pull the GHCR image.
+
+## Verification at a glance
+
+| Layer | Status | Evidence in one line |
+|---|---|---|
+| Container image | **run** | Built, hadolint clean, Trivy found no fixable CRITICAL/HIGH, ran in Compose and on kind. arm64 only. |
+| Docker Compose | **run** | `make smoke` passed 58 checks against the live stack, including Prometheus and Grafana. |
+| CI (`ci.yml`) | **validated** | actionlint clean; each job's command was run locally. Never run on GitHub. |
+| Release (`release.yml`) | **unrun** | Tag-verification logic checked in bash; nothing built, pushed or attested. |
+| Observability | **run** | Live Prometheus and Grafana; 10 alerts unit-tested; one (worker down) fired by a real outage. |
+| Kubernetes, local overlay | **run** | Deployed on kind, replay to approved ticket, NetworkPolicy and HPA exercised. Before the last probe change. |
+| Kubernetes, production overlay | **validated** | Renders, passes kubeconform. Never applied. |
+| AWS Terraform | **validated** | fmt, validate, tflint, Checkov, Trivy, offline plan of 128 resources. Never applied. |
+| `deploy-aws.yml`, `terraform.yml`, `k8s.yml` | **unrun** | actionlint only. Never run on GitHub. |
+| Security and supply chain | **run** locally, **unrun** on GitHub | Scanners ran on a laptop; CodeQL, Dependabot, SBOM and attestations have not run. |
+
+Re-run while writing this page, all against the tree as it was then: `make obs-validate`,
+`make lint-workflows`, `make lint-py`, `make lint-docker`, `make lint-shell`, `make audit` (no known vulnerabilities, four ignored), `make tf-validate`,
+`make k8s-validate` and `docker compose config -q` (also with the observability profile) all passed;
+`uv run pytest -q` gave 237 passed, 17 skipped; `make test-pg` gave 253 passed, 1 skipped with 75.78%
+branch coverage. The image build, `make smoke`, `make scan`, the kind deployment and
+the live observability stack were run earlier in this change by the people who wrote those layers
+and were not repeated for this page.
+
+## Container image
+
+**What exists.** `Dockerfile`: multi-stage, both base images pinned by digest (python 3.12
+slim-bookworm, uv 0.11.16). The builder runs `uv sync --frozen --no-dev --no-editable`; the runtime
+stage copies only the virtualenv (no uv, pip or build tools), prunes third-party `tests/`
+directories and runs `apt-get upgrade` so fixable Debian CVEs in the pinned base are patched at
+build time. User and group `10001:10001`, no home, no shell, app code root-owned, only `/app/runs`
+writable. It works with a read-only root filesystem. OCI labels take `VERSION`, `REVISION` and
+`CREATED` build arguments. `HEALTHCHECK` defaults to `/livez`; each service overrides it.
+`.dockerignore` is an allow-list. The `bge` extra is not installed, so the image uses the `hash`
+embedder.
+
+**Size, measured.** About 1.21 GB uncompressed and 262 MB compressed on arm64, down from 1.45 GB and
+325 MB for the previous Dockerfile built from the same sources. The virtualenv is 747 MB, mostly
+pyarrow, scipy, pandas, scikit-learn, numpy, matplotlib and streamlit; the data-pipeline
+dependencies are in the runtime image because `fabguard-train` and `fabguard-audit` run from it.
+
+**Commands.**
+
+```bash
+make build                      # docker build -t fabguard-ai:local with VERSION/REVISION build args
+make lint-docker                # hadolint, pinned image
+make scan                       # Trivy on the built image: fail on fixable CRITICAL/HIGH
+make audit                      # pip-audit of the locked runtime dependencies
+```
+
+**Status: run.** Built, hadolint reports nothing, `make audit` exited 0 when re-run for this page, and `make scan`
+exited 0 on the final tree of the integration run (the `audit` target ignores four orjson advisories, PYSEC-2026-4403 to 4406, with no fixed
+release; orjson arrives through langgraph-sdk and FabGuard never imports it). `/app/x` and
+`/opt/venv/x` writes fail with permission denied inside the image; `/app/runs/x` succeeds.
+
+Not done: no amd64 build or run (this machine is aarch64); no CVE scan beyond Trivy's vulnerability
+scanner; the `apt-get upgrade` layer makes the image depend on the Debian archive on the build date,
+so it is not bit-for-bit reproducible. Delete the layer when the base digest is bumped.
+
+## Docker Compose
+
+**What exists.** `compose.yaml` runs PostgreSQL 16 + pgvector (digest-pinned), `init` (the only
+service with a build section, so one build serves all), `api`, `worker`, `ui`, and two optional
+profiles: `tools` (the `monitor`) and `observability` (Prometheus and Grafana). Every app service has
+`read_only`, a 64 MB `/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`, `init`, CPU, memory and pid
+limits and a healthcheck (api `/readyz`, ui `/_stcore/health`, worker `/livez` on 9100). Order is
+`init` completed, then `api` healthy, then `ui` and `monitor`. Worker `stop_grace_period` is 60 s.
+Host ports bind to 127.0.0.1. The API and worker mount `runs/` read-only; only the UI mounts `data/`.
+
+It starts with no configuration. The defaults for the database password and the three role tokens
+are marked LOCAL-ONLY in the file and must not be used anywhere a network can reach. The LLM
+provider defaults to `offline`, so no key is needed. The model is only needed by the UI Replay view
+and `fabguard-replay`; without it the stack starts and the Replay page shows a warning.
+
+```bash
+make up                        # mkdir -p runs data; docker compose up -d --build
+make up-observability          # the same plus Prometheus 127.0.0.1:9090 and Grafana 127.0.0.1:3000
+make smoke                     # throwaway project fabguard-smoke; needs ports 8000, 8501, 5432, 9090, 3000
+make down                      # stops everything, keeps the volumes
+docker compose --env-file /dev/null config -q     # file is valid
+```
+
+UI 127.0.0.1:8501, API 127.0.0.1:8000. Override ports with `FABGUARD_API_PORT`, `FABGUARD_UI_PORT`,
+`FABGUARD_POSTGRES_PORT`, `FABGUARD_PROMETHEUS_PORT`, `FABGUARD_GRAFANA_PORT`. The Grafana admin
+password is `FABGUARD_GRAFANA_ADMIN_PASSWORD` (LOCAL-ONLY default). `runs/` is a bind mount written
+by the container user: macOS (Docker Desktop, Colima) maps ownership and needs nothing. On Linux run
+`FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g) docker compose up -d --build` after `mkdir -p runs data`;
+`make` does both for you. Colima shares only `$HOME` with its VM, so keep `runs/` and `data/` there.
+
+**`make smoke`** (`scripts/smoke_test.sh`) uses its own Compose project, random role tokens and the
+offline provider, then checks: the probes, request ids in the JSON logs, the non-root image user,
+role boundaries (401, 403, 400), one event through the worker to a report and an approved ticket
+with idempotent replays, `/metrics` on both processes with no secret or raw incident id in them,
+the worker's `/livez` and heartbeat gauge, both Prometheus targets, loaded rules, every dashboard
+query and the Grafana datasource. It tears the project down, volumes included, and dumps logs on
+failure. **It does not exercise the detector.** No model or dataset exists on a fresh clone, so the
+evidence artifact is a 10-second synthetic recording run through the real `replay_recording()` with
+a throwaway healthy-reference detector. Everything after the detector is the real code; the result
+says nothing about detection quality.
+
+**Status: run.** The live run passed 58 checks. A worker stopped on purpose exited 0 and
+`FabGuardWorkerDown` fired about 135 s later. Not covered: a real Linux host or GitHub runner (the
+Linux uid case was simulated on a VM-local directory owned by uid 1001), `docker compose up
+--no-build` against a registry image, and a browser session against the UI (it was driven through
+Streamlit's `AppTest` and the replay command inside the container).
+
+Known gaps in this layer:
+
+- The `ui` service shares the other services' environment, so the UI container still receives the
+  LLM key and all three role tokens. The app does not use the reviewer token in the UI unless
+  `FABGUARD_UI_ALLOW_APPROVE=true`, but Compose does not pass that variable, so the Compose UI has
+  no Approve button: approve through the API. The UI has no login and must not be exposed beyond
+  localhost.
+- The worker healthcheck proves the poll loop is progressing (it uses `/livez`), not that
+  investigations succeed.
+
+## Continuous integration
+
+**What exists.** `.github/workflows/ci.yml` (`CI`), on push to `main`, pull requests and manual
+dispatch. Workflow permissions are `{}` with per-job grants, every action is pinned to a full commit
+SHA with the version in a comment, jobs have timeouts, and a newer push cancels a superseded
+pull-request run. Jobs:
+
+| Job | What it runs | Local equivalent |
+|---|---|---|
+| `lint` | ruff check and format on `src tests app.py scripts`, shellcheck, actionlint, hadolint, `docker compose config` | `make lint` |
+| `secrets` | gitleaks over the full history with `.github/gitleaks.toml` | `make secrets` |
+| `test` | pytest with branch coverage against a pgvector service container, fail under 73% | `make test-pg` |
+| `observability` | promtool config, rules and rule unit tests; dashboard and alert queries checked against the real metric classes | `make obs-validate` |
+| `audit` | pip-audit of the locked runtime dependencies | `make audit` |
+| `image` | Buildx build, linux/amd64, GitHub Actions layer cache, saved as an artifact | `make build` |
+| `scan` | Trivy 0.77.0 on the image: SARIF to code scanning (not for fork PRs), then fail on fixable CRITICAL/HIGH | `make scan` |
+| `smoke` | loads the image and runs `scripts/smoke_test.sh` | `make smoke` |
+
+Also: `.pre-commit-config.yaml` (ruff, hygiene hooks, gitleaks; `pre-commit install` to use it),
+`.github/dependabot.yml` (uv, github-actions, docker, docker-compose and Terraform, weekly and
+grouped), `CODEOWNERS` and a pull-request template. Tool images in the `Makefile` are pinned by
+digest and run through Docker, so besides Docker and uv nothing needs installing. Dependabot cannot
+see those pins; bump them by hand.
+
+`make setup` installs the locked dev environment. `make format` applies ruff. Repo-wide
+`ruff check .` also fails on `notebooks/paderborn_kaggle.ipynb`; CI lints only the paths above.
+
+**Status: validated.** actionlint (with shellcheck) is clean on every workflow, and each `make`
+target above was run locally with the result described in this page. The workflows themselves have
+never run on GitHub, so these are untested there: setup-uv caching, the Buildx cache, the artifact
+hand-off between `image`, `scan` and `smoke`, SARIF upload, the Trivy database download on a runner
+and the 58-check smoke job's port use (9090 and 3000 must be free on the runner). The coverage floor
+(73, in `pyproject.toml`) was measured at 75.78% with PostgreSQL; without PostgreSQL ten tests skip
+and the same suite measures about 71%, which is why CI provides a database. The lowest-covered
+modules are the data-preparation and training commands (`train`, `retrieval_eval`, `audit`,
+`download`), which need the dataset.
+
+## Release
+
+**What exists.** `.github/workflows/release.yml`, triggered by a `v*` tag. `verify` requires a
+semantic-version tag, a commit that is an ancestor of `origin/main`, and a tag equal to the
+`pyproject.toml` version (now 0.1.0). `image` builds `linux/amd64` and `linux/arm64` under QEMU,
+pushes `ghcr.io/suhas-123-cell/fabguard-ai` tagged `<version>`, `<major>.<minor>` and `sha-<short>`,
+adds a BuildKit SBOM and max-mode provenance, and creates a GitHub build-provenance attestation.
+`github-release` runs `gh release create --generate-notes` (a pre-release if the tag has a hyphen)
+with the pull command and immutable digest.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0         # after bumping pyproject.toml if needed
+docker pull ghcr.io/suhas-123-cell/fabguard-ai:0.1.0
+```
+
+**Status: unrun.** No tag was pushed and nothing was published to GHCR, because that is an action
+on the owner's account. Only the tag-verification regex and the `pyproject.toml` version read were
+checked locally. Untested: the arm64 build under QEMU (every dependency may not have an aarch64
+wheel), SBOM and provenance generation, the attestation push and `gh release create`. Consumers can
+verify the attestation with `gh attestation verify`; the repository does not enforce that anywhere.
+
+## Observability
+
+**What exists.** `deploy/observability/`: a Prometheus config scraping `api:8000` and `worker:9100`,
+10 alert rules with runbook annotations (`prometheus/rules/fabguard.rules.yml`), promtool unit tests
+for them, Grafana provisioning (datasource uid `fabguard-prometheus`) and one read-only dashboard
+`FabGuard overview` (16 panels, uid `fabguard-overview`). Both run as the Compose `observability`
+profile, digest-pinned, read-only, bound to 127.0.0.1.
+
+```bash
+make up-observability           # then Prometheus > Status > Targets and Alerts; Grafana user admin
+make obs-validate               # promtool check rules/config, promtool test rules,
+                                # scripts/check_observability.py
+```
+
+`scripts/check_observability.py` imports the real metric classes and fails if a dashboard panel or
+alert queries a metric or label the code does not export, or an alert lacks a runbook; 29 queries
+passed. It was shown to reject a bad metric and a bad label.
+
+**Status: run**, with limits. On a live stack both targets were up, all rules loaded and none fired
+on a healthy stack, every dashboard query evaluated, and Grafana served the provisioned dashboard.
+Of the 10 alerts, nine were exercised only by promtool unit tests (a series that must fire and one
+that must not); `FabGuardWorkerDown` was also fired by a real outage. The thresholds are starting
+points for a demo-sized deployment, not tuned against traffic. There is **no Alertmanager**, so
+nothing is notified: alerts are only visible in Prometheus and Grafana. Logs are JSON on stdout with
+no aggregation. Grafana was checked through its HTTP API, not a browser.
+
+## Kubernetes
+
+**What exists.** `deploy/k8s/`, plain kustomize. `base/` has a `restricted` Pod Security namespace,
+a no-permission ServiceAccount with no token mounted, an example-only Secret, PostgreSQL 16 +
+pgvector as a single-replica StatefulSet, the `fabguard-init` Job, Deployments for api, worker and
+ui, PVCs, an API PodDisruptionBudget and HPA, and default-deny NetworkPolicies with only the real
+flows. Every container runs non-root with a read-only root, no capabilities and a RuntimeDefault
+seccomp profile. `overlays/local` runs on kind; `overlays/production` is a sketch (release image,
+managed database, external Secret, ReadWriteMany storage, an ingress for `/v1` only, egress policies).
+`.github/workflows/k8s.yml` validates the manifests and deploys to a kind cluster on a runner.
+
+```bash
+make k8s-validate                                  # kustomize build + kubeconform, all three; needs kubectl
+
+docker build -t fabguard-ai:kind .
+kind create cluster --name fabguard-k8s
+kind load docker-image fabguard-ai:kind --name fabguard-k8s
+kubectl apply -k deploy/k8s/overlays/local
+kubectl -n fabguard wait --for=condition=complete job/fabguard-init --timeout=300s
+kubectl -n fabguard port-forward svc/fabguard-api 28000:8000     # any free port
+deploy/k8s/hack/load-assets.sh runs/uored-v5-seed17/model.joblib data/raw/csv/I_1_1.csv
+kind delete cluster --name fabguard-k8s
+```
+
+The full sequence, including the replay and approval, is in [deploy/k8s/README.md](../deploy/k8s/README.md).
+
+**Status.** `make k8s-validate` is **run** here: base, local and production render and pass
+kubeconform against Kubernetes 1.34 schemas (25 resources each). The local overlay was **run** on
+kind (v0.33.0, node v1.34.11) earlier in this change: all rollouts completed in about 16 s on a warm
+VM, `/livez`, `/readyz` and `/metrics` behaved as specified, a replayed recording reached review
+through the worker and an approval created a ticket, NetworkPolicy allowed exactly the intended
+flows, Pod Security rejected a non-compliant pod, the HPA scaled the API from 1 to 2 under load once
+metrics-server was installed, and the worker exited within a second of SIGTERM. `kind` is not
+installed on this machine now, so I did not repeat it for this page.
+
+Two things changed after that kind run and were **validated** only: the worker's liveness and
+startup probes now use `/livez` instead of `/metrics`, and `terminationGracePeriodSeconds` is 60.
+The production overlay is **unrun**: it has never been applied, EFS, ingress-nginx, cert-manager and
+the External Secrets flow are untested, and every `REPLACE` marker is a placeholder.
+
+Limits: kind has one node, so more than one worker or API replica across nodes, ReadWriteOnce
+sharing and topology spread were not exercised. The artifacts PVC is ReadWriteOnce locally and
+needs ReadWriteMany or another shared filesystem on a real cluster; the code stores artifacts as
+files. The model and recordings are not in the image and are uploaded by hand with `load-assets.sh`.
+Postgres in the cluster is a single-replica demo database. Jobs are immutable (delete
+`job/fabguard-init` before re-applying a changed image) and Secret edits do not roll pods (use
+`kubectl -n fabguard rollout restart deployment`).
+
+## AWS (Terraform)
+
+AWS infrastructure as code (Terraform, ECS on Fargate, RDS PostgreSQL 16 + pgvector, EFS, ALB,
+Secrets Manager, KMS, CloudWatch alarms, GitHub OIDC deploy pipeline) is written and statically
+validated. It has never been applied to an AWS account.
+
+**What exists.** `deploy/terraform/`: ten local modules (`kms`, `network`, `ecr`, `database`,
+`secrets`, `storage`, `iam`, `alb`, `ecs`, `observability`), a `bootstrap/` root for the S3 state
+bucket, and `envs/dev/` (S3 backend with native locking). Providers are pinned (aws `~> 6.75`,
+random `~> 3.8`) with committed lock files, and `required_version` is `>= 1.11`. Three ECS services
+(API, worker, UI) run the one image behind one ALB. EFS holds `runs/` and `data/` because the UI
+writes artifacts as files that the API and worker read back. Database credentials reach tasks as
+`PGPASSWORD` from the RDS-managed secret with a password-less URL. Role tokens are generated
+ephemerally and written through a write-only secret argument, so they never enter plan or state.
+The GitHub deploy role is trusted only for this repository's `main` and `v*` tags through OIDC;
+no AWS keys are stored in GitHub. Container health checks use `/livez` and not `/readyz`, so a
+database failover does not put every task in a restart loop. `deploy-aws.yml` does nothing unless
+the repository variable `AWS_DEPLOY_ROLE_ARN` is set; it builds and pushes to ECR, runs the
+migration task, rolls out, smoke-tests `/livez` and `/readyz` through the ALB and rolls back to the
+previous task-definition revisions if that fails. `terraform.yml` runs fmt, validate, tflint and
+Checkov with no credentials and never plans or applies.
+
+```bash
+make tf-validate                                   # fmt -check, init -backend=false, validate, both roots (in Docker)
+cd deploy/terraform && tflint --init && tflint --recursive           # needs tflint installed
+docker run --rm -v "$PWD:/tf:ro" bridgecrew/checkov:3.4.15 -d /tf --framework terraform --compact --quiet --skip-path .terraform
+docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --skip-dirs .terraform /tf
+```
+
+Apply and destroy steps, the first-run order and the scanner-exception table are in
+[deploy/terraform/README.md](../deploy/terraform/README.md).
+
+**Status: validated, never applied.** I ran `make tf-validate` for this page (both roots valid,
+fmt clean). The people who wrote the layer ran tflint (no issues), Checkov (416 passed, 0 failed,
+24 skipped, each skip justified beside the resource), Trivy config (0 HIGH/CRITICAL after three
+commented ignores) and an offline `terraform plan` of `envs/dev` with mock credentials and a local
+stand-in for the single STS call: 128 resources to add, 131 with `egress_mode=vpc_endpoints`, 132
+with an HTTPS certificate, a Groq provider, a Spot worker and an alarm e-mail. Variable validation
+rejects `allowed_cidrs` of `0.0.0.0/0` or empty. Note that a first plan attempt with mock
+credentials did make one real STS `GetCallerIdentity` call, which was rejected with a 403; no real
+credentials were involved. **Unrun**, and unobserved, because there is no AWS account behind this:
+Fargate creating `/app/data` under a read-only root, EFS access points with IAM authorisation, the
+secret injection syntax, Cloud Map registration, autoscaling and circuit-breaker behaviour, every
+alarm, the IAM sufficiency of the deploy role, `deploy-aws.yml` and the pgvector version RDS ships
+for PostgreSQL 16 (the HNSW index needs 0.5.0 or newer; the migration task is the first real test).
+
+**Cost, estimated and not checked.** About **$125 per month** for the dev configuration always on
+in us-east-1. These are list prices as the author recalled them, not fetched from the AWS Pricing
+API; task sizes were not load-tested; the Cloud Map, EFS, CloudWatch and ECR lines are estimates.
+Check against the AWS Pricing Calculator.
+
+| Group | USD / month |
+|---|---:|
+| Fargate: api 0.25 vCPU, worker 0.5, ui 0.5 | 45.05 |
+| ALB hours and LCUs | 17.01 |
+| NAT gateway hours and data | 33.07 |
+| Public IPv4 addresses (3) | 10.95 |
+| RDS db.t4g.micro single-AZ, 20 GB gp3, monitoring | 14.08 |
+| EFS, Secrets Manager, KMS, CloudWatch logs and 13 alarms, ECR, S3, Cloud Map | 5.07 |
+| **Total** | **125.23** |
+
+`enable_services = false` brings it to about 80; `egress_mode = "vpc_endpoints"` costs about 22
+more at this size, not less. Per-line figures are in the Terraform README.
+
+Known limits: RDS-managed password rotation requires a forced redeploy, because tasks read the
+secret once at start. Plain HTTP on the ALB in dev unless a certificate ARN is set. No WAF, no ALB
+access logs, single-AZ database by default, no staging or production environment.
+
+## Security and supply chain
+
+| Control | Where | Status |
+|---|---|---|
+| Base and tool images pinned by digest | `Dockerfile`, `compose.yaml`, `Makefile` | validated |
+| Actions pinned to full commit SHAs, `permissions: {}` per workflow | `.github/workflows/` | validated (SHAs resolved with `gh api`) |
+| Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
+| Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks; five historical false positives allowlisted in `.github/gitleaks.toml` |
+| Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
+| Image vulnerability gate | `make scan` (Trivy, fixable CRITICAL/HIGH) | run: clean on the final tree |
+| Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
+| Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | validated; Pod Security enforcement run on kind |
+| Static analysis | `.github/workflows/codeql.yml` (python and actions, weekly and on push and PR) | unrun: never ran on GitHub |
+| Dependency updates | `.github/dependabot.yml` | unrun: GitHub has not parsed it |
+| SBOM, provenance attestation | `release.yml` | unrun |
+| No stored cloud credentials | GitHub OIDC role trusted for `main` and `v*` only | validated, never assumed |
+| Role-separated bearer tokens (producer, analyst, reviewer) | application | run in tests and the smoke test |
+| LLM-output safety checks | application (`graph.py` verifier) | run in tests; **best-effort** |
+
+The phrase checks that reject unsafe actions in model output now cover observations, hypotheses,
+guidance, the ticket draft and abstention reasons, with whitespace normalisation and synonyms. A
+denylist can be bypassed by a phrasing it does not list. The real control is that only an
+authenticated human can approve a ticket.
+
+What is not done: image signatures are not verified at deploy time, the UI has no authentication
+and must stay off any shared network, the Compose and local Kubernetes defaults are public
+placeholders, and the Compose UI container still holds more credentials than it needs (see above).
+
+## Runbook
+
+Each alert's `runbook` annotation in `deploy/observability/prometheus/rules/fabguard.rules.yml`
+carries the same first checks. Commands assume Compose; on Kubernetes use
+`kubectl -n fabguard logs deploy/fabguard-<name>` and `get pods`. Logs are JSON, so
+`docker compose logs api | jq -c 'select(.level=="ERROR")'` works, and a `request_id` from a failing
+response finds its lines.
+
+| Alert (severity) | What it means | First three things to do |
+|---|---|---|
+| `FabGuardApiDown` (critical) | The API target has not answered scrapes for 2 minutes. `/livez` does not touch the database, so this is the process, not the database. | 1. `docker compose ps api` and the exit code. 2. `docker compose logs api` for a traceback or an OOM kill. 3. Restart it; if it crash-loops, check that `init` completed and the database is up. |
+| `FabGuardWorkerDown` (critical) | The worker target is gone for 2 minutes. No investigations run and deliveries pile up. | 1. `docker compose ps worker`. 2. Logs: the last "worker result" line, and whether it exited 1 after repeated infrastructure errors. 3. Restart it. A killed worker loses nothing; its lease expires and the delivery is reclaimed. |
+| `FabGuardReadinessFailing` (critical) | `/readyz` or `/health` returned 503 for 5 minutes: `event_deliveries` could not be queried within 3 seconds. | 1. `docker compose ps postgres` and `pg_isready`. 2. Connection limits, disk and, on AWS, failover state. 3. Confirm `fabguard-init` ran (`docker compose logs init`). |
+| `FabGuardDatabaseUnreachableFromApi` (critical) | The API is up but has stopped reporting `fabguard_deliveries_pending`, which is omitted when the database does not answer in 2 seconds. Fires even if nothing calls `/readyz`. | Same three as `FabGuardReadinessFailing`; the API's own `/readyz` will show 503. |
+| `FabGuardHighServerErrorRate` (warning) | More than 5% of requests failed with 5xx for 10 minutes (and at least 0.05 requests/s, so one error on an idle API stays quiet). | 1. `sum by (route, status) (rate(fabguard_http_requests_total{status=~"5.."}[5m]))` to find the route. 2. Search the logs for that route at ERROR and use a `request_id` from a failed response. 3. A 503 mix points at the database, a 500 mix at a code defect; check the latest deploy. |
+| `FabGuardHighLatencyP95` (warning) | API p95 above 1 s for 10 minutes. | 1. `histogram_quantile` per route over `sum by (le, route)` to find which route. 2. Database load and slow queries (ingest and approve are synchronous writes). 3. API CPU throttling and memory. |
+| `FabGuardInvestigationsFailing` (warning) | `failed` or `dead` investigations above about 3 per 10 minutes. `failed` retries; `dead` used all 3 attempts and failed closed with no report. | 1. Worker logs for "investigation attempt failed" (error class only). 2. The LLM provider: timeouts, a bad key, quota. 3. Database errors. |
+| `FabGuardWorkerStalled` (critical) | The worker answers scrapes but has not completed a poll or graph step for 5 minutes, for example after a database restart or a hung provider call. Its own `/livez` returns 503 from about 3 minutes, so the orchestrator should already be restarting it. | 1. Worker logs around the last "worker result" line. 2. Ask the worker for `seconds_since_last_poll`: `docker compose exec worker python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/livez').read())"` (the port is not published to the host; a 503 raises HTTPError, which is the answer). 3. Restart the worker; the queue is durable. |
+| `FabGuardDeliveriesBacklogGrowing` (warning) | Pending deliveries are above zero and above their value 15 minutes ago, for 15 minutes: work arrives faster than it finishes. | 1. A worker is up and logging "worker result". 2. `fabguard_investigation_duration_seconds` for slow runs. 3. Add worker replicas (claims use `SKIP LOCKED`); not load-tested. |
+| `FabGuardDeliveriesNotDraining` (warning) | The backlog did not reach zero in 30 minutes. | 1. Check `FabGuardWorkerStalled` and worker logs. 2. The provider (failed or dead investigations). 3. The number of workers. |
+
+These runbooks were written from the code and the rules. Only the worker-down path was followed
+through a real outage.
+
+## Not here
+
+- Nothing has been applied to an AWS account. No ECS task, RDS instance or ALB from this repository
+  has ever existed. The cost figure is an unverified estimate.
+- The GitHub workflows added in this change (`ci.yml`, `release.yml`, `codeql.yml`, `k8s.yml`,
+  `terraform.yml`, `deploy-aws.yml`) have not run on GitHub. The README badges show "no status"
+  until they do. `deploy-aws.yml` does nothing without `AWS_DEPLOY_ROLE_ARN`.
+- No release has been cut and no image has been pushed to GHCR. SBOMs and attestations do not
+  exist yet.
+- No production traffic, no load test, and no SLOs measured. Alert thresholds and task sizes are
+  untuned starting points.
+- No Alertmanager, no log aggregation and no tracing backend. Nothing pages anyone.
+- The Kubernetes production overlay is a sketch that has never been applied. kind ran one node;
+  multi-node behaviour and multiple worker replicas were not tested.
+- No amd64 build or run was made here (aarch64 only), and the CI image job builds amd64 for the first
+  time on GitHub.
+- No failover test: the checkpointer reconnect was verified by terminating database backends, not by
+  restarting PostgreSQL or an RDS Multi-AZ failover. Worker behaviour with a fully unreachable
+  database is unit-tested with stand-ins only.
+- The smoke test uses a synthetic recording and a throwaway detector; the trained model and the
+  UORED data are not part of any pipeline here.
+- Database password rotation, a DB password read from a secret at connect time, and an S3-backed
+  artifact store were considered and not built.
+- The retry delays (5, 15, 60 s) are constants that have not been tuned against real outages.
+- The product itself is a laboratory-data prototype; see the Limits section of the README.

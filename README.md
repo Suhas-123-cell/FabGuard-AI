@@ -1,7 +1,12 @@
 # FabGuard AI
 
+[![CI](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/codeql.yml)
+[![Kubernetes](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/k8s.yml/badge.svg)](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/k8s.yml)
+[![Terraform](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/terraform.yml/badge.svg)](https://github.com/Suhas-123-cell/FabGuard-AI/actions/workflows/terraform.yml)
+
 **What:** bearing-fault monitoring from vibration and audio. A small local detector flags abnormal one-second windows, and a bounded LangGraph agent (at most two retrievals and two LLM calls) drafts a cited inspection report that only an authenticated human can approve.<br>
-**For:** people prototyping predictive maintenance on recorded or live sensor data who need the LLM step to fail closed; everything runs locally.<br>
+**For:** people prototyping predictive maintenance on recorded or live sensor data who need the LLM step to fail closed; everything runs locally, and container, Kubernetes and AWS deployment code is included ([Operations](#operations)).<br>
 **Headline:** 0.955 ± 0.079 balanced accuracy for the fusion Isolation Forest across 15 held-out bearings (leave-one-bearing-out on UORED-VAFCLS v5); the same method transferred poorly to two other rigs ([Other rigs](#other-rigs)).
 
 ![FabGuard alarm to approved ticket](docs/demo.gif)
@@ -17,7 +22,9 @@ uv run pytest -q
 uv run fabguard-evaluate --provider offline --output-dir runs/investigation-eval
 ```
 
-The test suite skips the tests that need PostgreSQL or the downloaded data. The last command runs the
+`make help` lists the daily commands; `make lint`, `make test-pg`, `make audit` and `make scan` run
+what CI runs. The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
+starts a throwaway pgvector container and runs them). The last command runs the
 10 frozen workflow cases through the LangGraph investigation with a scripted model and writes
 `runs/investigation-eval/metrics.csv`. Add `FABGUARD_TRACE_NODES=true` in front of it to log each
 node's latency (and emit OpenTelemetry spans if `opentelemetry-api` is installed).
@@ -25,7 +32,9 @@ node's latency (and emit OpenTelemetry spans if `opentelemetry-api` is installed
 FabGuard replays recorded bearing vibration and audio, scores one-second windows with a small
 local detector, and produces a cited inspection report behind human ticket approval. It can also
 monitor a live stream from any sensor or microphone a capture tool can read, against that
-machine's own baseline. It is a local build with no cloud deployment or equipment control.
+machine's own baseline. It controls no equipment. Container, Kubernetes and AWS (Terraform)
+deployment code exists; the AWS code has been validated statically and has never been applied to an
+AWS account ([Operations](#operations)).
 
 ## What is actually here
 
@@ -43,6 +52,9 @@ machine's own baseline. It is a local build with no cloud deployment or equipmen
 - A 15-case workflow suite with five development and ten frozen evaluation fixtures.
 - `fabguard-monitor`: live or recorded single-channel monitoring with per-machine commissioning,
   whose alarms feed the same investigation path as replays.
+- Operability and delivery: probes, Prometheus metrics, JSON logs, graceful worker shutdown with
+  retries and dead-lettering, a hardened image, Docker Compose, CI, Kubernetes manifests and AWS
+  Terraform ([Operations](#operations)).
 
 The raw audit found 60/60 expected recordings, 420,000 samples each, no content duplicates, and
 usable vibration/audio in every file. UORED stores RPM/load once in the first row and zero-pads the
@@ -255,31 +267,39 @@ uv run fabguard-ims
 uv run fabguard-ferrara
 ```
 
-The investigation worker defaults to Groq. Set `FABGUARD_LLM_API_KEY` in `.env` and keep
-`FABGUARD_LLM_MODEL=openai/gpt-oss-20b`; the worker then uses Groq for planner and report calls.
-The adapter uses strict JSON Schema output, a per-call timeout, and one transient retry. Run
+The investigation worker defaults to Groq when run directly. Set `FABGUARD_LLM_API_KEY` in `.env`
+and keep `FABGUARD_LLM_MODEL=openai/gpt-oss-20b`; the worker then uses Groq for planner and report
+calls. The Compose stack defaults to the offline provider instead, so it starts without a key. The
+adapter uses strict JSON Schema output, a per-call timeout, and one transient retry. Run
 `fabguard-evaluate --provider groq` only when intentionally spending provider quota. The explicit
 `offline` provider remains available for deterministic tests and local recovery checks; it is never
-presented as a trained language model.
+presented as a trained language model. A provider outage is retried by the worker, not turned into a
+report.
 
-Runtime setup with Docker (after training, so `runs/` holds the model):
+Runtime setup with Docker. This starts with no configuration; the database password and the three
+role tokens default to public placeholder values that are for a laptop only (set your own in the
+environment or `.env` for anything else):
 
 ```bash
-cp .env.example .env                    # set three distinct, long role tokens
-docker compose up --build               # Postgres, migrations, API :8000, worker, UI :8501
+make up                                 # mkdir -p runs data; docker compose up -d --build
+# UI http://127.0.0.1:8501, API http://127.0.0.1:8000; `make down` stops it
 ffmpeg ... -f s16le - | docker compose run --rm -T monitor - --rate 48000 --modality vibration --submit
 ```
+
+The model is needed only by the UI Replay page and `fabguard-replay`; the API, worker and migrations
+start without it, and the Replay page shows a warning until `fabguard-train` has written
+`runs/<run>/model.joblib` (and its `.sha256`). The Compose UI has no Approve button: the UI only
+loads the reviewer token when `FABGUARD_UI_ALLOW_APPROVE=true`, and Compose does not set it, so a
+reviewer approves through the API. On Linux, `make up` runs the containers as your uid; plain
+`docker compose` needs `FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g)` (see the comments in
+`compose.yaml`).
 
 Or run each process directly:
 
 ```bash
 cp .env.example .env                    # set three distinct, long role tokens
 docker compose up -d postgres
-docker compose exec -T postgres psql -U fabguard -d fabguard < migrations/001_runtime.sql
-docker compose exec -T postgres psql -U fabguard -d fabguard < migrations/002_references.sql
-docker compose exec -T postgres psql -U fabguard -d fabguard < migrations/003_one_ticket_per_revision.sql
-docker compose exec -T postgres psql -U fabguard -d fabguard < migrations/004_reference_embedder.sql
-uv run fabguard-index-references    # reads FABGUARD_DATABASE_URL from .env
+uv run fabguard-init                    # migrations/*.sql plus the reference index; reads .env
 
 uv run fabguard-api                     # terminal 1
 uv run fabguard-worker                  # terminal 2; add --adaptive only after an ablation passes
@@ -290,6 +310,31 @@ uv run streamlit run app.py             # terminal 3
 setting `FABGUARD_API_URL` and the producer token in the environment to ingest it idempotently.
 Database credentials and bearer tokens are never accepted on the command line. The UI reads and
 approves incidents through the API; rerenders do not launch investigations.
+
+## Operations
+
+What exists and how far each part was checked is in [docs/DEVOPS.md](docs/DEVOPS.md); every layer
+there is marked **run**, **validated** (static checks only) or **unrun**. The AWS layer has its own
+[deploy/terraform/README.md](deploy/terraform/README.md).
+
+- **Image and Compose:** one digest-pinned image (uid 10001, read-only root) for every process.
+  `make up`, `make up-observability`, and `make smoke` (58 checks through a live stack; it uses a
+  synthetic evidence artifact, so it does not test the detector).
+- **Probes, metrics, logs:** `/livez`, `/readyz`, `/metrics` on the API; `/livez` and `/metrics` on
+  the worker (port 9100); `FABGUARD_LOG_FORMAT=json` and an `X-Request-ID` on every response.
+- **Observability:** 10 Prometheus alerts (unit-tested with promtool) and a Grafana dashboard in
+  `deploy/observability/`. There is no Alertmanager, so nothing is notified.
+- **CI and release:** `ci.yml` (lint, secret scan, tests with PostgreSQL, audit, image, Trivy, smoke
+  test), `codeql.yml`, `release.yml` (GHCR image, SBOM, provenance). `make lint`, `make test-pg`,
+  `make audit` and `make scan` run the same commands locally.
+- **Kubernetes:** a local overlay run on kind; a production overlay that renders and passes
+  kubeconform but was never applied (`deploy/k8s/README.md`, `make k8s-validate`).
+- **AWS:** Terraform for ECS on Fargate, RDS PostgreSQL 16 + pgvector, EFS, ALB, Secrets Manager,
+  KMS, CloudWatch alarms and a GitHub OIDC deploy pipeline. Written and statically validated
+  (`make tf-validate`, Checkov, an offline plan of 128 resources); **never applied to an AWS
+  account**. Its roughly $125 per month figure is an unchecked estimate.
+- **Not yet run:** the new GitHub workflows have never run (the badges show "no status" until they
+  do), no release exists, and there are no production traffic or SLO measurements.
 
 ## Reference retrieval
 
@@ -384,7 +429,10 @@ fits each machine on its own unchecked baseline and has no validation on real eq
 commissioning rule tested here gives few false alarms in general: the 72-hour rule chosen on IMS
 worked on one of three independent Ferrara trials. (XJTU-SY could not test it: its runs last 42
 minutes to 42 hours.)
-The application can draft an inspection ticket; only an authenticated human can approve it.
+The application can draft an inspection ticket; only an authenticated human can approve it. The
+checks that reject unsafe actions in model output are phrase lists and can be bypassed by a phrasing
+they do not list; human approval is the control that holds. The Streamlit UI has no login and must
+not be exposed on a shared network.
 
 Code is MIT licensed. UORED-VAFCLS v5 is CC BY 4.0 and is downloaded from its publisher rather
 than redistributed here.
