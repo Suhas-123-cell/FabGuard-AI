@@ -136,6 +136,9 @@ smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 80
 # SCAN_FORMAT=sarif SCAN_OUTPUT=trivy.sarif SCAN_EXIT=0 writes a report without failing. The default
 # prints one line per fixable finding and a final verdict instead of Trivy's table, which lists every
 # clean Python package as well.
+# --ignore-unfixed hides findings that have no fixed version, so `scan: clean` means no fixable
+# CRITICAL/HIGH, not no CRITICAL/HIGH: an unfiltered scan of the image still lists the Debian findings
+# without a fix (counts and date in docs/DEVOPS.md).
 scan: ## Trivy: fail on fixable CRITICAL/HIGH vulnerabilities in the image
 	@mkdir -p runs; \
 	work="$$(mktemp -d "$(CURDIR)/runs/.scan.XXXXXX")"; trap 'rm -rf "$$work"' EXIT; \

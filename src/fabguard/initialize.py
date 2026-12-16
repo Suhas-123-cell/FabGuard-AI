@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import time
 from pathlib import Path
 
@@ -15,6 +16,22 @@ from .retrieval import index_reference_corpus
 # Arbitrary constant shared by every fabguard-init process.
 INIT_ADVISORY_LOCK_KEY = 0x46414247696E6974 & 0x7FFFFFFFFFFFFFFF
 INIT_LOCK_TIMEOUT_SECONDS = 300
+
+# A record of what ran, not a gate. Every script is idempotent SQL and still runs on every start, so
+# a deploy can read this table to see which migrations an old database last went through and with
+# which file contents (sha256), but nothing is skipped because of it.
+LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    filename varchar(200) PRIMARY KEY,
+    sha256 varchar(64) NOT NULL,
+    first_applied_at timestamptz NOT NULL DEFAULT now(),
+    last_applied_at timestamptz NOT NULL DEFAULT now()
+)
+"""
+LEDGER_UPSERT = """
+INSERT INTO schema_migrations (filename, sha256) VALUES (%s, %s)
+ON CONFLICT (filename) DO UPDATE SET sha256 = EXCLUDED.sha256, last_applied_at = now()
+"""
 
 
 def _acquire_init_lock(connection: psycopg.Connection) -> None:
@@ -51,8 +68,11 @@ def initialize_runtime(
     # run strictly one after another. The lock is released when this connection closes.
     with psycopg.connect(database_url, autocommit=True, connect_timeout=5) as connection:
         _acquire_init_lock(connection)
+        connection.execute(LEDGER_DDL)
         for script in scripts:
-            connection.execute(script.read_text(encoding="utf-8"))
+            content = script.read_bytes()
+            connection.execute(content.decode("utf-8"))
+            connection.execute(LEDGER_UPSERT, (script.name, hashlib.sha256(content).hexdigest()))
         with postgres_saver_factory(settings.checkpoint_url) as saver:
             saver.setup()
         return index_reference_corpus(settings.database_url, corpus)

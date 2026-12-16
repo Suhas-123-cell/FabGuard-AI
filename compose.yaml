@@ -15,8 +15,8 @@
 # owner, `init` migrates as the owner, and the API, worker, UI and monitor connect as `fabguard_app`,
 # which cannot drop or alter a table or an extension. Its password is FABGUARD_RUNTIME_DB_PASSWORD
 # (LOCAL-ONLY default below); changing it takes effect the next time `db-roles` runs, which is every
-# `up`. Known gap: the role can create new objects in schema public, because the worker's LangGraph
-# checkpointer runs CREATE TABLE IF NOT EXISTS at start (see deploy/k8s/base/config/runtime_role.sql).
+# `up`. It has no CREATE on schema public either: `init` creates every table, including the LangGraph
+# checkpoint tables, and the worker does not run DDL at start (deploy/k8s/base/config/runtime_role.sql).
 #
 # The model is not needed to start the stack. API, worker and init never load it. Only the UI replay
 # view and `fabguard-replay` read runs/<run>/model.joblib (+ .sha256) and data/; when the model is

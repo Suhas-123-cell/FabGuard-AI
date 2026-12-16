@@ -9,12 +9,10 @@
 -- create an extension or read another database's settings. What it may do:
 --   SELECT, INSERT, UPDATE on every table (DELETE is not granted: nothing at runtime deletes;
 --   the reference corpus is re-indexed by fabguard-init, as the owner), and USAGE on sequences.
---   CREATE on schema public, and that is a known gap: fabguard-worker calls the LangGraph
---   checkpointer's setup() at start, whose first statement is CREATE TABLE IF NOT EXISTS, and
---   PostgreSQL checks the schema's CREATE privilege before it looks for the existing table. The
---   tables already exist (fabguard-init made them), so nothing is created in practice. A process
---   that runs as this role can still add new objects to schema public, though not change existing
---   ones. Remove the GRANT CREATE below once the worker stops running DDL at start.
+--   It has no CREATE on schema public, so it cannot add objects either. fabguard-init (the owner)
+--   creates every table, including the LangGraph checkpoint tables, and the worker does not run
+--   the checkpointer's setup() (its CREATE TABLE IF NOT EXISTS needs CREATE on the schema even when
+--   the table exists).
 --
 -- Connection: psql "$OWNER_URL" -f runtime_role.sql, with FABGUARD_RUNTIME_DB_USER and
 -- FABGUARD_RUNTIME_DB_PASSWORD in the environment (read with \getenv, so the password is never on a
@@ -48,7 +46,8 @@ SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'runtime_user')
 \gexec
 -- PostgreSQL 15 and later do not give PUBLIC CREATE on schema public; older servers do.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-SELECT format('GRANT CREATE ON SCHEMA public TO %I', :'runtime_user')
+-- Also removes a CREATE that an earlier version of this script granted to an existing role.
+SELECT format('REVOKE CREATE ON SCHEMA public FROM %I', :'runtime_user')
 \gexec
 
 SELECT format('GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO %I', :'runtime_user')

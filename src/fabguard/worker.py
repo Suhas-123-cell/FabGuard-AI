@@ -670,8 +670,10 @@ def main() -> None:
             )
 
     try:
+        # fabguard-init creates the checkpoint tables as the owner. The worker's role has no DDL
+        # privilege, so it must not run saver.setup(): its CREATE TABLE IF NOT EXISTS needs CREATE
+        # on the schema even when the table exists.
         with pooled_postgres_saver(settings.checkpoint_url) as saver:
-            saver.setup()
             runner = RuntimeGraphRunner(
                 database,
                 build_langgraph(investigation, checkpointer=saver),

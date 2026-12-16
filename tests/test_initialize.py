@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -51,3 +53,24 @@ def test_concurrent_init_runs_all_succeed_on_a_fresh_database(fresh_database):
             )
         }
     assert "available_at" in columns
+
+
+def test_init_records_every_migration_in_the_ledger(fresh_database):
+    settings = RuntimeSettings(
+        _env_file=None,
+        database_url=fresh_database.replace("postgresql://", "postgresql+psycopg://"),
+        checkpoint_database_url=fresh_database,
+    )
+    initialize_runtime(settings)
+    initialize_runtime(settings)  # idempotent: one row per file, not one per run
+    expected = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in Path("migrations").glob("[0-9]*.sql")
+    }
+    with psycopg.connect(fresh_database) as connection:
+        rows = dict(connection.execute("SELECT filename, sha256 FROM schema_migrations"))
+        later = connection.execute(
+            "SELECT count(*) FROM schema_migrations WHERE last_applied_at > first_applied_at"
+        ).fetchone()
+    assert rows == expected
+    assert later is not None and later[0] == len(expected)

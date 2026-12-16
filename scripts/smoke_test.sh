@@ -606,15 +606,21 @@ check_database_privileges() {
   pass "the runtime role is not a superuser and cannot create roles or databases"
   local statement
   for statement in "drop table incidents" "alter table incidents add column smoke_probe int" \
-    "drop extension vector" "truncate incidents" "delete from reports"; do
+    "drop extension vector" "truncate incidents" "delete from reports" \
+    "create table smoke_probe (i int)"; do
     if psql_as_runtime "$statement" >/dev/null 2>&1; then
       die "the runtime role was allowed to run: $statement"
     fi
   done
-  pass "the runtime role cannot drop or alter a table, drop an extension, truncate or delete"
+  pass "the runtime role cannot drop, alter or create a table, drop an extension, truncate or delete"
   [[ "$(psql_as_runtime "select count(*) from incidents")" =~ ^[0-9]+$ ]] \
     || die "the runtime role cannot read the incidents table"
   pass "the runtime role can read the application tables"
+  local applied expected
+  applied="$(psql_as_owner "select count(*) from schema_migrations")"
+  expected="$(find "$ROOT/migrations" -name '[0-9]*.sql' | wc -l | tr -d ' ')"
+  [[ "$applied" = "$expected" ]] || die "schema_migrations lists $applied migrations, expected $expected"
+  pass "fabguard-init recorded all $expected migrations in schema_migrations"
 }
 
 # psql_as_owner SQL: through the local socket of the postgres container (trust authentication).

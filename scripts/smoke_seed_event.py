@@ -1,8 +1,9 @@
 """Build and register one synthetic evidence artifact for scripts/smoke_test.sh.
 
-Run it inside the api container so it sees the same database and artifact root as the API:
+Run it inside the ui container (the api mounts runs/ read-only) so it sees the same database and
+artifact root as the API:
 
-    docker compose exec -T api python - < scripts/smoke_seed_event.py
+    docker compose exec -T ui python - < scripts/smoke_seed_event.py
 
 It writes a small synthetic paired recording, runs it through the real ``replay_recording``
 pipeline with a throwaway detector, registers the resulting artifact in the runtime database, and
@@ -66,6 +67,7 @@ def _write_inputs(directory: Path) -> tuple[Path, Path]:
     dump(
         {
             "bundle_version": 1,
+            "evaluation_scope": "synthetic smoke fixture; no evaluation",
             "model_version": "smoke-model-v1",
             "model_family": "healthy_reference",
             "feature_policy": "fusion",
