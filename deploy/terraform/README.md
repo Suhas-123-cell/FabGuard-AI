@@ -15,9 +15,18 @@ a GitHub Actions pipeline that deploys through OIDC (no stored AWS keys).
 API credentials. The load balancer therefore routes only `/v1/*`, `/livez`, `/readyz` and `/health`
 to the API and answers 404 for every other path, and the UI service runs no tasks. `expose_ui = true`
 publishes it, and Terraform then insists on HTTPS (`certificate_arn`) and an OIDC login in front of
-it (`ui_oidc`, an ALB `authenticate-oidc` action). Without `expose_ui`, run the UI locally against
-the API with the Compose stack. The ALB is plain HTTP unless `certificate_arn` is set, so bearer
+it (`ui_oidc`, an ALB `authenticate-oidc` action). The ALB is plain HTTP unless `certificate_arn` is set, so bearer
 tokens cross the network in clear text from `allowed_cidrs` addresses in the default configuration.
+
+**Nothing creates an incident by itself.** The deployed stack is an API and a worker. The only
+process in the image that registers an evidence artifact and posts an event is the replay path
+(`replay.register_and_submit`): the UI's Replay view, or `fabguard-replay --submit`. With the UI
+unpublished (the default), that is the one-off **`replay` task** (`fabguard-dev-replay`): it needs the
+private database and the runs volume on EFS, so it has to run inside the VPC, and a UI running
+elsewhere cannot substitute for it (its artifacts would land on a different disk and database, and
+the API's `resolve_artifact` would not find them). Step 7 shows the command. External producers can
+also post events straight to `/v1/events` with the producer token, once they have an artifact id
+that this database and EFS know.
 
 ## Architecture
 
@@ -34,7 +43,7 @@ flowchart LR
       api["ECS api<br/>1-3 tasks, autoscaled"]
       ui["ECS ui<br/>Streamlit, 0 tasks unless expose_ui"]
       worker["ECS worker<br/>LangGraph investigations"]
-      mig["one-off tasks<br/>migrate (fabguard-init), seed"]
+      mig["one-off tasks<br/>migrate (fabguard-init), seed, replay"]
       rds[("RDS PostgreSQL 16<br/>pgvector, encrypted")]
       efs[("EFS<br/>runs/ + data/")]
       cm["Cloud Map<br/>api.fabguard-dev.local"]
@@ -49,6 +58,8 @@ flowchart LR
   ui --> rds
   mig --> rds
   ui -->|"read-write runs/, read-only data/"| efs
+  mig -->|"replay: read-write runs/, read-only data/"| efs
+  mig -->|"replay: POST /v1/events"| cm
   api -->|"read-only runs/"| efs
   worker -->|"read-only runs/"| efs
   priv -.->|"image pull, logs, secrets"| nat
@@ -62,14 +73,14 @@ flowchart LR
 
 | Piece | Module | What it is |
 | --- | --- | --- |
-| Network | `modules/network` | VPC, 2 public + 2 private subnets, flow logs, S3 gateway endpoint, and either one NAT gateway or four interface endpoints (`egress_mode`) |
+| Network | `modules/network` | VPC, 2 public + 2 private subnets, flow logs, S3 gateway endpoint, and one NAT gateway, four interface endpoints, or both (`egress_mode`, `private_aws_endpoints`) |
 | Registry | `modules/ecr` | One repository, immutable tags, scan on push, KMS, lifecycle policy |
 | Database | `modules/database` | RDS PostgreSQL 16, private, encrypted, a generated master password in Secrets Manager (write-only, never in state, does not rotate by itself), 7-day backups, TLS enforced, log groups with retention |
 | Secrets | `modules/secrets` | Producer/analyst/reviewer tokens (generated ephemerally, never in state), optional LLM key secret |
 | Storage | `modules/storage` | EFS with two access points, plus the S3 bucket used once to seed the model and recordings |
 | Load balancer | `modules/alb` | ALB, API target group, path rules (404 by default), optional OIDC-protected UI rule, security group restricted to `allowed_cidrs` |
-| Compute | `modules/ecs` | Cluster, five task definitions, three services, Cloud Map, security groups, API autoscaling |
-| Identity | `modules/iam` | Execution role, one task role per service, GitHub OIDC provider and deploy role |
+| Compute | `modules/ecs` | Cluster, six task definitions (api, worker, ui, replay, migrate, seed), three services, Cloud Map, security groups, API autoscaling |
+| Identity | `modules/iam` | Execution role, one task role per service (and for the replay and seed tasks), GitHub OIDC provider and deploy role |
 | Observability | `modules/observability` | Log groups with retention, SNS topic, 12 alarms (13 with the UI published) and an EventBridge rule for abnormally stopped tasks |
 | Encryption | `modules/kms` | One customer-managed key with rotation |
 | State | `bootstrap/` | S3 bucket for remote state; `envs/dev/` uses it with native locking |
@@ -81,12 +92,12 @@ to `<artifact_root>/objects/<sha256>` with `os.replace` and `chmod 0444`; `resol
 back through `pathlib` and re-hashes it. The UI writes (replay, then register); the API (at ingest)
 and the worker (at investigation) read. They need one shared POSIX directory. S3 would be a code
 change, so EFS is used with the code as it is. The UI's Replay view also loads the model and the raw
-recordings (`manifests/*.json` holds relative `data/raw/csv/...` paths); only the UI does that. One
-file system, two access points pinned to uid/gid 10001:
+recordings (`manifests/*.json` holds relative `data/raw/csv/...` paths); only the UI and the replay
+task do that. One file system, two access points pinned to uid/gid 10001:
 
-- `runs/` mounted at `/app/runs`: read-write for the UI, **read-only for the API and worker** (both
-  the ECS mount flag and the task role grant only `ClientMount`).
-- `data/` mounted at `/app/data`, read-only, UI only.
+- `runs/` mounted at `/app/runs`: read-write for the UI and the replay task, **read-only for the API
+  and worker** (both the ECS mount flag and the task role grant only `ClientMount`).
+- `data/` mounted at `/app/data`, read-only, UI and replay task only.
 
 **Database credentials without putting the password in the URL.** ECS can inject a secret as an
 environment variable but cannot assemble a URL from parts. The task gets
@@ -177,7 +188,8 @@ anyone who can run workflows on this repository can deploy. The workflow also re
 is not on `main` or that has no successful CI run.
 
 **4. Seed the model and recordings onto EFS.** The model is not in git and the recordings are 811 MB;
-they go through the seed bucket once.
+they go through the seed bucket once. Only the replay task (step 7) and a published UI read them, so
+skip this step if you will only post events from your own producer.
 
 ```bash
 BUCKET=$(terraform output -raw seed_bucket_name)
@@ -201,15 +213,29 @@ pushed (shown in its summary), then `terraform apply`. Later deploys are just th
 by hand from the Actions tab. It is not triggered by a release: a release that `release.yml` creates
 with `GITHUB_TOKEN` does not start other workflows, and a deploy should be a decision anyway.
 
-**7. Use it.**
+**7. Create an incident, and use it.**
 
 ```bash
 terraform output app_url
 aws secretsmanager get-secret-value --secret-id "$(terraform output -raw role_tokens_secret_arn)" \
   --query SecretString --output text      # {"producer": ..., "analyst": ..., "reviewer": ...}
+
+# Replay one recording from the seeded dataset: scores it with the model on EFS, writes the evidence
+# artifact, registers it in the database and posts the event to the API over Cloud Map.
+# (uored-ea1d6c921bbd8312 is the second entry of manifests/uored_vafcls_v5.json; any recording_id there works.)
+aws ecs run-task --cluster fabguard-dev --task-definition fabguard-dev-replay \
+  --capacity-provider-strategy capacityProvider=FARGATE,weight=1 \
+  --network-configuration "$(terraform output -raw replay_task_network_configuration)" \
+  --overrides '{"containerOverrides":[{"name":"replay","command":["fabguard-replay","uored-ea1d6c921bbd8312","--submit"]}]}'
+# the JSON result, including the submission, is in /fabguard/dev/replay in CloudWatch Logs
 ```
 
-The API is at `/v1/...` on the same host. The UI is not published (see the top of this file); to
+The worker then investigates the incident, and `GET /v1/incidents/<id>` with the analyst token shows
+the report. Approval is the reviewer token on the API. The task runs in the UI security group and
+needs steps 4 and 6 first (model and recordings on EFS, API running). The deploy workflow registers a
+new revision of the replay family with every release; the command above uses the latest one. The
+operator running it needs `ecs:RunTask` and `iam:PassRole` (the GitHub deploy role may run only the
+migration task definition, so the replay task is a manual, human-started action). The UI is not published (see the top of this file); to
 publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
 `llm_provider = "groq"` (needs `egress_mode = "single_nat"`), apply, put the key with
 `aws secretsmanager put-secret-value`, then redeploy.
@@ -219,7 +245,16 @@ publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
 - **Deploy:** the workflow. It rolls back to the previous revisions if the post-deploy `/readyz`
   smoke test fails; ECS rolls back by itself if a service never stabilises. The smoke test needs the
   GitHub runner to reach the ALB, so the workflow temporarily adds the runner's `/32` to the ALB
-  security group (the deploy role may only edit that one group) and removes it afterwards.
+  security group (the deploy role may only edit that one group) and removes it afterwards. The image
+  is Trivy-scanned and run once before it is pushed to ECR.
+- **Migrations are forward-only, and a rollback does not undo them.** The migration task runs first
+  and nothing reverses it: the rollback step, and the ECS circuit breaker, put back the previous
+  task definitions of the services only. During every rollout the previous API and worker also run
+  against the new schema, and after a rollback they keep running against it. Each migration must
+  therefore stay compatible with the image it replaces (expand, then contract: add nullable columns,
+  tables and indexes in one release; drop or tighten them in a later one, once no running image
+  needs the old shape). "Rolls back to the previous revisions" means exactly that, not a restore of
+  the database; a bad schema change is repaired with a new forward migration or from the RDS backup.
 - **Rotate role tokens:** bump `role_token_version`, apply, redeploy. Running tasks keep the old
   tokens until replaced.
 - **Database password:** it is generated by Terraform (an ephemeral `random_password` handed to RDS
@@ -230,8 +265,19 @@ publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
   failing its connections until someone redeployed. To rotate on purpose, bump
   `database_password_version`, apply, and redeploy the services right away (the deploy workflow, or
   `aws ecs update-service --force-new-deployment`); until then new connections from running tasks
-  fail. All three services and the migration task still connect as the master user; a separate
-  application role created by the migration task would be the next step.
+  fail. **All services, the replay task and the migration task connect as the RDS master user** (the
+  Compose and Kubernetes layers use a data-only runtime role; this one does not yet, because that
+  needs a second generated password and a role-creation step before `fabguard-init`, and neither
+  exists in this tree). A compromised API, worker or UI task can therefore alter or drop any table.
+- **A failed first apply can leave the database password and its secret out of step.** The password
+  is a new ephemeral value on every apply, and it is written to RDS and to the Secrets Manager secret
+  only when `database_password_version` changes. The secret version now waits for the instance, so a
+  first apply that fails while creating the instance leaves no secret behind and the retry is
+  consistent. The opposite failure (the instance was created, then writing the secret failed) cannot
+  be ordered away: the next apply would put a different password in the secret than the one RDS has,
+  and every task, including the migration task, would fail with an authentication error. After any
+  partially failed first apply, bump `database_password_version` and apply again: that writes one new
+  password to both. (Unobserved: nothing here has been applied.)
 - **Alarms and stopped tasks:** the 12 CloudWatch alarms use AWS-native metrics. A task that crashes,
   is OOM-killed, fails to start or fails its health check stops emitting data, which those alarms
   read as "not breaching", so an EventBridge rule on `ECS Task State Change` (stopped with a
@@ -296,6 +342,14 @@ Levers (same assumptions):
   interface endpoints in two AZs (4 x 2 x $0.01 x 730 plus about $0.05 data = plus 58.45): net
   **plus about 22**, so single NAT is the cheaper choice at this size. Endpoints remove the internet
   path entirely, so the worker can then only use `llm_provider = "offline"`.
+- `private_aws_endpoints = true` (with `single_nat`): adds the same four interface endpoints next to
+  the NAT gateway, plus about **58** a month, so that the task security groups can reach ECR,
+  CloudWatch Logs and Secrets Manager through the endpoints and S3 through its gateway prefix list,
+  and only a worker with a non-offline `llm_provider` keeps a `0.0.0.0/0:443` rule. Without it every
+  task security group allows `0.0.0.0/0:443`: the AWS APIs sit behind the NAT gateway at public
+  addresses, which a security group cannot name, and the image pull and the secret injection run on
+  the task's own network interface. The seed task image comes from `public.ecr.aws` through the
+  worker security group, so with this option (or `vpc_endpoints`) mirror it into your ECR first.
 - `cpu_architecture = "ARM64"`: Fargate Graviton is cheaper, but needs a `linux/arm64` image and a
   change to the platform in `deploy-aws.yml` (it builds `linux/amd64` only).
 - `worker_use_spot = true`: Spot pricing on the worker's 18.02; the discount varies.
@@ -312,6 +366,14 @@ Levers (same assumptions):
 - **Ingress:** the ALB security group admits only `allowed_cidrs`; the variable has no default and
   `0.0.0.0/0` / `::/0` fail validation. Tasks accept traffic only from the ALB (and the UI to the
   API). RDS and EFS accept traffic only from the task security groups.
+- **Egress:** each task security group may reach the database (5432), EFS (2049) and, for the UI,
+  the API (8000). On 443, `egress_mode = "vpc_endpoints"` and `private_aws_endpoints = true` allow only
+  the interface endpoints and the S3 prefix list, plus `0.0.0.0/0` for the worker alone and only when
+  `llm_provider` is not `offline`. In the default `single_nat` mode without those endpoints every task
+  security group still allows `0.0.0.0/0:443`, because the AWS APIs are public addresses behind the
+  NAT gateway; the NAT route is the same for every task, and only the security group could narrow it.
+  The Kubernetes production overlay is tighter than that default (it limits internet egress to the
+  worker).
 - **Encryption:** RDS, EFS, ECR, Secrets Manager, the seed bucket, log groups and the SNS topic use
   one customer-managed key with rotation. TLS is required to RDS (`rds.force_ssl`), EFS (file
   system policy, plus TLS in the mount) and S3 (bucket policy).
@@ -321,7 +383,7 @@ Levers (same assumptions):
 - **The UI is not published and holds fewer credentials.** `expose_ui` defaults to false, and
   publishing it requires HTTPS and an OIDC login (checked in the variable validation and again as a
   precondition on the listener rule). The UI task gets the producer and analyst tokens and the
-  database password; the reviewer token only with `ui_allow_approve = true`, which also turns on an
+  database password; the replay task gets the producer token and the database password; the reviewer token only with `ui_allow_approve = true`, which also turns on an
   Approve button that anyone past the login can use. The worker gets no role token.
 - **Identity:** one execution role (reads exactly the injected secrets, pulls from this repository,
   writes these log groups), one task role per service with only EFS access scoped to access points,
@@ -363,13 +425,15 @@ dev listener, SSE-S3 on the state bucket); its LOW/MEDIUM findings are the same 
 
 Run from the repository root on macOS (arm64), without AWS credentials, with Terraform 1.17.3,
 TFLint 0.66.0 (aws ruleset 0.50.0), Checkov 3.4.15, Trivy 0.77.0 and actionlint 1.7.12, all from
-Docker images. The latest revision of this directory (generated database password, UI not published,
-EventBridge rule, environment-bound deploy trust) was re-checked with all of them: `make
-tf-validate` (fmt and validate for `bootstrap/` and `envs/dev`), TFLint (no issues), Checkov (429
-passed, 0 failed, 28 skipped), Trivy (no HIGH or CRITICAL findings) and actionlint. The **offline
-plan** below was last run on the revision before it and was **not** re-run, so its resource counts
-are from that earlier state. `terraform` and `tflint` also run in
-`.github/workflows/terraform.yml`; Checkov runs there from a pinned image.
+Docker images. The latest revision of this directory (the replay task, endpoint-scoped task egress,
+the database secret ordered after the instance) was re-checked with all of them: `make tf-validate`
+(fmt and validate for `bootstrap/` and `envs/dev`), TFLint (no issues), Checkov (441 passed, 0
+failed, 28 skipped), Trivy (no HIGH or CRITICAL findings) and actionlint. The **offline plan** below
+was re-run on this revision. **On GitHub:** the Terraform workflow (`terraform.yml`) ran on commit
+`e6a8fba` (the revision before this one) and all 5 of its jobs succeeded: tflint, init and validate
+for `bootstrap/` and for `envs/dev` (with `-lockfile=readonly` on Linux, so the committed lock files
+work there), `terraform fmt` and Checkov. It has not run on the changes in this revision. Checkov
+runs there from a pinned image.
 
 ```bash
 cd deploy/terraform
@@ -387,14 +451,19 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   .github/workflows/terraform.yml .github/workflows/deploy-aws.yml   # clean
 ```
 
-- **Offline plan (earlier revision, not re-run).** `terraform plan` on `envs/dev` with a copy of the configuration, mock access
-  keys, `skip_*` provider flags, a local stand-in for the one STS call and all other AWS endpoints
-  pointed at a closed local port, `availability_zones` set explicitly: 128 resources to add, 0 to
-  change or destroy. Variants also plan: `egress_mode=vpc_endpoints` (131), and an HTTPS certificate
-  with `llm_provider=groq`, Spot worker and alarm e-mail (132). Variable validations reject
-  `allowed_cidrs=["0.0.0.0/0"]`, an empty `allowed_cidrs`, and a non-offline provider without NAT.
-  The plan resolves every module wiring, the five rendered container definitions and all IAM
-  documents. It cannot prove that AWS accepts them. Checkov could not
+- **Offline plan (this revision).** `terraform plan` on `envs/dev` with a copy of the configuration,
+  mock access keys, `skip_*` provider flags, a local stand-in for the one STS call (everything else
+  is planned without contacting AWS) and `availability_zones` set explicitly: 135 resources to add, 0
+  to change or destroy. Variants also plan: `egress_mode=vpc_endpoints` (141), `private_aws_endpoints
+  = true` (144), that with `llm_provider=groq` (146), and an HTTPS certificate with
+  `llm_provider=groq`, Spot worker and alarm e-mail (139). In the rendered plan the default has the
+  `0.0.0.0/0:443` rule on the api, ui and worker security groups, `vpc_endpoints` and
+  `private_aws_endpoints` replace it with the endpoint security group and the S3 prefix list on all
+  three, and with `groq` the worker alone gets `0.0.0.0/0:443` back. `egress_mode=vpc_endpoints` with
+  `llm_provider=groq` is rejected by the variable validation (run on this revision). Not re-run on
+  this revision: the rejections of `allowed_cidrs=["0.0.0.0/0"]` and of an empty `allowed_cidrs`
+  (earlier revision). The plan resolves every module wiring, the six rendered container definitions
+  and all IAM documents. It cannot prove that AWS accepts them. Checkov could not
   parse the plan JSON, so only the source scan above exists.
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
   hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64 (aws 6.75.0, random 3.9.1).
@@ -441,12 +510,19 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   so a host inside the VPC that could impersonate the database address would not be detected.
   `verify-full` needs the RDS CA bundle in the image and a database to test against; neither was
   done.
+- The replay task (step 7) is unobserved: whether `fabguard-replay` finds the model and recordings
+  through the two EFS mounts, reaches the API over Cloud Map from the UI security group and gets its
+  producer token from the injected secret is reasoned from the code and the plan, as is the
+  `--overrides` command. The same applies to the endpoint-scoped egress (`private_aws_endpoints`,
+  `vpc_endpoints`): that the image pull, the secret injection and the log delivery work with only
+  the endpoint and S3 rules, and not through a missing one (for example an endpoint for a service
+  that was not created), has not been observed.
 - `deploy-aws.yml` has never run. It passes actionlint (including shellcheck of its scripts); the
   AWS CLI calls, JMESPath queries, the `gh run list` CI gate and IAM permissions are reasoned, not
   exercised. Its post-deploy check calls only `/livez` and `/readyz` through the load balancer: that
   proves the API is up and reaches the database, not that the worker investigates, that the EFS
-  artifact path reads, or that the role-token boundary holds. The Terraform
-  workflow's Linux job has not run either (the lock files contain the Linux hashes).
+  artifact path reads, or that the role-token boundary holds. The Trivy scan and the run of the
+  built image before the push, and the replay family revision, are part of what has not run.
 - Deploying with every desired count at 0 (step 5) is expected to report a completed rollout so
   the workflow reaches its skip-the-smoke-test branch; not observed.
 

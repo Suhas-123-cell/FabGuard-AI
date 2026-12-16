@@ -3,7 +3,7 @@ output "execution_role_arn" {
 }
 
 output "task_role_arns" {
-  description = "Task role ARNs keyed api, worker, ui and seed."
+  description = "Task role ARNs keyed api, worker, ui, replay and seed."
   value       = { for k, r in aws_iam_role.task : k => r.arn }
 }
 

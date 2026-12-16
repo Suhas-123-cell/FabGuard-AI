@@ -95,6 +95,13 @@ resource "aws_secretsmanager_secret_version" "master" {
     password = ephemeral.random_password.master.result
   })
   secret_string_wo_version = var.password_version
+
+  # The password is one ephemeral value per apply, written to the instance and to this secret only
+  # when password_version changes. Writing the secret after the instance means a first apply that
+  # fails while creating the instance leaves no secret behind, so the retry creates both with the
+  # same new password. The reverse failure (instance created, secret write failed) cannot be
+  # ordered away: bump database_password_version and apply again (README, "Database password").
+  depends_on = [aws_db_instance.this]
 }
 
 # RDS creates these log groups itself when log exports are enabled, with no retention and no KMS key,

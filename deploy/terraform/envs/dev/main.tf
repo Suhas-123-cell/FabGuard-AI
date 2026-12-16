@@ -42,6 +42,7 @@ locals {
     api     = "${local.name}-api"
     worker  = "${local.name}-worker"
     ui      = "${local.name}-ui"
+    replay  = "${local.name}-replay"
     migrate = "${local.name}-migrate"
     seed    = "${local.name}-seed"
   }
@@ -65,6 +66,8 @@ module "network" {
   availability_zones = local.azs
   egress_mode        = var.egress_mode
   kms_key_arn        = module.kms.key_arn
+
+  interface_endpoints_with_nat = var.private_aws_endpoints
 }
 
 module "ecr" {
@@ -165,45 +168,48 @@ module "iam" {
 }
 
 module "ecs" {
-  source                     = "../../modules/ecs"
-  name                       = local.name
-  region                     = var.aws_region
-  vpc_id                     = module.network.vpc_id
-  private_subnet_ids         = module.network.private_subnet_ids
-  cluster_name               = local.cluster_name
-  service_names              = local.service_names
-  task_families              = local.task_families
-  image_repository_url       = module.ecr.repository_url
-  image_tag                  = var.image_tag
-  cpu_architecture           = var.cpu_architecture
-  execution_role_arn         = module.iam.execution_role_arn
-  task_role_arns             = module.iam.task_role_arns
-  log_group_names            = module.observability.log_group_names
-  database_address           = module.database.address
-  database_port              = module.database.port
-  database_name              = module.database.database_name
-  database_username          = module.database.master_username
-  database_master_secret_arn = module.database.master_secret_arn
-  database_security_group_id = module.database.security_group_id
-  role_tokens_secret_arn     = module.secrets.role_tokens_secret_arn
-  llm_api_key_secret_arn     = module.secrets.llm_api_key_secret_arn
-  efs_file_system_id         = module.storage.file_system_id
-  efs_security_group_id      = module.storage.security_group_id
-  efs_runs_access_point_id   = module.storage.runs_access_point_id
-  efs_data_access_point_id   = module.storage.data_access_point_id
-  seed_bucket_name           = module.storage.seed_bucket_name
-  alb_security_group_id      = module.alb.security_group_id
-  api_target_group_arn       = module.alb.api_target_group_arn
-  expose_ui                  = var.expose_ui
-  ui_target_group_arn        = module.alb.ui_target_group_arn
-  ui_allow_approve           = var.ui_allow_approve
-  llm_provider               = var.llm_provider
-  llm_model                  = var.llm_model
-  llm_base_url               = var.llm_base_url
-  enable_services            = var.enable_services
-  api_min_count              = var.api_min_count
-  api_max_count              = var.api_max_count
-  worker_use_spot            = var.worker_use_spot
+  source                      = "../../modules/ecs"
+  name                        = local.name
+  region                      = var.aws_region
+  vpc_id                      = module.network.vpc_id
+  private_subnet_ids          = module.network.private_subnet_ids
+  cluster_name                = local.cluster_name
+  service_names               = local.service_names
+  task_families               = local.task_families
+  image_repository_url        = module.ecr.repository_url
+  image_tag                   = var.image_tag
+  cpu_architecture            = var.cpu_architecture
+  execution_role_arn          = module.iam.execution_role_arn
+  task_role_arns              = module.iam.task_role_arns
+  log_group_names             = module.observability.log_group_names
+  database_address            = module.database.address
+  database_port               = module.database.port
+  database_name               = module.database.database_name
+  database_username           = module.database.master_username
+  database_master_secret_arn  = module.database.master_secret_arn
+  database_security_group_id  = module.database.security_group_id
+  role_tokens_secret_arn      = module.secrets.role_tokens_secret_arn
+  llm_api_key_secret_arn      = module.secrets.llm_api_key_secret_arn
+  efs_file_system_id          = module.storage.file_system_id
+  efs_security_group_id       = module.storage.security_group_id
+  efs_runs_access_point_id    = module.storage.runs_access_point_id
+  efs_data_access_point_id    = module.storage.data_access_point_id
+  seed_bucket_name            = module.storage.seed_bucket_name
+  alb_security_group_id       = module.alb.security_group_id
+  api_target_group_arn        = module.alb.api_target_group_arn
+  expose_ui                   = var.expose_ui
+  ui_target_group_arn         = module.alb.ui_target_group_arn
+  ui_allow_approve            = var.ui_allow_approve
+  aws_endpoints_enabled       = module.network.endpoints_enabled
+  endpoints_security_group_id = module.network.endpoints_security_group_id
+  s3_prefix_list_id           = module.network.s3_prefix_list_id
+  llm_provider                = var.llm_provider
+  llm_model                   = var.llm_model
+  llm_base_url                = var.llm_base_url
+  enable_services             = var.enable_services
+  api_min_count               = var.api_min_count
+  api_max_count               = var.api_max_count
+  worker_use_spot             = var.worker_use_spot
 
   # The services must not start before the load balancer routes to their target groups, the file
   # system has its mount targets, and the roles have their policies. The module only receives IDs

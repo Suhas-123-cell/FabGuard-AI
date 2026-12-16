@@ -58,7 +58,7 @@ variable "service_names" {
 }
 
 variable "task_families" {
-  description = "Task definition family names keyed by api, worker, ui, migrate and seed."
+  description = "Task definition family names keyed by api, worker, ui, replay, migrate and seed."
   type        = map(string)
 }
 

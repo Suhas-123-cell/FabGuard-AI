@@ -3,7 +3,7 @@ data "aws_partition" "current" {}
 data "aws_region" "current" {}
 
 locals {
-  log_groups = toset(["api", "worker", "ui", "migrate", "seed"])
+  log_groups = toset(["api", "worker", "ui", "replay", "migrate", "seed"])
   account_id = data.aws_caller_identity.current.account_id
   partition  = data.aws_partition.current.partition
   region     = data.aws_region.current.region

@@ -1,6 +1,9 @@
 locals {
-  use_nat       = var.egress_mode == "single_nat"
-  use_endpoints = var.egress_mode == "vpc_endpoints"
+  use_nat = var.egress_mode == "single_nat"
+  # Interface endpoints are what lets task security groups drop their 0.0.0.0/0:443 rule: ECR,
+  # CloudWatch Logs and Secrets Manager are then reached inside the VPC. They always exist without
+  # a NAT gateway, and are optional next to one (interface_endpoints_with_nat).
+  use_endpoints = var.egress_mode == "vpc_endpoints" || var.interface_endpoints_with_nat
 
   public_cidrs  = [for i in range(2) : cidrsubnet(var.vpc_cidr, 4, i)]
   private_cidrs = [for i in range(2) : cidrsubnet(var.vpc_cidr, 4, i + 8)]

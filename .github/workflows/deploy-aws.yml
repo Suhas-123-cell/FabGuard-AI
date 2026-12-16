@@ -1,7 +1,7 @@
 name: Deploy to AWS
 
-# Builds the image, pushes it to ECR, runs the migration task, rolls the three ECS services and
-# smoke-tests /readyz through the load balancer. It does nothing unless the repository variable
+# Builds the image, scans it with Trivy and runs it, pushes it to ECR, runs the migration task, rolls
+# the three ECS services and smoke-tests /readyz through the load balancer. It does nothing unless the repository variable
 # AWS_DEPLOY_ROLE_ARN is set (the `github_deploy_role_arn` output of deploy/terraform/envs/dev).
 # The pipeline is written against the infrastructure in deploy/terraform; it has not been run
 # against a real AWS account.
@@ -17,6 +17,13 @@ name: Deploy to AWS
 #      the environment with required reviewers and a deployment branch and tag policy (Settings >
 #      Environments). Without those protection rules the environment is only a name;
 #   2. the first step refuses a commit that is not on main, or on which CI did not succeed.
+#
+# Migrations are forward-only. The migration task runs first and is never undone: the rollback
+# below (and the ECS circuit breaker) restore only the task definitions of the services. During every
+# rollout the previous API and worker also run against the new schema, and after a rollback they keep
+# running against it. Every migration must therefore stay compatible with the image it replaces
+# (expand, then contract: add nullable columns, tables and indexes in one release, and drop or
+# tighten them in a later one, once no running image needs the old shape).
 #
 # Repository variables (Settings > Secrets and variables > Actions > Variables):
 #   AWS_DEPLOY_ROLE_ARN   required   role assumed through GitHub OIDC; no long-lived keys exist
@@ -128,14 +135,18 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: steps.exists.outputs.present == 'false'
 
-      # linux/amd64 only: it matches cpu_architecture = "X86_64", the Terraform default.
-      - name: Build and push
+      # linux/amd64 only: it matches cpu_architecture = "X86_64", the Terraform default. The image is
+      # built into the local daemon first, scanned and run, and only then pushed, so ECR never holds
+      # bytes that were not checked (the Dockerfile's `apt-get upgrade` makes every build differ, so
+      # the image CI scanned is not this one).
+      - name: Build (not pushed yet)
         if: steps.exists.outputs.present == 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          push: true
+          push: false
+          load: true
           tags: ${{ steps.names.outputs.image }}
           provenance: false
           sbom: false
@@ -144,6 +155,25 @@ jobs:
             REVISION=${{ github.sha }}
           cache-from: type=gha,scope=deploy-aws
           cache-to: type=gha,mode=max,scope=deploy-aws
+
+      - name: Trivy scan of the built image (fails on fixable CRITICAL/HIGH)
+        if: steps.exists.outputs.present == 'false'
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: |
+          mkdir -p runs
+          docker save "$IMAGE" -o runs/image.tar
+          make scan SCAN_TAR=runs/image.tar
+
+      - name: Run the built image, then push it
+        if: steps.exists.outputs.present == 'false'
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: |
+          docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint python "$IMAGE" -c \
+            "import fabguard, fabguard.api, fabguard.worker, fabguard.initialize; print('image imports ok')"
+          docker push "$IMAGE"
 
       - name: Define helpers
         run: |
@@ -209,6 +239,17 @@ jobs:
             exit 1
           fi
           echo "Migration finished with exit code 0"
+
+      # The replay task is the one-off producer (`fabguard-replay --submit`, see the Terraform README).
+      # It is not a service, so nothing rolls it. Registering a revision here keeps the family's
+      # latest revision on the image that was just migrated and rolled out.
+      - name: Register the replay task definition with the new image
+        env:
+          PREFIX: ${{ steps.names.outputs.prefix }}
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          echo "Replay task definition: $(register_revision "$PREFIX-replay" "$IMAGE")"
 
       - name: Roll out api, worker and ui
         id: rollout

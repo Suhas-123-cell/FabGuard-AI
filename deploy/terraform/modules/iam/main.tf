@@ -156,7 +156,7 @@ data "aws_iam_policy_document" "seed" {
 }
 
 resource "aws_iam_role" "task" {
-  for_each           = toset(["api", "worker", "ui", "seed"])
+  for_each           = toset(["api", "worker", "ui", "replay", "seed"])
   name               = "${var.name}-task-${each.key}"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
@@ -176,6 +176,14 @@ resource "aws_iam_role_policy" "worker" {
 resource "aws_iam_role_policy" "ui" {
   name   = "efs-runs-write-data-read"
   role   = aws_iam_role.task["ui"].id
+  policy = data.aws_iam_policy_document.efs_ui.json
+}
+
+# The replay task does what the UI's Replay view does: it writes artifacts and reads the model and
+# the recordings, so it gets the same two mounts.
+resource "aws_iam_role_policy" "replay" {
+  name   = "efs-runs-write-data-read"
+  role   = aws_iam_role.task["replay"].id
   policy = data.aws_iam_policy_document.efs_ui.json
 }
 
@@ -258,7 +266,7 @@ data "aws_iam_policy_document" "github_deploy" {
   }
 
   statement {
-    sid       = "RunMigrationAndSeedTasks"
+    sid       = "RunMigrationTask"
     actions   = ["ecs:RunTask"]
     resources = ["${local.ecs_arn_prefix}:task-definition/${var.task_families["migrate"]}:*"]
     condition {

@@ -36,7 +36,17 @@ locals {
   )
   llm_secret = local.uses_llm_key ? [{ name = "FABGUARD_LLM_API_KEY", valueFrom = var.llm_api_key_secret_arn }] : []
 
-  # One table drives all five task definitions so every container gets the same hardening.
+  # Which task security groups keep 0.0.0.0/0:443. With the interface endpoints in place the AWS
+  # APIs are reached through them (and S3 through its gateway prefix list), so only a worker that
+  # calls an LLM provider needs the internet. Without endpoints the AWS APIs are public addresses
+  # behind the NAT gateway, which a security group cannot name, so every task needs the rule.
+  internet_https_tasks = (
+    var.aws_endpoints_enabled
+    ? (var.llm_provider != "offline" ? ["worker"] : [])
+    : keys(aws_security_group.task)
+  )
+
+  # One table drives all six task definitions so every container gets the same hardening.
   task_specs = {
     api = {
       cpu     = var.api_cpu
@@ -76,6 +86,27 @@ locals {
         data = { path = "/app/data", read_only = true }
       }
       role = var.task_role_arns["ui"]
+    }
+    # One-off producer: `fabguard-replay <recording> --submit` writes the evidence artifact onto EFS,
+    # registers it in the database and posts the event to the API. It is what the UI's Replay view
+    # does, and the only thing in the deployed image that can create an incident, so the stack has
+    # no way to receive work without it (or the published UI). Run it with `aws ecs run-task` and a
+    # command override (README, step 7); it runs in the UI security group, which already reaches the
+    # database, EFS and the API.
+    replay = {
+      cpu     = var.ui_cpu
+      memory  = var.ui_memory
+      image   = local.image
+      command = ["fabguard-replay", "--help"]
+      port    = null
+      probe   = null
+      env     = local.common_env
+      secrets = concat(local.db_secret, [local.token_secret_producer])
+      mounts = {
+        runs = { path = "/app/runs", read_only = false }
+        data = { path = "/app/data", read_only = true }
+      }
+      role = var.task_role_arns["replay"]
     }
     migrate = {
       cpu     = 256
@@ -224,8 +255,10 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_ui" {
   ip_protocol                  = "tcp"
 }
 
-# Outbound from tasks: database, EFS and HTTPS (AWS APIs, image pulls, and with single_nat the LLM
-# provider). In vpc_endpoints mode there is no route to the internet, so 443 reaches only endpoints.
+# Outbound from tasks: database, EFS and HTTPS (AWS APIs and image pulls, and for the worker the LLM
+# provider). With the interface endpoints 443 reaches only the endpoints and S3, plus the internet
+# for a worker that uses an LLM provider; without them every task needs 0.0.0.0/0:443 for the AWS
+# APIs behind the NAT gateway (see local.internet_https_tasks).
 resource "aws_vpc_security_group_egress_rule" "task_to_db" {
   for_each                     = aws_security_group.task
   security_group_id            = each.value.id
@@ -247,10 +280,30 @@ resource "aws_vpc_security_group_egress_rule" "task_to_efs" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "task_https" {
-  for_each          = aws_security_group.task
-  security_group_id = each.value.id
-  description       = "HTTPS"
+  for_each          = toset(local.internet_https_tasks)
+  security_group_id = aws_security_group.task[each.key].id
+  description       = "HTTPS to the internet (AWS APIs behind the NAT gateway, or the LLM provider)"
   cidr_ipv4         = "0.0.0.0/0"
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "task_to_endpoints" {
+  for_each                     = var.aws_endpoints_enabled ? aws_security_group.task : {}
+  security_group_id            = each.value.id
+  description                  = "HTTPS to the ECR, CloudWatch Logs and Secrets Manager interface endpoints"
+  referenced_security_group_id = var.endpoints_security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "task_to_s3" {
+  for_each          = var.aws_endpoints_enabled ? aws_security_group.task : {}
+  security_group_id = each.value.id
+  description       = "HTTPS to S3 through the gateway endpoint (ECR image layers, the seed bucket)"
+  prefix_list_id    = var.s3_prefix_list_id
   from_port         = 443
   to_port           = 443
   ip_protocol       = "tcp"

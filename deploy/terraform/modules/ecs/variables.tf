@@ -25,7 +25,7 @@ variable "service_names" {
 }
 
 variable "task_families" {
-  description = "Task definition families keyed by api, worker, ui, migrate and seed."
+  description = "Task definition families keyed by api, worker, ui, replay, migrate and seed."
   type        = map(string)
 }
 
@@ -73,12 +73,12 @@ variable "execution_role_arn" {
 }
 
 variable "task_role_arns" {
-  description = "Task role ARNs keyed api, worker, ui and seed."
+  description = "Task role ARNs keyed api, worker, ui, replay and seed."
   type        = map(string)
 }
 
 variable "log_group_names" {
-  description = "CloudWatch log group names keyed api, worker, ui, migrate and seed."
+  description = "CloudWatch log group names keyed api, worker, ui, replay, migrate and seed."
   type        = map(string)
 }
 
@@ -264,4 +264,24 @@ variable "ui_memory" {
 variable "ui_count" {
   type    = number
   default = 1
+}
+
+# --- Egress ----------------------------------------------------------------------------------------
+
+variable "aws_endpoints_enabled" {
+  description = "True when the network module created the interface endpoints (ECR, Logs, Secrets Manager). Then task security groups reach AWS through them instead of 0.0.0.0/0:443."
+  type        = bool
+  default     = false
+}
+
+variable "endpoints_security_group_id" {
+  description = "Security group of the interface endpoints. Required when aws_endpoints_enabled."
+  type        = string
+  default     = null
+}
+
+variable "s3_prefix_list_id" {
+  description = "Prefix list of the S3 gateway endpoint. Required when aws_endpoints_enabled."
+  type        = string
+  default     = null
 }

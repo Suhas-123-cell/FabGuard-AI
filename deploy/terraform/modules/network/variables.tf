@@ -47,6 +47,19 @@ variable "egress_mode" {
   }
 }
 
+variable "interface_endpoints_with_nat" {
+  description = <<-EOT
+    Also create the four interface endpoints (ECR api and dkr, CloudWatch Logs, Secrets Manager) when
+    egress_mode is single_nat, about $58/month more. With them, the ECS task security groups reach
+    the AWS APIs through the endpoints and the S3 gateway endpoint only, and just the worker (and only
+    with a non-offline LLM provider) keeps a 0.0.0.0/0:443 rule. Without them the AWS APIs are reached
+    through the NAT gateway at public addresses, which a security group cannot name, so every task
+    needs 0.0.0.0/0:443. Ignored when egress_mode is vpc_endpoints, which always creates them.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "kms_key_arn" {
   description = "Key used to encrypt the VPC flow log group."
   type        = string

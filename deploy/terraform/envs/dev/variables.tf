@@ -25,6 +25,12 @@ variable "egress_mode" {
   default     = "single_nat"
 }
 
+variable "private_aws_endpoints" {
+  description = "Also create the ECR, CloudWatch Logs and Secrets Manager interface endpoints next to the NAT gateway (about $58/month more) so that only the worker, and only with a non-offline llm_provider, may reach the internet on 443. Without it every task security group allows 0.0.0.0/0:443 because the AWS APIs sit behind the NAT. Ignored with egress_mode = vpc_endpoints, which always has the endpoints."
+  type        = bool
+  default     = false
+}
+
 variable "allowed_cidrs" {
   description = "CIDRs allowed to reach the load balancer. No default; 0.0.0.0/0 is rejected."
   type        = list(string)

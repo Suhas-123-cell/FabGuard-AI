@@ -51,6 +51,17 @@ output "alarm_topic_arn" {
   value = module.observability.alarm_topic_arn
 }
 
+output "replay_task_network_configuration" {
+  description = "Network configuration for aws ecs run-task of the replay task: the UI security group, which reaches the database, EFS and the API."
+  value = jsonencode({
+    awsvpcConfiguration = {
+      subnets        = module.ecs.private_subnet_ids
+      securityGroups = [module.ecs.security_group_ids["ui"]]
+      assignPublicIp = "DISABLED"
+    }
+  })
+}
+
 output "run_task_network_configuration" {
   description = "Network configuration for aws ecs run-task (migrate and seed tasks); same as the worker service."
   value = jsonencode({
