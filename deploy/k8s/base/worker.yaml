@@ -1,0 +1,124 @@
+# Synchronous investigation worker: polls PostgreSQL for pending events, runs the bounded LangGraph
+# investigation and writes the report. It claims work with FOR UPDATE SKIP LOCKED and a lease, so a
+# second replica is safe in principle, but this has not been load-tested: one replica by default.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fabguard-worker
+  labels:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 1
+  # Recreate: never run the old and new worker side by side during a rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fabguard
+        app.kubernetes.io/component: worker
+      annotations:
+        kubectl.kubernetes.io/default-container: worker
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: fabguard
+      automountServiceAccountToken: false
+      # On SIGTERM the worker stops claiming work and lets the investigation in flight finish for up
+      # to FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS (20), then releases the delivery at the next
+      # graph-node boundary, which can take up to FABGUARD_LLM_TIMEOUT_SECONDS (25) more. The pod's
+      # grace period must exceed their sum or the kubelet SIGKILLs a run that was about to be
+      # released cleanly (it would still be re-claimed after its lease expires).
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-schema
+          image: ghcr.io/suhas-123-cell/fabguard-ai
+          command: ["python", "/opt/wait/wait_for_db.py", "--schema"]
+          env:
+            - name: FABGUARD_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_DATABASE_URL}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: wait, mountPath: /opt/wait, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: worker
+          image: ghcr.io/suhas-123-cell/fabguard-ai
+          command: ["fabguard-worker"]
+          ports:
+            - name: metrics
+              containerPort: 9100
+          envFrom:
+            - configMapRef:
+                name: fabguard-config
+          # The worker gets only what it uses: no role tokens.
+          env:
+            - name: FABGUARD_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_DATABASE_URL}
+            - name: FABGUARD_CHECKPOINT_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_CHECKPOINT_DATABASE_URL}
+            - name: FABGUARD_LLM_API_KEY
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_LLM_API_KEY, optional: true}
+          # The worker has no request port. It serves /metrics and /livez on 9100 from a thread in
+          # the same process. /livez returns 503 when the poll loop has not completed a poll or a
+          # graph-node boundary within its heartbeat window (180s with the defaults), so a wedged
+          # loop gets the pod restarted. Readiness stays on /metrics: the worker takes no traffic.
+          startupProbe:
+            httpGet: {path: /livez, port: metrics}
+            periodSeconds: 3
+            failureThreshold: 40
+          livenessProbe:
+            httpGet: {path: /livez, port: metrics}
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /metrics, port: metrics}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            # Read-only: the worker reads evidence artifacts, it never writes them.
+            - {name: artifacts, mountPath: /var/lib/fabguard/artifacts, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: wait
+          configMap:
+            name: fabguard-wait
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: fabguard-artifacts

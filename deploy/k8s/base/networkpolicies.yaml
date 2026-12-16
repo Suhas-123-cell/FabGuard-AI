@@ -1,0 +1,131 @@
+# Default deny in both directions, then only the flows that exist (checked against the code):
+#   ui -> api:8000          the UI calls the REST API
+#   ui, api, worker, init -> postgres:5432
+#   prometheus (namespace `monitoring`) -> api:8000, worker:9100
+#   every pod -> cluster DNS
+# Enforcement needs a CNI that implements NetworkPolicy; on one that does not these objects are
+# accepted and silently do nothing. Kubelet probes and `kubectl port-forward` are not filtered.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: postgres
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: api}}
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: worker}}
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: ui}}
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: migrate}}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: api
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: ui}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      ports:
+        - {protocol: TCP, port: 8000}
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: postgres}}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: worker
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      ports:
+        - {protocol: TCP, port: 9100}
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: postgres}}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ui
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: ui
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: api}}
+      ports:
+        - {protocol: TCP, port: 8000}
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: postgres}}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: migrate
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: migrate
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: fabguard, app.kubernetes.io/component: postgres}}
+      ports:
+        - {protocol: TCP, port: 5432}

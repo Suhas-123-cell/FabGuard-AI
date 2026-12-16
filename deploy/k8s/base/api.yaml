@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fabguard-api
+  labels:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: api
+spec:
+  selector:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fabguard-api
+  labels:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: api
+spec:
+  # No `replicas`: the HorizontalPodAutoscaler below owns the count (minReplicas is the floor).
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fabguard
+        app.kubernetes.io/component: api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: fabguard
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: fabguard
+              app.kubernetes.io/component: api
+      containers:
+        - name: api
+          image: ghcr.io/suhas-123-cell/fabguard-ai
+          command: ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: fabguard-config
+          env:
+            - name: FABGUARD_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_DATABASE_URL}
+            - name: FABGUARD_PRODUCER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_PRODUCER_TOKEN}
+            - name: FABGUARD_ANALYST_TOKEN
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_ANALYST_TOKEN}
+            - name: FABGUARD_REVIEWER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: fabguard-runtime, key: FABGUARD_REVIEWER_TOKEN}
+          # /livez never touches the database, so a Postgres outage does not restart healthy pods.
+          # /readyz does, so a pod that cannot reach the database is taken out of the Service.
+          startupProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            # Read-only: the API only resolves and hashes artifacts, it never writes them.
+            - {name: artifacts, mountPath: /var/lib/fabguard/artifacts, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: fabguard-artifacts
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fabguard-api
+  labels:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: api
+spec:
+  # maxUnavailable rather than minAvailable: a single-replica overlay can still be drained.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: api
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fabguard-api
+  labels:
+    app.kubernetes.io/name: fabguard
+    app.kubernetes.io/component: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fabguard-api
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

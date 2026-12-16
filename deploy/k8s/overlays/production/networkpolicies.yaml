@@ -1,0 +1,55 @@
+# Additions to the base policies (NetworkPolicies are additive). The base rules that select the
+# in-cluster Postgres pods become inert once it is deleted; these replace them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: managed-database-egress
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: In, values: [api, worker, ui, migrate]}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/20   # REPLACE: the database subnet CIDR (a Terraform output)
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-llm-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: worker
+  policyTypes: ["Egress"]
+  egress:
+    # HTTPS to the public internet only: private ranges (including the VPC) and the instance
+    # metadata endpoint are excluded.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.169.254/32]
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-from-ingress-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fabguard
+      app.kubernetes.io/component: api
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - {protocol: TCP, port: 8000}

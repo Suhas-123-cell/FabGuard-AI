@@ -1,0 +1,25 @@
+# Publishes only the API's /v1 routes. /metrics, /readyz and the UI stay cluster-internal. Assumes
+# an NGINX ingress controller in namespace `ingress-nginx` and cert-manager with a ClusterIssuer
+# called `letsencrypt`; both are cluster add-ons this repository does not install.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: fabguard-api
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [fabguard.example.com]   # REPLACE
+      secretName: fabguard-api-tls
+  rules:
+    - host: fabguard.example.com      # REPLACE
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: fabguard-api
+                port:
+                  name: http

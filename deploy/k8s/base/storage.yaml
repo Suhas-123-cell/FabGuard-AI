@@ -1,0 +1,38 @@
+# Which process touches which volume (verified by reading replay.py, storage.py, worker.py, api.py):
+#   artifacts  UI replay writes evidence JSON and registers it; API (on event ingest) and worker
+#              (when investigating) read it and re-verify its sha256. API and worker mount it read-only.
+#   model      only the UI replay loads model.joblib; neither the API nor the worker does.
+#   recordings only the UI replay reads the raw UORED CSVs named in the manifest (data/ is 1.8 GB and
+#              is not in the image).
+# ReadWriteOnce is what a kind or single-node cluster can provide. On a multi-node cluster the three
+# pods that share `artifacts` may land on different nodes, which needs ReadWriteMany (the production
+# overlay switches it) or an object store, which this code does not support yet (artifacts are files).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fabguard-artifacts
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fabguard-model
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fabguard-recordings
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 4Gi

@@ -1,0 +1,114 @@
+name: Kubernetes
+
+# Validates the kustomize manifests and proves they run: the image built from this commit is loaded
+# into a throwaway kind cluster, the local overlay is applied, and the API is probed over a
+# port-forward. Runs only when something that can change the outcome changes.
+on:
+  pull_request:
+    paths: &paths
+      - "deploy/k8s/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "src/**"
+      - "app.py"
+      - "migrations/**"
+      - "references/**"
+      - "manifests/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/k8s.yml"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLUSTER: fabguard-k8s
+  NAMESPACE: fabguard
+  IMAGE: fabguard-ai:kind
+
+jobs:
+  validate:
+    name: Render and validate manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # kubectl is preinstalled on GitHub-hosted runners; kubeconform runs from a digest-pinned image.
+      - name: kustomize build and kubeconform (base, local, production)
+        run: deploy/k8s/hack/validate.sh
+
+  kind:
+    name: Deploy to kind and probe
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Build the image from this commit
+        run: docker build --tag "$IMAGE" .
+
+      # helm/kind-action v1.15.2. Node image and kubectl are pinned to the same Kubernetes minor
+      # (1.34) that deploy/k8s/hack/validate.sh validates against.
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376
+        with:
+          version: v0.33.0
+          kubectl_version: v1.34.1
+          node_image: kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+          cluster_name: ${{ env.CLUSTER }}
+          wait: 120s
+
+      - name: Load the image into the cluster
+        run: kind load docker-image "$IMAGE" --name "$CLUSTER"
+
+      - name: Apply the local overlay
+        run: kubectl apply -k deploy/k8s/overlays/local
+
+      - name: Wait for migrations and rollouts
+        run: |
+          kubectl -n "$NAMESPACE" wait --for=condition=complete job/fabguard-init --timeout=300s
+          kubectl -n "$NAMESPACE" rollout status statefulset/fabguard-postgres --timeout=300s
+          kubectl -n "$NAMESPACE" rollout status deployment/fabguard-api --timeout=300s
+          kubectl -n "$NAMESPACE" rollout status deployment/fabguard-worker --timeout=300s
+          kubectl -n "$NAMESPACE" rollout status deployment/fabguard-ui --timeout=300s
+
+      - name: Probe the API and the worker through the cluster
+        run: |
+          kubectl -n "$NAMESPACE" port-forward --address 127.0.0.1 svc/fabguard-api 18000:8000 &
+          forward=$!
+          trap 'kill "$forward"' EXIT
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:18000/livez >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18000/livez
+          echo
+          curl -fsS http://127.0.0.1:18000/readyz
+          echo
+          curl -fsS http://127.0.0.1:18000/metrics | grep -q '^fabguard_http_requests_total'
+          echo "api metrics: ok"
+          # The worker serves /metrics on 9100 inside its pod; fetch it from there.
+          kubectl -n "$NAMESPACE" exec deploy/fabguard-worker -c worker -- python -c \
+            "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:9100/metrics').read().decode(); assert 'fabguard_deliveries_pending' in body; print('worker metrics: ok')"
+
+      - name: Dump cluster state on failure
+        if: failure()
+        run: |
+          kubectl get nodes,pods,pvc,job,events -A -o wide || true
+          kubectl -n "$NAMESPACE" describe pods || true
+          for workload in job/fabguard-init deployment/fabguard-api deployment/fabguard-worker deployment/fabguard-ui statefulset/fabguard-postgres; do
+            echo "::group::logs $workload"
+            kubectl -n "$NAMESPACE" logs "$workload" --all-containers --tail=200 || true
+            echo "::endgroup::"
+          done

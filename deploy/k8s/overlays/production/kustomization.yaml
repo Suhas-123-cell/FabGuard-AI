@@ -1,0 +1,70 @@
+# Production SKETCH. It changes only what really differs from the base, and it has not been applied
+# to a real cluster (see deploy/k8s/README.md for what was and was not verified):
+#   - image: a release tag pushed by CI instead of a locally loaded image
+#   - database: managed PostgreSQL (RDS / Aurora), so the in-cluster StatefulSet goes away
+#   - secrets: `fabguard-runtime` is created out of band; the example Secret is removed
+#   - storage: ReadWriteMany for the shared evidence directory (EFS), because pods span nodes
+#   - LLM: a hosted provider, whose egress and API key the base does not have
+#   - ingress: the API (not the unauthenticated UI) is published
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - ingress.yaml
+  - networkpolicies.yaml
+
+images:
+  - name: ghcr.io/suhas-123-cell/fabguard-ai
+    # REPLACE: CI sets this to the tag (or, better, the @sha256 digest) it just pushed:
+    #   kustomize edit set image ghcr.io/suhas-123-cell/fabguard-ai=ghcr.io/suhas-123-cell/fabguard-ai:<tag>
+    newTag: REPLACE_WITH_RELEASE_TAG
+
+configMapGenerator:
+  - name: fabguard-config
+    behavior: merge
+    literals:
+      - FABGUARD_LLM_PROVIDER=groq
+      - FABGUARD_LLM_MODEL=openai/gpt-oss-20b
+      - FABGUARD_LLM_BASE_URL=https://api.groq.com/openai/v1
+
+patches:
+  # Managed database: no in-cluster Postgres, and no Secret generated from the example file.
+  - target: {kind: StatefulSet, name: fabguard-postgres}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: fabguard-postgres
+  - target: {kind: Service, name: fabguard-postgres}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: fabguard-postgres
+  - target: {kind: NetworkPolicy, name: postgres-ingress}
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: postgres-ingress
+  - target: {kind: Secret, name: fabguard-runtime}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: fabguard-runtime
+  # Shared volumes on a ReadWriteMany class. REPLACE the class name with the one your cluster has
+  # (for example an EFS access-point class from the AWS EFS CSI driver).
+  - target: {kind: PersistentVolumeClaim}
+    patch: |-
+      - op: replace
+        path: /spec/accessModes
+        value: ["ReadWriteMany"]
+      - op: add
+        path: /spec/storageClassName
+        value: efs-sc

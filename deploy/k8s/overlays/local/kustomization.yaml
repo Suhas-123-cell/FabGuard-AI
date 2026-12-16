@@ -1,0 +1,29 @@
+# kind / laptop overlay: image built from the working tree, one API replica, example secrets.
+#   docker build -t fabguard-ai:kind .  &&  kind load docker-image fabguard-ai:kind --name fabguard-k8s
+#   kubectl apply -k deploy/k8s/overlays/local
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+# A non-`latest` tag makes the kubelet default to IfNotPresent, so the image loaded with
+# `kind load` is used and nothing is pulled from ghcr.io.
+images:
+  - name: ghcr.io/suhas-123-cell/fabguard-ai
+    newName: fabguard-ai
+    newTag: kind
+
+patches:
+  # A single-node cluster has nothing to scale onto; keep the HPA object but let it start at one.
+  # It reads CPU from metrics-server, which kind does not ship.
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: fabguard-api
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 2
