@@ -46,9 +46,13 @@ variable "image_tag" {
 }
 
 variable "seed_image" {
-  description = "Image for the one-off seed task. It only needs the AWS CLI."
+  description = <<-EOT
+    Image for the one-off seed task. It only needs the AWS CLI. Pinned by digest (the multi-arch
+    index of 2.44.1). It is pulled from public ECR, so it needs internet egress: with
+    egress_mode = "vpc_endpoints" mirror it into your own ECR repository and set this to that URL.
+  EOT
   type        = string
-  default     = "public.ecr.aws/aws-cli/aws-cli:2.44.1"
+  default     = "public.ecr.aws/aws-cli/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959"
 }
 
 variable "cpu_architecture" {
@@ -95,7 +99,8 @@ variable "database_username" {
 }
 
 variable "database_master_secret_arn" {
-  type = string
+  description = "Secrets Manager secret holding the master credentials as JSON; PGPASSWORD is injected from its password key."
+  type        = string
 }
 
 variable "database_security_group_id" {
@@ -140,8 +145,26 @@ variable "api_target_group_arn" {
   type = string
 }
 
+variable "expose_ui" {
+  description = "The UI is published behind the load balancer (alb expose_ui). When false the UI service runs no tasks and has no target group."
+  type        = bool
+  default     = false
+}
+
 variable "ui_target_group_arn" {
-  type = string
+  description = "Null unless expose_ui is true."
+  type        = string
+  default     = null
+}
+
+variable "ui_allow_approve" {
+  description = <<-EOT
+    Give the UI the reviewer token and FABGUARD_UI_ALLOW_APPROVE=true, which turns on its Approve
+    button. The UI has no login, so anyone who can reach it can then approve tickets. Leave false and
+    approve through the API.
+  EOT
+  type        = bool
+  default     = false
 }
 
 # --- Runtime configuration -----------------------------------------------------------------------

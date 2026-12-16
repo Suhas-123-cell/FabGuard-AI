@@ -43,6 +43,31 @@ variable "certificate_arn" {
   default     = null
 }
 
+variable "expose_ui" {
+  description = <<-EOT
+    Publish the Streamlit operator UI behind the load balancer. It has no authentication of its own,
+    so this needs certificate_arn and ui_oidc (an OIDC login in front of it). Default false: the
+    load balancer then routes only /v1/*, /livez, /readyz and /health to the API and answers 404 for
+    everything else.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "ui_oidc" {
+  description = "OIDC identity provider settings for the authenticate-oidc action in front of the UI. Required when expose_ui is true."
+  type = object({
+    issuer                 = string
+    authorization_endpoint = string
+    token_endpoint         = string
+    user_info_endpoint     = string
+    client_id              = string
+    client_secret          = string
+  })
+  default   = null
+  sensitive = true
+}
+
 variable "enable_deletion_protection" {
   type    = bool
   default = true

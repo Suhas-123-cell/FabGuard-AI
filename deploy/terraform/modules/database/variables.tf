@@ -12,7 +12,7 @@ variable "subnet_ids" {
 }
 
 variable "kms_key_arn" {
-  description = "Encrypts storage, Performance Insights and the managed master secret."
+  description = "Encrypts storage, Performance Insights, the master secret and the RDS log groups."
   type        = string
 }
 
@@ -65,6 +65,44 @@ variable "deletion_protection" {
 
 variable "skip_final_snapshot" {
   description = "Skip the final snapshot on destroy. Leave false for anything you care about."
+  type        = bool
+  default     = false
+}
+
+variable "master_secret_name" {
+  description = "Secrets Manager name for the master credentials, for example fabguard/dev/database-master."
+  type        = string
+}
+
+variable "password_version" {
+  description = <<-EOT
+    Bump this number to generate a new master password: it is written to the instance and to the
+    secret in the same apply. Running tasks keep the old password until they are redeployed, so
+    redeploy the services right after (see deploy/terraform/README.md).
+  EOT
+  type        = number
+  default     = 1
+}
+
+variable "secret_recovery_window_in_days" {
+  description = "Days a deleted master secret stays recoverable. 0 deletes immediately (dev teardown and recreate)."
+  type        = number
+  default     = 7
+}
+
+variable "log_retention_days" {
+  description = "Retention of the RDS postgresql and upgrade log groups."
+  type        = number
+  default     = 30
+}
+
+variable "performance_insights_enabled" {
+  description = <<-EOT
+    Performance Insights with 7-day retention. Off by default: support depends on the engine version
+    and the instance class, it was not confirmed for the default db.t4g.micro, and an unsupported
+    combination fails the whole apply at the slowest resource. Check the RDS documentation for your
+    engine version and instance class before turning it on.
+  EOT
   type        = bool
   default     = false
 }

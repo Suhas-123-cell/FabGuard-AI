@@ -23,11 +23,13 @@ output "api_target_group_arn_suffix" {
 }
 
 output "ui_target_group_arn" {
-  value = aws_lb_target_group.ui.arn
+  description = "Null unless expose_ui is true."
+  value       = one(aws_lb_target_group.ui[*].arn)
 }
 
 output "ui_target_group_arn_suffix" {
-  value = aws_lb_target_group.ui.arn_suffix
+  description = "Null unless expose_ui is true."
+  value       = one(aws_lb_target_group.ui[*].arn_suffix)
 }
 
 output "https_enabled" {

@@ -205,15 +205,16 @@ data "aws_iam_policy_document" "github_assume" {
       variable = "token.actions.githubusercontent.com:aud"
       values   = ["sts.amazonaws.com"]
     }
-    # Only this repository, and only from main or a release tag. Pull requests and other branches
-    # cannot assume the role.
+    # Only jobs of this repository that run in the GitHub Environment named below can assume the
+    # role. A branch or tag subject (ref:refs/heads/main, ref:refs/tags/v*) is deliberately not
+    # trusted: anyone who can push a tag could then run a modified workflow and deploy. A job only
+    # gets the environment subject after the environment's own protection rules pass (required
+    # reviewers, and a deployment branch and tag policy), which are configured in GitHub; see the
+    # README. Without those rules the environment is a name, not a gate.
     condition {
-      test     = "StringLike"
+      test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values = [
-        "repo:${var.github_repository}:ref:refs/heads/main",
-        "repo:${var.github_repository}:ref:refs/tags/${var.github_deploy_tag_pattern}",
-      ]
+      values   = ["repo:${var.github_repository}:environment:${var.github_environment}"]
     }
   }
 }

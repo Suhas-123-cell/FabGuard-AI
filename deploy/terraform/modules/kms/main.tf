@@ -39,6 +39,22 @@ data "aws_iam_policy_document" "key" {
     }
   }
 
+  # EventBridge publishes the "ECS task stopped" notifications to the same encrypted topic.
+  statement {
+    sid       = "EventBridgePublishToEncryptedTopic"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey*"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+
   statement {
     sid       = "CloudWatchAlarmsPublishToEncryptedTopic"
     actions   = ["kms:Decrypt", "kms:GenerateDataKey*"]

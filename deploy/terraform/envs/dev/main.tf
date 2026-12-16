@@ -85,6 +85,12 @@ module "database" {
   multi_az             = var.db_multi_az
   deletion_protection  = var.deletion_protection
   skip_final_snapshot  = var.skip_final_snapshot
+
+  master_secret_name             = "fabguard/${var.environment}/database-master"
+  password_version               = var.database_password_version
+  secret_recovery_window_in_days = var.destroy_data_on_teardown ? 0 : 7
+  log_retention_days             = var.log_retention_days
+  performance_insights_enabled   = var.db_performance_insights
 }
 
 module "secrets" {
@@ -116,6 +122,7 @@ module "observability" {
   service_names               = local.service_names
   alb_arn_suffix              = module.alb.arn_suffix
   api_target_group_arn_suffix = module.alb.api_target_group_arn_suffix
+  ui_exposed                  = var.expose_ui
   ui_target_group_arn_suffix  = module.alb.ui_target_group_arn_suffix
   db_instance_identifier      = module.database.identifier
   db_allocated_storage_gb     = var.db_allocated_storage_gb
@@ -129,6 +136,8 @@ module "alb" {
   allowed_cidrs              = var.allowed_cidrs
   certificate_arn            = var.certificate_arn
   enable_deletion_protection = var.deletion_protection
+  expose_ui                  = var.expose_ui
+  ui_oidc                    = var.ui_oidc
 }
 
 module "iam" {
@@ -150,6 +159,7 @@ module "iam" {
   task_families                     = local.task_families
   alb_security_group_arn            = module.alb.security_group_arn
   github_repository                 = var.github_repository
+  github_environment                = var.environment
   create_github_oidc_provider       = var.create_github_oidc_provider
   existing_github_oidc_provider_arn = var.existing_github_oidc_provider_arn
 }
@@ -184,7 +194,9 @@ module "ecs" {
   seed_bucket_name           = module.storage.seed_bucket_name
   alb_security_group_id      = module.alb.security_group_id
   api_target_group_arn       = module.alb.api_target_group_arn
+  expose_ui                  = var.expose_ui
   ui_target_group_arn        = module.alb.ui_target_group_arn
+  ui_allow_approve           = var.ui_allow_approve
   llm_provider               = var.llm_provider
   llm_model                  = var.llm_model
   llm_base_url               = var.llm_base_url
@@ -192,4 +204,9 @@ module "ecs" {
   api_min_count              = var.api_min_count
   api_max_count              = var.api_max_count
   worker_use_spot            = var.worker_use_spot
+
+  # The services must not start before the load balancer routes to their target groups, the file
+  # system has its mount targets, and the roles have their policies. The module only receives IDs
+  # and ARNs, which does not make Terraform wait for those resources, so say it explicitly.
+  depends_on = [module.alb, module.storage, module.iam]
 }

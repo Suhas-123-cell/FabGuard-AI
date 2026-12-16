@@ -43,7 +43,8 @@ output "llm_api_key_secret_arn" {
 }
 
 output "database_master_secret_arn" {
-  value = module.database.master_secret_arn
+  description = "Secrets Manager secret holding the master {username, password} as JSON. It does not rotate by itself."
+  value       = module.database.master_secret_arn
 }
 
 output "alarm_topic_arn" {

@@ -19,6 +19,22 @@ egress_mode = "single_nat" # or "vpc_endpoints" (no internet egress, costs more 
 
 # alarm_email = "you@example.com"
 
+# The Streamlit UI has no login, so it is NOT published by default: the load balancer routes only the
+# API, and the UI service runs no tasks. Publishing it needs HTTPS (certificate_arn above) and an OIDC
+# identity provider in front of it:
+# expose_ui = true
+# ui_oidc = {
+#   issuer                 = "https://login.example.com/"
+#   authorization_endpoint = "https://login.example.com/authorize"
+#   token_endpoint         = "https://login.example.com/oauth/token"
+#   user_info_endpoint     = "https://login.example.com/userinfo"
+#   client_id              = "..."
+#   client_secret          = "..." # ends up in the Terraform state; pass it with TF_VAR_ui_oidc instead of this file
+# }
+
+# Performance Insights is off because support for the default db.t4g.micro was not confirmed.
+# db_performance_insights = true
+
 # First apply: create everything with zero tasks, seed EFS, run the migration, then flip to true
 # and set image_tag to the tag the deploy workflow pushed. See deploy/terraform/README.md.
 enable_services = false

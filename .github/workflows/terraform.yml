@@ -28,8 +28,29 @@ env:
   CHECKOV_IMAGE: bridgecrew/checkov@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc
 
 jobs:
+  # `terraform fmt -recursive` only descends below its working directory, so run it once from the
+  # root: the matrix jobs below start in bootstrap/ and envs/dev and would never see modules/.
+  fmt:
+    name: terraform fmt (bootstrap, envs and every module)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: deploy/terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -diff
+
   validate:
-    name: fmt, init, validate (${{ matrix.dir }})
+    name: init, validate (${{ matrix.dir }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -49,8 +70,6 @@ jobs:
         with:
           terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
-      - name: terraform fmt
-        run: terraform fmt -check -recursive -diff
       - name: terraform init (no backend)
         run: terraform init -backend=false -input=false -lockfile=readonly
       - name: terraform validate

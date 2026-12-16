@@ -36,6 +36,52 @@ variable "certificate_arn" {
   default     = null
 }
 
+variable "expose_ui" {
+  description = <<-EOT
+    Publish the Streamlit operator UI behind the load balancer. The UI has no authentication of its
+    own and its task holds database and API credentials, so this requires certificate_arn (HTTPS) and
+    ui_oidc (an OIDC login in front of it). Default false: only the API is published and the UI
+    service runs no tasks.
+  EOT
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.expose_ui || var.certificate_arn != null
+    error_message = "expose_ui requires certificate_arn: the UI and its OIDC session must be served over HTTPS."
+  }
+
+  validation {
+    condition     = !var.expose_ui || var.ui_oidc != null
+    error_message = "expose_ui requires ui_oidc: the UI has no authentication of its own."
+  }
+}
+
+variable "ui_oidc" {
+  description = <<-EOT
+    OIDC settings for the login in front of the UI (issuer, the three endpoints, client id and
+    secret). Only used when expose_ui is true. The client secret ends up in the Terraform state
+    (the listener rule has no write-only argument for it), so keep the state bucket encrypted and
+    private, as bootstrap/ sets it up.
+  EOT
+  type = object({
+    issuer                 = string
+    authorization_endpoint = string
+    token_endpoint         = string
+    user_info_endpoint     = string
+    client_id              = string
+    client_secret          = string
+  })
+  default   = null
+  sensitive = true
+}
+
+variable "ui_allow_approve" {
+  description = "Give the UI the reviewer token and turn on its Approve button. Leave false: approve through the API."
+  type        = bool
+  default     = false
+}
+
 variable "alarm_email" {
   description = "E-mail address for alarm notifications. Empty skips the subscription."
   type        = string
@@ -101,6 +147,16 @@ variable "llm_base_url" {
   default = "https://api.groq.com/openai/v1"
 }
 
+variable "database_password_version" {
+  description = <<-EOT
+    Bump to generate a new database master password. It is written to the instance and to its secret
+    in one apply, and running tasks keep the old one until the services are redeployed (the deploy
+    workflow does that). The password never rotates by itself.
+  EOT
+  type        = number
+  default     = 1
+}
+
 variable "role_token_version" {
   description = "Bump to rotate the producer, analyst and reviewer tokens."
   type        = number
@@ -110,6 +166,12 @@ variable "role_token_version" {
 variable "db_instance_class" {
   type    = string
   default = "db.t4g.micro"
+}
+
+variable "db_performance_insights" {
+  description = "RDS Performance Insights. Off by default: support depends on the instance class and was not confirmed for db.t4g.micro."
+  type        = bool
+  default     = false
 }
 
 variable "db_multi_az" {

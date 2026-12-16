@@ -77,10 +77,19 @@ variable "github_repository" {
   }
 }
 
-variable "github_deploy_tag_pattern" {
-  description = "Tag glob allowed to deploy, in addition to the main branch."
+variable "github_environment" {
+  description = <<-EOT
+    Name of the GitHub Environment whose jobs may assume the deploy role. The OIDC subject of such a
+    job is repo:<owner/name>:environment:<name>. Configure required reviewers and a deployment
+    branch policy on that environment, or the trust only narrows the role to one repository.
+  EOT
   type        = string
-  default     = "v*"
+  default     = "dev"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_.-]+$", var.github_environment))
+    error_message = "github_environment must be a plain GitHub Environment name (letters, digits, _ . -)."
+  }
 }
 
 variable "create_github_oidc_provider" {

@@ -39,8 +39,16 @@ variable "api_target_group_arn_suffix" {
   type = string
 }
 
+variable "ui_exposed" {
+  description = "True when the UI target group exists (alb expose_ui). The UI health alarm is created only then."
+  type        = bool
+  default     = false
+}
+
 variable "ui_target_group_arn_suffix" {
-  type = string
+  description = "Null unless the UI is exposed."
+  type        = string
+  default     = null
 }
 
 variable "db_instance_identifier" {

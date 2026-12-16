@@ -1,5 +1,11 @@
 locals {
   https = var.certificate_arn != null
+  # Nothing but the API paths below is routed unless expose_ui is set; every other path is a 404.
+  not_found = {
+    content_type = "text/plain"
+    message_body = "not found"
+    status_code  = "404"
+  }
   # Rules attach to the HTTPS listener when there is a certificate, else to the HTTP listener.
   forward_listener_arn = local.https ? aws_lb_listener.https[0].arn : aws_lb_listener.http_forward[0].arn
 }
@@ -74,8 +80,11 @@ resource "aws_lb_target_group" "api" {
   }
 }
 
+# Only when expose_ui is true. The Streamlit UI has no login of its own, so by default it is not
+# behind the load balancer at all.
 resource "aws_lb_target_group" "ui" {
   # checkov:skip=CKV_AWS_378: Same as the API target group: plain HTTP inside the VPC, TLS at the ALB.
+  count       = var.expose_ui ? 1 : 0
   name        = "${var.name}-ui"
   vpc_id      = var.vpc_id
   port        = var.ui_port
@@ -106,8 +115,12 @@ resource "aws_lb_listener" "http_forward" {
   protocol          = "HTTP"
 
   default_action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.ui.arn
+    type = "fixed-response"
+    fixed_response {
+      content_type = local.not_found.content_type
+      message_body = local.not_found.message_body
+      status_code  = local.not_found.status_code
+    }
   }
 }
 
@@ -136,8 +149,12 @@ resource "aws_lb_listener" "https" {
   certificate_arn   = var.certificate_arn
 
   default_action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.ui.arn
+    type = "fixed-response"
+    fixed_response {
+      content_type = local.not_found.content_type
+      message_body = local.not_found.message_body
+      status_code  = local.not_found.status_code
+    }
   }
 }
 
@@ -174,6 +191,55 @@ resource "aws_lb_listener_rule" "api" {
   condition {
     path_pattern {
       values = ["/v1/*", "/livez", "/readyz", "/health"]
+    }
+  }
+}
+
+# The operator UI, published only on request. It has no authentication of its own and its task holds
+# credentials, so it is reachable only behind an OIDC login over HTTPS: the rule authenticates
+# (authenticate-oidc) and only then forwards. Both preconditions are also checked where the variables
+# are declared; they are repeated here so the module cannot be used to publish the UI without them.
+resource "aws_lb_listener_rule" "ui" {
+  count        = var.expose_ui ? 1 : 0
+  listener_arn = local.forward_listener_arn
+  priority     = 100
+
+  action {
+    type  = "authenticate-oidc"
+    order = 1
+
+    authenticate_oidc {
+      issuer                     = var.ui_oidc.issuer
+      authorization_endpoint     = var.ui_oidc.authorization_endpoint
+      token_endpoint             = var.ui_oidc.token_endpoint
+      user_info_endpoint         = var.ui_oidc.user_info_endpoint
+      client_id                  = var.ui_oidc.client_id
+      client_secret              = var.ui_oidc.client_secret
+      scope                      = "openid"
+      on_unauthenticated_request = "authenticate"
+    }
+  }
+
+  action {
+    type             = "forward"
+    order            = 2
+    target_group_arn = aws_lb_target_group.ui[0].arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/*"]
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.https
+      error_message = "expose_ui needs certificate_arn: the OIDC session cookie and the UI must not travel over plain HTTP."
+    }
+    precondition {
+      condition     = var.ui_oidc != null
+      error_message = "expose_ui needs ui_oidc: the UI has no authentication of its own."
     }
   }
 }

@@ -15,7 +15,7 @@ output "master_username" {
 }
 
 output "master_secret_arn" {
-  description = "RDS-managed secret holding {username, password}."
+  description = "Secrets Manager secret holding {username, password} as JSON (written by Terraform; it does not rotate by itself)."
   value       = aws_db_instance.this.master_user_secret[0].secret_arn
 }
 

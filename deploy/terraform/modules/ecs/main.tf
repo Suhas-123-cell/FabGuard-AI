@@ -7,7 +7,7 @@ locals {
   efs_volumes  = { runs = var.efs_runs_access_point_id, data = var.efs_data_access_point_id }
 
   # Non-secret configuration. The database URL has no password: libpq reads PGPASSWORD from the
-  # environment, and PGPASSWORD is injected from the RDS-managed secret below.
+  # environment, and PGPASSWORD is injected from the master-credentials secret below.
   common_env = {
     FABGUARD_DATABASE_URL  = "postgresql+psycopg://${var.database_username}@${var.database_address}:${var.database_port}/${var.database_name}"
     FABGUARD_LLM_PROVIDER  = var.llm_provider
@@ -22,11 +22,18 @@ locals {
   }
 
   db_secret = [{ name = "PGPASSWORD", valueFrom = "${var.database_master_secret_arn}:password::" }]
-  token_secrets = [
-    { name = "FABGUARD_PRODUCER_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:producer::" },
-    { name = "FABGUARD_ANALYST_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:analyst::" },
-    { name = "FABGUARD_REVIEWER_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:reviewer::" },
-  ]
+  # The API authenticates callers, so it holds all three role tokens. The UI has no login: it gets
+  # the producer and analyst tokens it replays and reads with, and the reviewer token only when
+  # ui_allow_approve is set (the app ignores that token otherwise, so it would be a credential that
+  # an unauthenticated process holds for nothing).
+  token_secret_producer = { name = "FABGUARD_PRODUCER_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:producer::" }
+  token_secret_analyst  = { name = "FABGUARD_ANALYST_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:analyst::" }
+  token_secret_reviewer = { name = "FABGUARD_REVIEWER_TOKEN", valueFrom = "${var.role_tokens_secret_arn}:reviewer::" }
+  api_token_secrets     = [local.token_secret_producer, local.token_secret_analyst, local.token_secret_reviewer]
+  ui_token_secrets = concat(
+    [local.token_secret_producer, local.token_secret_analyst],
+    var.ui_allow_approve ? [local.token_secret_reviewer] : [],
+  )
   llm_secret = local.uses_llm_key ? [{ name = "FABGUARD_LLM_API_KEY", valueFrom = var.llm_api_key_secret_arn }] : []
 
   # One table drives all five task definitions so every container gets the same hardening.
@@ -39,7 +46,7 @@ locals {
       port    = 8000
       probe   = "http://127.0.0.1:8000/livez"
       env     = local.common_env
-      secrets = concat(local.db_secret, local.token_secrets)
+      secrets = concat(local.db_secret, local.api_token_secrets)
       mounts  = { runs = { path = "/app/runs", read_only = true } }
       role    = var.task_role_arns["api"]
     }
@@ -62,8 +69,8 @@ locals {
       command = ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
       port    = 8501
       probe   = "http://127.0.0.1:8501/_stcore/health"
-      env     = local.common_env
-      secrets = concat(local.db_secret, local.token_secrets)
+      env     = merge(local.common_env, var.ui_allow_approve ? { FABGUARD_UI_ALLOW_APPROVE = "true" } : {})
+      secrets = concat(local.db_secret, local.ui_token_secrets)
       mounts = {
         runs = { path = "/app/runs", read_only = false }
         data = { path = "/app/data", read_only = true }
@@ -167,7 +174,8 @@ resource "aws_security_group" "task" {
   tags        = { Name = "${var.name}-${each.key}" }
 }
 
-# Inbound: only the load balancer reaches the API and UI; the UI also calls the API directly.
+# Inbound: only the load balancer reaches the API, and the UI only when it is published (expose_ui);
+# the UI also calls the API directly.
 resource "aws_vpc_security_group_ingress_rule" "api_from_alb" {
   security_group_id            = aws_security_group.task["api"].id
   description                  = "API from the load balancer"
@@ -187,6 +195,7 @@ resource "aws_vpc_security_group_ingress_rule" "api_from_ui" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "ui_from_alb" {
+  count                        = var.expose_ui ? 1 : 0
   security_group_id            = aws_security_group.task["ui"].id
   description                  = "UI from the load balancer"
   referenced_security_group_id = var.alb_security_group_id
@@ -206,6 +215,7 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_api" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "alb_to_ui" {
+  count                        = var.expose_ui ? 1 : 0
   security_group_id            = var.alb_security_group_id
   description                  = "To UI tasks"
   referenced_security_group_id = aws_security_group.task["ui"].id
@@ -413,7 +423,9 @@ resource "aws_ecs_service" "ui" {
   name            = var.service_names["ui"]
   cluster         = aws_ecs_cluster.this.id
   task_definition = aws_ecs_task_definition.this["ui"].arn
-  desired_count   = var.enable_services ? var.ui_count : 0
+  # Not published by default (alb expose_ui = false), and then it has no way to be reached, so it
+  # runs no tasks. The task definition still exists, so the deploy workflow can roll it like the others.
+  desired_count = var.enable_services && var.expose_ui ? var.ui_count : 0
 
   capacity_provider_strategy {
     capacity_provider = "FARGATE"
@@ -422,7 +434,7 @@ resource "aws_ecs_service" "ui" {
 
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
-  health_check_grace_period_seconds  = 90
+  health_check_grace_period_seconds  = var.expose_ui ? 90 : null
   propagate_tags                     = "SERVICE"
   enable_execute_command             = false
 
@@ -437,10 +449,13 @@ resource "aws_ecs_service" "ui" {
     assign_public_ip = false
   }
 
-  load_balancer {
-    target_group_arn = var.ui_target_group_arn
-    container_name   = "ui"
-    container_port   = 8501
+  dynamic "load_balancer" {
+    for_each = var.expose_ui ? [var.ui_target_group_arn] : []
+    content {
+      target_group_arn = load_balancer.value
+      container_name   = "ui"
+      container_port   = 8501
+    }
   }
 
   lifecycle {
@@ -461,9 +476,11 @@ resource "aws_ecs_service" "worker" {
     weight            = 1
   }
 
-  # Stop the old worker before starting the new one, like the Kubernetes Recreate strategy.
-  deployment_minimum_healthy_percent = 0
-  deployment_maximum_percent         = 100
+  # Start the new worker and wait for it to be healthy before the old one stops, like the Kubernetes
+  # surge rollout. Two workers cannot claim the same delivery (SKIP LOCKED plus a lease), and a bad
+  # image then never takes the only worker offline: the circuit breaker rolls it back.
+  deployment_minimum_healthy_percent = 100
+  deployment_maximum_percent         = 200
   propagate_tags                     = "SERVICE"
   enable_execute_command             = false
 

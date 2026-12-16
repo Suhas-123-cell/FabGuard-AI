@@ -66,9 +66,55 @@ resource "aws_iam_role_policy_attachment" "monitoring" {
 
 data "aws_partition" "current" {}
 
+# --- Master password --------------------------------------------------------------------------------
+# RDS-managed master secrets (manage_master_user_password) rotate on a schedule, about weekly. The
+# tasks read PGPASSWORD once, when they start, and the load balancer and ECS health checks use /livez,
+# which never touches the database: after a rotation every task would keep running and keep failing
+# its database connections until someone redeployed. So the password is generated here instead. It is
+# an ephemeral value handed to the instance through the write-only password_wo and written to Secrets
+# Manager through secret_string_wo: it is never in the plan or the state, and it changes only when
+# password_version is bumped (then redeploy the services; see the README).
+ephemeral "random_password" "master" {
+  length  = 40
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "master" {
+  # checkov:skip=CKV2_AWS_57: Automatic rotation would change the password under running tasks, which
+  # read it once at start. Rotate on demand: bump password_version, apply, then redeploy the services.
+  name                    = var.master_secret_name
+  description             = "FabGuard PostgreSQL master credentials (username and password), as JSON"
+  kms_key_id              = var.kms_key_arn
+  recovery_window_in_days = var.secret_recovery_window_in_days
+}
+
+resource "aws_secretsmanager_secret_version" "master" {
+  secret_id = aws_secretsmanager_secret.master.id
+  secret_string_wo = jsonencode({
+    username = var.master_username
+    password = ephemeral.random_password.master.result
+  })
+  secret_string_wo_version = var.password_version
+}
+
+# RDS creates these log groups itself when log exports are enabled, with no retention and no KMS key,
+# and leaves them behind on destroy. Creating them first puts them under the same retention and key
+# as every other FabGuard log group and under Terraform's control.
+resource "aws_cloudwatch_log_group" "rds" {
+  # checkov:skip=CKV_AWS_338: Same retention as the application log groups (log_retention_days, 30 by
+  # default) to keep the dev bill down; raise it for anything that needs a year of database logs.
+  for_each          = toset(["postgresql", "upgrade"])
+  name              = "/aws/rds/instance/${var.name}/${each.key}"
+  retention_in_days = var.log_retention_days
+  kms_key_id        = var.kms_key_arn
+}
+
 resource "aws_db_instance" "this" {
-  # checkov:skip=CKV_AWS_161: Applications authenticate with the managed master password injected
-  # as PGPASSWORD. IAM database authentication would need application code to mint short-lived tokens.
+  # checkov:skip=CKV_AWS_161: Applications authenticate with the master password injected as
+  # PGPASSWORD. IAM database authentication would need application code to mint short-lived tokens.
+  # checkov:skip=CKV_AWS_353: Performance Insights is a variable (performance_insights_enabled), off by
+  # default: support depends on the engine version and instance class and was not confirmed for the
+  # default db.t4g.micro. See the variable.
   # checkov:skip=CKV_AWS_157: Multi-AZ is a variable (multi_az). It is off in the dev configuration
   # to halve the instance cost; turn it on for anything that must survive an AZ failure.
   identifier     = var.name
@@ -80,9 +126,9 @@ resource "aws_db_instance" "this" {
   username = var.master_username
   port     = 5432
 
-  # RDS creates and rotates the master password in Secrets Manager; it is never in Terraform state.
-  manage_master_user_password   = true
-  master_user_secret_kms_key_id = var.kms_key_arn
+  # Write-only: sent to RDS only when password_version changes, never stored in the plan or state.
+  password_wo         = ephemeral.random_password.master.result
+  password_wo_version = var.password_version
 
   allocated_storage     = var.allocated_storage_gb
   max_allocated_storage = var.max_allocated_storage_gb
@@ -106,11 +152,11 @@ resource "aws_db_instance" "this" {
   final_snapshot_identifier  = var.skip_final_snapshot ? null : "${var.name}-final"
 
   enabled_cloudwatch_logs_exports       = ["postgresql", "upgrade"]
-  performance_insights_enabled          = true
-  performance_insights_kms_key_id       = var.kms_key_arn
-  performance_insights_retention_period = 7
+  performance_insights_enabled          = var.performance_insights_enabled
+  performance_insights_kms_key_id       = var.performance_insights_enabled ? var.kms_key_arn : null
+  performance_insights_retention_period = var.performance_insights_enabled ? 7 : null
   monitoring_interval                   = var.monitoring_interval_seconds
   monitoring_role_arn                   = one(aws_iam_role.monitoring[*].arn)
 
-  depends_on = [aws_iam_role_policy_attachment.monitoring]
+  depends_on = [aws_iam_role_policy_attachment.monitoring, aws_cloudwatch_log_group.rds]
 }

@@ -6,10 +6,18 @@
 > and the ALB is reasoned from the code and from AWS documentation, not observed. The first real
 > `apply` is the first real test; "What is not verified" lists what to watch.
 
-This directory deploys the FabGuard container image to AWS as three ECS on Fargate services (API,
-worker, Streamlit UI) behind one Application Load Balancer, with PostgreSQL 16 + pgvector on RDS,
-shared storage on EFS, secrets in Secrets Manager and a GitHub Actions pipeline that deploys
-through OIDC (no stored AWS keys).
+This directory deploys the FabGuard container image to AWS as ECS on Fargate services (API,
+worker, and the Streamlit UI, which is off unless you publish it) behind one Application Load
+Balancer, with PostgreSQL 16 + pgvector on RDS, shared storage on EFS, secrets in Secrets Manager and
+a GitHub Actions pipeline that deploys through OIDC (no stored AWS keys).
+
+**The UI is not published by default.** It has no login of its own, and its task holds database and
+API credentials. The load balancer therefore routes only `/v1/*`, `/livez`, `/readyz` and `/health`
+to the API and answers 404 for every other path, and the UI service runs no tasks. `expose_ui = true`
+publishes it, and Terraform then insists on HTTPS (`certificate_arn`) and an OIDC login in front of
+it (`ui_oidc`, an ALB `authenticate-oidc` action). Without `expose_ui`, run the UI locally against
+the API with the Compose stack. The ALB is plain HTTP unless `certificate_arn` is set, so bearer
+tokens cross the network in clear text from `allowed_cidrs` addresses in the default configuration.
 
 ## Architecture
 
@@ -19,12 +27,12 @@ flowchart LR
 
   subgraph vpc["VPC 10.20.0.0/16, two AZs"]
     subgraph pub["Public subnets"]
-      alb["ALB<br/>/ -> ui, /v1/* /livez /readyz -> api<br/>/metrics -> 404"]
+      alb["ALB<br/>/v1/* /livez /readyz /health -> api<br/>/metrics and everything else -> 404<br/>(UI only with expose_ui + OIDC)"]
       nat["NAT gateway<br/>(egress_mode = single_nat)"]
     end
     subgraph priv["Private subnets"]
       api["ECS api<br/>1-3 tasks, autoscaled"]
-      ui["ECS ui<br/>Streamlit"]
+      ui["ECS ui<br/>Streamlit, 0 tasks unless expose_ui"]
       worker["ECS worker<br/>LangGraph investigations"]
       mig["one-off tasks<br/>migrate (fabguard-init), seed"]
       rds[("RDS PostgreSQL 16<br/>pgvector, encrypted")]
@@ -34,7 +42,7 @@ flowchart LR
   end
 
   alb --> api
-  alb --> ui
+  alb -.->|"expose_ui only"| ui
   ui -->|"private DNS"| cm --> api
   api --> rds
   worker --> rds
@@ -46,23 +54,23 @@ flowchart LR
   priv -.->|"image pull, logs, secrets"| nat
   nat -.-> aws[("ECR, CloudWatch Logs,<br/>Secrets Manager, S3")]
 
-  gh["GitHub Actions<br/>deploy-aws.yml"] -->|"OIDC, main or v* tags only"| role["deploy role"]
+  gh["GitHub Actions<br/>deploy-aws.yml (manual)"] -->|"OIDC, GitHub Environment only"| role["deploy role"]
   role --> ecr["ECR<br/>immutable tags, scan on push"]
   role -->|"register task def, update services,<br/>run migrate task"| priv
-  cw["CloudWatch alarms<br/>13 alarms"] --> sns["SNS topic<br/>(KMS encrypted)"]
+  cw["CloudWatch alarms (12)<br/>+ EventBridge: task stopped abnormally"] --> sns["SNS topic<br/>(KMS encrypted)"]
 ```
 
 | Piece | Module | What it is |
 | --- | --- | --- |
 | Network | `modules/network` | VPC, 2 public + 2 private subnets, flow logs, S3 gateway endpoint, and either one NAT gateway or four interface endpoints (`egress_mode`) |
 | Registry | `modules/ecr` | One repository, immutable tags, scan on push, KMS, lifecycle policy |
-| Database | `modules/database` | RDS PostgreSQL 16, private, encrypted, RDS-managed master password in Secrets Manager, 7-day backups, Performance Insights, TLS enforced |
+| Database | `modules/database` | RDS PostgreSQL 16, private, encrypted, a generated master password in Secrets Manager (write-only, never in state, does not rotate by itself), 7-day backups, TLS enforced, log groups with retention |
 | Secrets | `modules/secrets` | Producer/analyst/reviewer tokens (generated ephemerally, never in state), optional LLM key secret |
 | Storage | `modules/storage` | EFS with two access points, plus the S3 bucket used once to seed the model and recordings |
-| Load balancer | `modules/alb` | ALB, target groups, path rules, security group restricted to `allowed_cidrs` |
+| Load balancer | `modules/alb` | ALB, API target group, path rules (404 by default), optional OIDC-protected UI rule, security group restricted to `allowed_cidrs` |
 | Compute | `modules/ecs` | Cluster, five task definitions, three services, Cloud Map, security groups, API autoscaling |
 | Identity | `modules/iam` | Execution role, one task role per service, GitHub OIDC provider and deploy role |
-| Observability | `modules/observability` | Log groups with retention, SNS topic, 13 alarms |
+| Observability | `modules/observability` | Log groups with retention, SNS topic, 12 alarms (13 with the UI published) and an EventBridge rule for abnormally stopped tasks |
 | Encryption | `modules/kms` | One customer-managed key with rotation |
 | State | `bootstrap/` | S3 bucket for remote state; `envs/dev/` uses it with native locking |
 
@@ -83,7 +91,7 @@ file system, two access points pinned to uid/gid 10001:
 **Database credentials without putting the password in the URL.** ECS can inject a secret as an
 environment variable but cannot assemble a URL from parts. The task gets
 `FABGUARD_DATABASE_URL=postgresql+psycopg://fabguard@<host>:5432/fabguard` (no password, not secret)
-and `PGPASSWORD` from the RDS-managed secret (`<arn>:password::`). libpq reads `PGPASSWORD` when the
+and `PGPASSWORD` from the master-credentials secret (`<arn>:password::`, a JSON secret that Terraform writes). libpq reads `PGPASSWORD` when the
 URL has none. I checked this against the project code: `fabguard-init` (migrations, checkpoint setup,
 reference indexing), `fabguard-worker --once` and the SQLAlchemy engine all connect to a
 password-authenticated PostgreSQL 16 + pgvector container this way, and `fabguard-init` fails with
@@ -106,8 +114,9 @@ then registers a new revision of each family from the latest active one with onl
 and updates the service; services ignore `task_definition` drift so `terraform apply` does not roll
 back a deploy. Changing task configuration in Terraform registers a new revision but the services
 only pick it up on the next deploy. Keep `image_tag` pointing at what is deployed when you apply.
-Services use the deployment circuit breaker with automatic rollback; the worker is replaced with
-stop-then-start (min healthy 0%) like the Kubernetes `Recreate` strategy.
+Services use the deployment circuit breaker with automatic rollback. The worker rolls with a surge
+(min healthy 100%, max 200%), like the Kubernetes Deployment: two workers cannot claim the same
+delivery (`FOR UPDATE SKIP LOCKED` plus a lease), and a bad image never takes the only worker offline.
 
 **Task hardening.** Every container runs as `10001:10001`, with a read-only root filesystem
 (`/tmp` is an ephemeral volume; the image already points `HOME`, `MPLCONFIGDIR` and Streamlit state
@@ -154,7 +163,18 @@ the database has no schema. `allowed_cidrs` has no default and rejects `0.0.0.0/
 
 **3. Let GitHub deploy.** Set the repository variable `AWS_DEPLOY_ROLE_ARN` to
 `terraform output -raw github_deploy_role_arn` (Settings, Secrets and variables, Actions, Variables).
-Optional variables: `AWS_REGION`, `FABGUARD_ENVIRONMENT`, `AWS_ECR_REPOSITORY`, `FABGUARD_PUBLIC_URL`.
+Optional variables: `AWS_REGION`, `FABGUARD_ENVIRONMENT`, `AWS_ECR_REPOSITORY`; `FABGUARD_PUBLIC_URL`
+is required as soon as the stack has a certificate (the load balancer then redirects port 80, and
+the workflow stops with a message that says so rather than rolling back a healthy deploy).
+
+Then create the GitHub Environment the role trusts: Settings, Environments, New environment, named
+like `environment` in your tfvars (`dev`). Add yourself as a required reviewer and limit deployment
+branches and tags to `main` and `v*`. The role trusts the OIDC subject
+`repo:<owner>/<repo>:environment:dev` and nothing else, so a workflow run that has not passed that
+environment's rules cannot get AWS credentials, and pushing a tag is not enough to deploy. The rules
+themselves live in GitHub, not in Terraform: if you skip them, the environment is only a name and
+anyone who can run workflows on this repository can deploy. The workflow also refuses a commit that
+is not on `main` or that has no successful CI run.
 
 **4. Seed the model and recordings onto EFS.** The model is not in git and the recordings are 811 MB;
 they go through the seed bucket once.
@@ -177,8 +197,9 @@ exit code, registers new revisions and updates the services. With `enable_servic
 service has zero tasks, so the workflow skips the smoke test and says so in the log.
 
 **6. Turn the services on.** Set `enable_services = true` and `image_tag` to the tag the workflow
-pushed (shown in its summary), then `terraform apply`. Later deploys are just the workflow, on
-dispatch or when a release is published.
+pushed (shown in its summary), then `terraform apply`. Later deploys are just the workflow, started
+by hand from the Actions tab. It is not triggered by a release: a release that `release.yml` creates
+with `GITHUB_TOKEN` does not start other workflows, and a deploy should be a decision anyway.
 
 **7. Use it.**
 
@@ -188,7 +209,8 @@ aws secretsmanager get-secret-value --secret-id "$(terraform output -raw role_to
   --query SecretString --output text      # {"producer": ..., "analyst": ..., "reviewer": ...}
 ```
 
-The API is at `/v1/...` on the same host, the UI at `/`. To use a real LLM provider, set
+The API is at `/v1/...` on the same host. The UI is not published (see the top of this file); to
+publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
 `llm_provider = "groq"` (needs `egress_mode = "single_nat"`), apply, put the key with
 `aws secretsmanager put-secret-value`, then redeploy.
 
@@ -200,13 +222,22 @@ The API is at `/v1/...` on the same host, the UI at `/`. To use a real LLM provi
   security group (the deploy role may only edit that one group) and removes it afterwards.
 - **Rotate role tokens:** bump `role_token_version`, apply, redeploy. Running tasks keep the old
   tokens until replaced.
-- **Database password:** RDS-managed master secrets are rotated by RDS on a schedule (AWS documents
-  seven days by default). Tasks read the secret once at start, so after a rotation new connections
-  from running tasks fail until they restart. Run `aws ecs update-service --force-new-deployment`
-  for the three services after a rotation, or lengthen the schedule in Secrets Manager. Fixing this
-  properly needs the application to re-read the secret or use RDS IAM authentication; it does
-  neither today.
-- **Pause spending:** `enable_services = false` removes the Fargate line (about $45) but not the
+- **Database password:** it is generated by Terraform (an ephemeral `random_password` handed to RDS
+  through the write-only `password_wo`, and to Secrets Manager through `secret_string_wo`), so it
+  never rotates by itself. An RDS-managed master secret would: AWS rotates those on a schedule
+  (about weekly), the tasks read `PGPASSWORD` once at start and the health checks use `/livez`,
+  which never touches the database, so after a rotation every task would keep running and keep
+  failing its connections until someone redeployed. To rotate on purpose, bump
+  `database_password_version`, apply, and redeploy the services right away (the deploy workflow, or
+  `aws ecs update-service --force-new-deployment`); until then new connections from running tasks
+  fail. All three services and the migration task still connect as the master user; a separate
+  application role created by the migration task would be the next step.
+- **Alarms and stopped tasks:** the 12 CloudWatch alarms use AWS-native metrics. A task that crashes,
+  is OOM-killed, fails to start or fails its health check stops emitting data, which those alarms
+  read as "not breaching", so an EventBridge rule on `ECS Task State Change` (stopped with a
+  non-zero exit, `TaskFailedToStart`, or "Task failed ...") publishes to the same SNS topic. A
+  service that is scaled to zero deliberately produces no such event, and nothing alarms on it.
+- **Pause spending:** `enable_services = false` removes the Fargate line (about $27) but not the
   ALB, NAT gateway or RDS.
 - **Fargate Spot for the worker:** `worker_use_spot = true`. An interrupted investigation is
   re-claimed after its lease expires.
@@ -239,7 +270,7 @@ them.
 | --- | --- | ---: |
 | Fargate api | 1 task, 0.25 vCPU, 0.5 GiB | 9.01 |
 | Fargate worker | 1 task, 0.5 vCPU, 1 GiB | 18.02 |
-| Fargate ui | 1 task, 0.5 vCPU, 1 GiB | 18.02 |
+| Fargate ui | none by default (`expose_ui = false`); 18.02 when published | 0.00 |
 | ALB hours | $0.0225/h | 16.43 |
 | ALB LCUs | about 0.1 LCU average | 0.58 |
 | NAT gateway hours | one gateway, $0.045/h | 32.85 |
@@ -252,15 +283,15 @@ them.
 | Secrets Manager | 2 secrets at $0.40 | 0.80 |
 | KMS | 1 customer key plus requests | 1.10 |
 | CloudWatch Logs | about 1 GB ingested; estimate | 0.60 |
-| CloudWatch alarms | 13 at $0.10 | 1.30 |
+| CloudWatch alarms | 12 at $0.10 (the EventBridge rule is free) | 1.20 |
 | ECR | about 1.5 GB; image size not measured | 0.15 |
 | S3 seed bucket | about 1 GB | 0.02 |
 | Cloud Map | private namespace plus one instance; estimate | 0.60 |
-| **Total** | | **about 125** |
+| **Total** | | **about 107** |
 
 Levers (same assumptions):
 
-- `enable_services = false`: minus 45.05, about **80**.
+- `enable_services = false`: minus 27.03, about **80**. Publishing the UI adds 18.02 back.
 - `egress_mode = "vpc_endpoints"`: removes the NAT gateway and its address (minus 36.73) and adds four
   interface endpoints in two AZs (4 x 2 x $0.01 x 730 plus about $0.05 data = plus 58.45): net
   **plus about 22**, so single NAT is the cheaper choice at this size. Endpoints remove the internet
@@ -268,6 +299,9 @@ Levers (same assumptions):
 - `cpu_architecture = "ARM64"`: Fargate Graviton is cheaper, but needs a `linux/arm64` image and a
   change to the platform in `deploy-aws.yml` (it builds `linux/amd64` only).
 - `worker_use_spot = true`: Spot pricing on the worker's 18.02; the discount varies.
+- `egress_mode = "vpc_endpoints"` also removes the path to `public.ecr.aws`, where the seed task
+  image lives: mirror it into your own ECR repository and set `seed_image` (module `ecs`) before the
+  seed step, or run the seed with `single_nat` first and switch afterwards.
 - `db_multi_az = true` roughly doubles the instance line (11.68).
 - Not in the table: data transfer out beyond the free allowance, `container_insights = true`
   (custom metrics per task), ALB access logs, a WAF, Route 53 or ACM (ACM public certificates are
@@ -281,34 +315,43 @@ Levers (same assumptions):
 - **Encryption:** RDS, EFS, ECR, Secrets Manager, the seed bucket, log groups and the SNS topic use
   one customer-managed key with rotation. TLS is required to RDS (`rds.force_ssl`), EFS (file
   system policy, plus TLS in the mount) and S3 (bucket policy).
-- **Plain HTTP in dev:** without `certificate_arn` the ALB serves HTTP on 80, so bearer tokens and
-  the UI session cross the internet unencrypted, restricted to your CIDR. Set `certificate_arn` for
-  HTTPS (TLS 1.3/1.2 policy; port 80 then only redirects).
+- **Plain HTTP in dev:** without `certificate_arn` the ALB serves HTTP on 80, so bearer tokens cross
+  the internet unencrypted, restricted to your CIDR. Set `certificate_arn` for HTTPS (TLS 1.3/1.2
+  policy; port 80 then only redirects).
+- **The UI is not published and holds fewer credentials.** `expose_ui` defaults to false, and
+  publishing it requires HTTPS and an OIDC login (checked in the variable validation and again as a
+  precondition on the listener rule). The UI task gets the producer and analyst tokens and the
+  database password; the reviewer token only with `ui_allow_approve = true`, which also turns on an
+  Approve button that anyone past the login can use. The worker gets no role token.
 - **Identity:** one execution role (reads exactly the injected secrets, pulls from this repository,
   writes these log groups), one task role per service with only EFS access scoped to access points,
-  and a GitHub deploy role trusted only for `repo:<owner>/<repo>:ref:refs/heads/main` and
-  `refs/tags/v*`. Pull requests cannot assume it. It can push to this ECR repository, register task
+  and a GitHub deploy role trusted only for the OIDC subject
+  `repo:<owner>/<repo>:environment:<environment>` (a job that passed that GitHub Environment's
+  protection rules; branches and tags are not trusted on their own, so pushing a `v*` tag cannot
+  deploy, and pull requests cannot assume the role). It can push to this ECR repository, register task
   definitions, update these three services, run the migration task, pass these roles to ECS, read
   the migration log group and edit the ALB security group. `RegisterTaskDefinition`,
   `DescribeTaskDefinition` and `DescribeLoadBalancers` accept only `*` as a resource.
-- **Role token values** never enter the plan or state: an ephemeral `random_password` feeds a
-  write-only `secret_string_wo`. The RDS master password is created by RDS and is also not in state.
+- **Role token values and the database master password** never enter the plan or state: ephemeral
+  `random_password` resources feed write-only `secret_string_wo` and `password_wo` arguments. The
+  one secret that does reach the state is the OIDC client secret, and only when `expose_ui` is on.
 
-Checkov reports 0 failed checks. 24 checks are skipped, each with its reason in a
+Checkov reports 0 failed checks. 28 checks are skipped, each with its reason in a
 `# checkov:skip` comment next to the resource (`grep -rn "checkov:skip" deploy/terraform`):
 
 | Skipped check | Where | Why |
 | --- | --- | --- |
 | CKV_AWS_109, 111, 356 | KMS key policy | Account-root statement that enables IAM policies; `*` means "this key" |
-| CKV_AWS_161 | RDS | Password auth via managed secret; IAM DB auth needs application changes |
+| CKV_AWS_161 | RDS | Password auth with the injected master password; IAM DB auth needs application changes |
+| CKV_AWS_353 | RDS | Performance Insights is a variable, off by default (support for db.t4g.micro unconfirmed) |
 | CKV_AWS_157 | RDS | Multi-AZ is the `db_multi_az` variable, off in dev for cost |
 | CKV_AWS_2, 103, CKV2_AWS_20 | ALB | Dev default is HTTP without a certificate; with one, 80 redirects to 443 |
 | CKV_AWS_378 | Target groups | Plain HTTP between ALB and tasks inside private subnets |
 | CKV_AWS_91, CKV2_AWS_28 | ALB | No access-log bucket and no WAF in dev; listed under "not covered" |
 | CKV_AWS_65 | ECS cluster | Container Insights is off by default (variable) because of custom-metric cost |
 | CKV_AWS_97 | Task definitions | False positive: `transit_encryption = "ENABLED"` is set, in a dynamic block the check does not evaluate (confirmed in the rendered plan) |
-| CKV_AWS_338 | VPC flow log group | 14-day retention, rejected traffic only, dev cost choice |
-| CKV2_AWS_57 | Secrets | Rotation would change tokens under running tasks (tokens) or is the provider's job (LLM key) |
+| CKV_AWS_338 | VPC flow log group, RDS log groups | 14 days (flow logs, rejected traffic only) and `log_retention_days` (30), dev cost choice |
+| CKV2_AWS_57 | Secrets | Rotation would change tokens or the database password under running tasks; rotate on demand by bumping a version (tokens, database) or at the provider (LLM key) |
 | CKV_AWS_18, 144, CKV2_AWS_62 | Seed and state buckets | No logging bucket, replication or event notifications for write-once or reproducible data |
 | CKV_AWS_145 | State bucket | SSE-S3 instead of a customer key (state is only readable via IAM) |
 
@@ -319,9 +362,14 @@ dev listener, SSE-S3 on the state bucket); its LOW/MEDIUM findings are the same 
 ## What was validated
 
 Run from the repository root on macOS (arm64), without AWS credentials, with Terraform 1.17.3,
-TFLint 0.66.0 (terraform ruleset 0.17.0, aws ruleset 0.50.0), Checkov 3.4.15 and actionlint 1.7.12.
-`terraform` and `tflint` also run in `.github/workflows/terraform.yml`; Checkov runs there from a
-pinned image.
+TFLint 0.66.0 (aws ruleset 0.50.0), Checkov 3.4.15, Trivy 0.77.0 and actionlint 1.7.12, all from
+Docker images. The latest revision of this directory (generated database password, UI not published,
+EventBridge rule, environment-bound deploy trust) was re-checked with all of them: `make
+tf-validate` (fmt and validate for `bootstrap/` and `envs/dev`), TFLint (no issues), Checkov (429
+passed, 0 failed, 28 skipped), Trivy (no HIGH or CRITICAL findings) and actionlint. The **offline
+plan** below was last run on the revision before it and was **not** re-run, so its resource counts
+are from that earlier state. `terraform` and `tflint` also run in
+`.github/workflows/terraform.yml`; Checkov runs there from a pinned image.
 
 ```bash
 cd deploy/terraform
@@ -332,14 +380,14 @@ done
 tflint --init && tflint --recursive                               # no issues
 docker run --rm -v "$PWD:/tf:ro" bridgecrew/checkov:3.4.15 \
   -d /tf --framework terraform --compact --quiet --skip-path .terraform
-                                                                   # 416 passed, 0 failed, 24 skipped
+                                                                   # 429 passed, 0 failed, 28 skipped
 docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --skip-dirs .terraform /tf
                                                                    # 0 findings
 docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   .github/workflows/terraform.yml .github/workflows/deploy-aws.yml   # clean
 ```
 
-- **Offline plan.** `terraform plan` on `envs/dev` with a copy of the configuration, mock access
+- **Offline plan (earlier revision, not re-run).** `terraform plan` on `envs/dev` with a copy of the configuration, mock access
   keys, `skip_*` provider flags, a local stand-in for the one STS call and all other AWS endpoints
   pointed at a closed local port, `availability_zones` set explicitly: 128 resources to add, 0 to
   change or destroy. Variants also plan: `egress_mode=vpc_endpoints` (131), and an HTTPS certificate
@@ -364,16 +412,40 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   authorisation with a deny-only file system policy; the `arn:...:password::` JSON-key secret
   injection; Cloud Map registration of awsvpc tasks; the autoscaling and circuit-breaker behaviour;
   the first run of every alarm.
+- The write-only arguments `password_wo` (RDS) and `secret_string_wo` (Secrets Manager) accepted by
+  the provider schema (`terraform validate`), but their runtime behaviour on RDS (no replacement of
+  the instance when the version is unchanged, the password actually taking effect) is unobserved.
+- The EventBridge pattern for abnormally stopped tasks (`$or` on stop code, container exit code and
+  stop reason) and the SNS and KMS policies that let EventBridge publish to the encrypted topic.
+  They validate and pass Checkov; whether the pattern matches the event ECS really emits for each
+  failure mode is untested.
+- `authenticate-oidc` in front of Streamlit (which holds a websocket open) is untested, as is the
+  `expose_ui` path as a whole; it is off by default for that reason.
+- The deploy role's environment-bound trust: the exact OIDC subject GitHub issues for a job that
+  uses `environment:` is documented behaviour, not something I observed in a real token.
+- The `/tmp` ephemeral volume that every task mounts under its read-only root filesystem must be
+  writable by uid 10001; the image's own `/tmp` is mode 1777, but whether Fargate keeps that mode
+  on a task volume was not observed. The `/app/data` mount point now exists in the image.
+- Performance Insights is off by default because support for the default `db.t4g.micro` was not
+  confirmed; it is a variable.
 - **pgvector on RDS.** The migrations need `CREATE EXTENSION vector` and an HNSW index (pgvector
   0.5.0 or newer). From AWS documentation as I remember it, RDS for PostgreSQL 15.2+ supports
   pgvector and 16.x ships a version that has HNSW; I did not confirm which version the default 16
   minor carries. The master user is `rds_superuser`, which is allowed to create trusted extensions.
   The migration task is the first real test.
 - Task sizes, the cost estimate and the container image size are estimates (above).
-- The seed task image is `public.ecr.aws/aws-cli/aws-cli:2.44.1`; I tested the same tag from
+- The seed task image is `public.ecr.aws/aws-cli/aws-cli:2.44.1`, now pinned to the multi-arch index
+  digest that `docker buildx imagetools inspect` returned for that tag. I tested the same tag from
   Docker Hub and assumed the two registries carry identical images.
+- `PGSSLMODE=require` encrypts the database connection but does not verify the server certificate,
+  so a host inside the VPC that could impersonate the database address would not be detected.
+  `verify-full` needs the RDS CA bundle in the image and a database to test against; neither was
+  done.
 - `deploy-aws.yml` has never run. It passes actionlint (including shellcheck of its scripts); the
-  AWS CLI calls, JMESPath queries and IAM permissions are reasoned, not exercised. The Terraform
+  AWS CLI calls, JMESPath queries, the `gh run list` CI gate and IAM permissions are reasoned, not
+  exercised. Its post-deploy check calls only `/livez` and `/readyz` through the load balancer: that
+  proves the API is up and reaches the database, not that the worker investigates, that the EFS
+  artifact path reads, or that the role-token boundary holds. The Terraform
   workflow's Linux job has not run either (the lock files contain the Linux hashes).
 - Deploying with every desired count at 0 (step 5) is expected to report a completed rollout so
   the workflow reaches its skip-the-smoke-test branch; not observed.

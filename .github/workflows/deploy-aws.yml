@@ -6,17 +6,29 @@ name: Deploy to AWS
 # The pipeline is written against the infrastructure in deploy/terraform; it has not been run
 # against a real AWS account.
 #
+# Manual only. A deploy is started from the Actions tab (Run workflow) on main or on a v* tag. It is
+# deliberately not chained to release.yml: a release created there with GITHUB_TOKEN would not start
+# another workflow (GitHub does not trigger workflows from events caused by that token), and a deploy
+# to a shared account should be a decision, not a side effect of tagging.
+#
+# What gates a deploy:
+#   1. the job runs in the GitHub Environment named by FABGUARD_ENVIRONMENT (default dev). The AWS
+#      deploy role trusts only that environment's OIDC subject, not a branch or a tag, so configure
+#      the environment with required reviewers and a deployment branch and tag policy (Settings >
+#      Environments). Without those protection rules the environment is only a name;
+#   2. the first step refuses a commit that is not on main, or on which CI did not succeed.
+#
 # Repository variables (Settings > Secrets and variables > Actions > Variables):
 #   AWS_DEPLOY_ROLE_ARN   required   role assumed through GitHub OIDC; no long-lived keys exist
 #   AWS_REGION            optional   default us-east-1
-#   FABGUARD_ENVIRONMENT  optional   default dev (resource names are fabguard-<environment>)
+#   FABGUARD_ENVIRONMENT  optional   default dev (resource names are fabguard-<environment>, and it
+#                                    is the GitHub Environment the deploy role trusts)
 #   AWS_ECR_REPOSITORY    optional   default fabguard-ai
-#   FABGUARD_PUBLIC_URL   optional   base URL to smoke-test (set when the ALB serves HTTPS on your
-#                                    own hostname); default http://<ALB DNS name>
+#   FABGUARD_PUBLIC_URL   required   when the stack has a certificate (certificate_arn): the https
+#                                    URL on your own hostname to smoke-test. Optional otherwise
+#                                    (default http://<ALB DNS name>).
 on:
   workflow_dispatch:
-  release:
-    types: [published]
 
 # One deployment at a time, and never cancel one half-way through a rollout.
 concurrency:
@@ -45,13 +57,38 @@ jobs:
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # The OIDC subject of this job is repo:<owner>/<repo>:environment:<name>, which is what the deploy
+    # role's trust policy accepts (modules/iam).
+    environment: ${{ vars.FABGUARD_ENVIRONMENT || 'dev' }}
     permissions:
       contents: read
+      actions: read # list the CI runs of this commit
       id-token: write # request the GitHub OIDC token
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # the full history, so origin/main is there for the ancestry check
           persist-credentials: false
+
+      # Branch protection guards main, not a tag or a dispatch from another ref: anyone who can push
+      # a v* tag could otherwise deploy an unreviewed commit. Both conditions are checked before the
+      # first AWS call.
+      - name: Require a commit on main with a successful CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main; deploys come from main only"
+            exit 1
+          fi
+          passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success \
+            --json databaseId --jq length)
+          if [ "$passed" -lt 1 ]; then
+            echo "::error::CI has not succeeded on $GITHUB_SHA; wait for it or fix it first"
+            exit 1
+          fi
+          echo "$GITHUB_SHA is on main and CI succeeded"
 
       - name: Assume the deploy role (OIDC)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
@@ -249,6 +286,27 @@ jobs:
           else
             cat "$RUNNER_TEMP/authorize.err"; exit 1
           fi
+
+      # With a certificate the load balancer answers port 80 with a redirect, and the /readyz check
+      # below would then never see JSON. Fail with the actual cause instead, and before the smoke
+      # test so that the rollback step (which only reacts to the smoke test) leaves a healthy deploy.
+      - name: Check that the smoke-test URL is the one that serves the API
+        if: steps.rollout.outputs.desired != '0'
+        env:
+          BASE: ${{ steps.access.outputs.base }}
+        run: |
+          [ -z "${FABGUARD_PUBLIC_URL:-}" ] || exit 0
+          code=000
+          for _ in $(seq 1 12); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$BASE/livez" || true)
+            [ "$code" != 000 ] && break
+            sleep 5
+          done
+          case "$code" in
+            301|302|307|308)
+              echo "::error::$BASE answers $code (the load balancer redirects HTTP to HTTPS because the stack has a certificate). Set the repository variable FABGUARD_PUBLIC_URL to the https URL of your hostname."
+              exit 1 ;;
+          esac
 
       - name: Smoke test /livez and /readyz through the load balancer
         if: steps.rollout.outputs.desired != '0'

@@ -1,5 +1,14 @@
+data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
+data "aws_region" "current" {}
+
 locals {
   log_groups = toset(["api", "worker", "ui", "migrate", "seed"])
+  account_id = data.aws_caller_identity.current.account_id
+  partition  = data.aws_partition.current.partition
+  region     = data.aws_region.current.region
+  # Built from the name, not read from the ECS module, so this module does not depend on it.
+  cluster_arn = "arn:${local.partition}:ecs:${local.region}:${local.account_id}:cluster/${var.cluster_name}"
 
   alarm_actions = [aws_sns_topic.alarms.arn]
 
@@ -25,6 +34,51 @@ resource "aws_cloudwatch_log_group" "app" {
 resource "aws_sns_topic" "alarms" {
   name              = "${var.name}-alarms"
   kms_master_key_id = var.kms_key_arn
+}
+
+# The topic is encrypted with the customer-managed key, so every publisher needs the key policy to
+# allow it (modules/kms) and the topic policy to name it. The policy replaces the default one, so
+# CloudWatch alarms are listed explicitly next to EventBridge.
+data "aws_iam_policy_document" "alarms_topic" {
+  statement {
+    sid       = "CloudWatchAlarms"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.alarms.arn]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:${local.partition}:cloudwatch:${local.region}:${local.account_id}:alarm:*"]
+    }
+  }
+
+  statement {
+    sid       = "EventBridgeTaskStopped"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.alarms.arn]
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [aws_cloudwatch_event_rule.task_stopped.arn]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "alarms" {
+  arn    = aws_sns_topic.alarms.arn
+  policy = data.aws_iam_policy_document.alarms_topic.json
 }
 
 resource "aws_sns_topic_subscription" "email" {
@@ -71,10 +125,10 @@ resource "aws_cloudwatch_metric_alarm" "target_5xx" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "unhealthy_targets" {
-  for_each = {
-    api = var.api_target_group_arn_suffix
-    ui  = var.ui_target_group_arn_suffix
-  }
+  for_each = merge(
+    { api = var.api_target_group_arn_suffix },
+    var.ui_exposed ? { ui = var.ui_target_group_arn_suffix } : {},
+  )
 
   alarm_name          = "${var.name}-${each.key}-unhealthy-targets"
   alarm_description   = "At least one ${each.key} target is failing its load balancer health check."
@@ -162,4 +216,37 @@ resource "aws_cloudwatch_metric_alarm" "rds_connections" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = local.alarm_actions
   ok_actions          = local.alarm_actions
+}
+
+# --- ECS task failures ------------------------------------------------------------------------------
+# The CPU and memory alarms above treat missing data as not breaching, so a worker that crashes and
+# stops reporting never trips them, and the load balancer alarms see nothing when a target group has
+# no targets. ECS publishes a "Task State Change" event whenever a task stops, for free. Notify when
+# a task of this cluster stops because a container exited non-zero (a crash or an OOM kill), failed to
+# start (image pull, secret, EFS mount) or was replaced after failing its health check. Routine
+# stops (deployments, scale-in) carry other stop codes and do not match.
+resource "aws_cloudwatch_event_rule" "task_stopped" {
+  name        = "${var.name}-task-stopped-abnormally"
+  description = "An ECS task of ${var.cluster_name} stopped after a crash, a start failure or a failed health check."
+  event_pattern = jsonencode({
+    source        = ["aws.ecs"]
+    "detail-type" = ["ECS Task State Change"]
+    detail = {
+      clusterArn = [local.cluster_arn]
+      lastStatus = ["STOPPED"]
+      "$or" = [
+        { stopCode = ["TaskFailedToStart"] },
+        {
+          stopCode   = ["EssentialContainerExited"]
+          containers = { exitCode = [{ "anything-but" = 0 }] }
+        },
+        { stoppedReason = [{ prefix = "Task failed" }] },
+      ]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "task_stopped" {
+  rule = aws_cloudwatch_event_rule.task_stopped.name
+  arn  = aws_sns_topic.alarms.arn
 }
