@@ -203,6 +203,18 @@ wait_for() {
   pass "$description (${SECONDS}s since start)"
 }
 
+wait_for_quiet() {
+  # wait_for_quiet COMMAND [args...]: poll once a second until it succeeds; return 1 after TIMEOUT.
+  # The caller reports the failure, so it can say what was wrong rather than just that it timed out.
+  local started=$SECONDS
+  until "$@" >/dev/null 2>&1; do
+    if ((SECONDS - started >= TIMEOUT)); then
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 api_is_ready() { curl -fsS --max-time 5 "$API/readyz" | jq -e '.status == "ready"'; }
 ui_is_healthy() { [[ "$(curl -fsS --max-time 5 "$UI/_stcore/health")" = "ok" ]]; }
 
@@ -426,17 +438,25 @@ dashboard_queries_return_series() {
   [[ "$missing" -eq 0 ]]
 }
 
+# prometheus_rules_are_healthy: reads /api/v1/rules into $SMOKE_DIR/rules.json; succeeds once at
+# least 10 alerting rules are loaded and every rule has been evaluated successfully (health ok).
+prometheus_rules_are_healthy() {
+  curl -fsS --max-time 10 "$PROM/api/v1/rules" -o "$SMOKE_DIR/rules.json" || return 1
+  jq -e '[.data.groups[].rules[] | select(.type == "alerting")] | length >= 10' "$SMOKE_DIR/rules.json" >/dev/null \
+    || return 1
+  jq -e '[.data.groups[].rules[] | select(.health != "ok")] | length == 0' "$SMOKE_DIR/rules.json" >/dev/null
+}
+
 check_observability() {
   log "Prometheus and Grafana"
   wait_for "Prometheus is ready" curl -fsS --max-time 5 "$PROM/-/ready"
   wait_for "Prometheus scrapes the API and the worker (both targets up)" prometheus_targets_up
   wait_for "Alertmanager is ready" curl -fsS --max-time 5 "$ALERTMANAGER/-/ready"
   wait_for "Prometheus has discovered Alertmanager" prometheus_sees_alertmanager
-  curl -fsS --max-time 10 "$PROM/api/v1/rules" -o "$SMOKE_DIR/rules.json" || die "could not read /api/v1/rules"
-  jq -e '[.data.groups[].rules[] | select(.type == "alerting")] | length >= 10' "$SMOKE_DIR/rules.json" >/dev/null \
-    || die "fewer than 10 alerting rules loaded"
-  jq -e '[.data.groups[].rules[] | select(.health != "ok")] | length == 0' "$SMOKE_DIR/rules.json" >/dev/null \
-    || die "a rule is unhealthy: $(jq -c '[.data.groups[].rules[] | select(.health != "ok") | .name]' "$SMOKE_DIR/rules.json")"
+  # Prometheus reports health "unknown" for a rule group until its first evaluation, so poll.
+  if ! wait_for_quiet prometheus_rules_are_healthy; then
+    die "rules not loaded and healthy after ${TIMEOUT}s; not ok: $(jq -c '[.data.groups[].rules[]? | select(.health != "ok") | .name]' "$SMOKE_DIR/rules.json" 2>/dev/null || echo unreadable); alerting rules loaded: $(jq '[.data.groups[].rules[]? | select(.type == "alerting")] | length' "$SMOKE_DIR/rules.json" 2>/dev/null || echo unknown)"
+  fi
   pass "all alert rules loaded and evaluate without errors"
   jq -e '[.data.groups[].rules[] | select(.type == "alerting" and .state == "firing")] | length == 0' \
     "$SMOKE_DIR/rules.json" >/dev/null \

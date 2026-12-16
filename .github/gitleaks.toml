@@ -1,7 +1,10 @@
 # gitleaks configuration for CI (`make secrets`) and the pre-commit hook.
-# Default rules plus a narrow allowlist for six historical false positives: fixed dummy role tokens
-# in test fixtures (conftest.py, test_config.py, test_ui.py) and a docstring line in embeddings.py
-# that merely looks like a key.
+# Default rules plus a narrow allowlist for two kinds of false positive:
+#   1. six generic-api-key hits: fixed dummy role tokens in test fixtures (conftest.py,
+#      test_config.py, test_ui.py) and a docstring line in embeddings.py that merely looks like a key;
+#   2. three curl-auth-header hits in README.md: the curl examples that send the published
+#      LOCAL-ONLY compose defaults ("insecure-local-<role>-token"). Only that token shape in
+#      README.md is exempt, so a real bearer token pasted into the README still fails the build.
 # Nothing else is allowlisted; a real secret anywhere else fails the build.
 title = "FabGuard AI"
 
@@ -15,4 +18,15 @@ condition = "AND"
 paths = [
   '''^tests/(conftest|test_config|test_ui)\.py$''',
   '''^src/fabguard/embeddings\.py$''',
+]
+
+[[allowlists]]
+description = "Published LOCAL-ONLY compose default tokens in the README curl examples"
+targetRules = ["curl-auth-header"]
+condition = "AND"
+paths = [
+  '''^README\.md$''',
+]
+regexes = [
+  '''^insecure-local-(producer|analyst|reviewer)-token$''',
 ]

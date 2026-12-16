@@ -117,14 +117,14 @@ up: ## Start the full stack with Docker Compose
 	@mkdir -p runs data
 	docker compose up -d --build
 
-up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090) and Grafana (127.0.0.1:3000)
+up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090), Alertmanager (:9093) and Grafana (:3000)
 	@mkdir -p runs data
 	docker compose --profile observability up -d --build
 
 down: ## Stop the stack, including the observability profile (keeps the volumes)
 	docker compose --profile observability down
 
-smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432/9090/3000 free)
+smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432/9090/9093/3000 free)
 	scripts/smoke_test.sh
 
 # `make scan` saves $(LOCAL_IMAGE) and scans the tarball; CI passes SCAN_TAR for the image it built.
