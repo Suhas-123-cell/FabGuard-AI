@@ -2,16 +2,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 
+import psycopg
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from fabguard.graph import InvestigationGraph, build_langgraph
-from fabguard.llm import LocalTemplateLLM
+from fabguard.llm import LocalTemplateLLM, ScriptedLLM, TransientLLMError
 from fabguard.retrieval import InMemoryRetriever, Passage
-from fabguard.storage import Database
-from fabguard.worker import InvestigationWorker, RuntimeGraphRunner
+from fabguard.storage import Database, event_deliveries
+from fabguard.worker import (
+    InvestigationWorker,
+    RuntimeGraphRunner,
+    ShutdownSignal,
+    WorkerResult,
+    run_loop,
+)
 
 
 def setup_db(tmp_path: Path) -> tuple[Database, str]:
@@ -79,7 +89,6 @@ def test_failed_run_is_reclaimed_and_resumes_same_revision(tmp_path: Path):
 
 def test_each_delivery_targets_its_own_revision(tmp_path: Path):
     db, incident_id = setup_db(tmp_path)
-    second, _ = db.request_investigation(incident_id, request_key="worker:revision2")
     calls = []
 
     def runner(incident, investigation, *, ensure_owned):
@@ -94,6 +103,8 @@ def test_each_delivery_targets_its_own_revision(tmp_path: Path):
 
     worker = InvestigationWorker(db, runner, worker_id="worker-1")
     assert worker.run_once().outcome == "completed"
+    # A new revision can only be requested once the previous one has finished.
+    second, _ = db.request_investigation(incident_id, request_key="worker:revision2")
     assert worker.run_once().outcome == "completed"
     assert calls == [1, second["revision"]]
 
@@ -281,3 +292,220 @@ def test_terminal_retry_budget_marks_incident_failed(tmp_path):
     assert worker.run_once().outcome == "failed"
     assert db.get_incident(incident_id)["state"] == "failed"
     assert worker.run_once().outcome == "idle"
+
+
+def delivery(db: Database) -> dict:
+    with db.engine.connect() as conn:
+        return dict(conn.execute(select(event_deliveries)).mappings().one())
+
+
+def test_provider_outage_is_retried_not_saved_as_insufficient_evidence(runtime_case):
+    """REL-1: a transient LLM failure must not become a permanent 'insufficient' report."""
+    db, incident, passage = runtime_case
+    healthy = LocalTemplateLLM()
+
+    class FlakyLLM:
+        usage = healthy.usage
+
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise TransientLLMError("provider unavailable")
+            return healthy.complete(**kwargs)
+
+    llm = FlakyLLM()
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), llm, adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    worker = InvestigationWorker(db, RuntimeGraphRunner(db, graph), max_attempts=1)
+
+    first = worker.run_once()
+    assert first.outcome == "infrastructure_error"
+    assert db.get_incident(incident["id"])["reports"] == []
+    row = delivery(db)
+    # Released, not failed: the single attempt allowed by max_attempts=1 is not spent.
+    assert row["status"] == "pending" and row["attempts"] == 0
+
+    assert worker.run_once().outcome == "completed"
+    assert [r["status"] for r in db.get_incident(incident["id"])["reports"]] == ["ready"]
+
+
+def test_domain_failure_still_fails_closed_as_a_report(runtime_case):
+    db, incident, passage = runtime_case
+    graph = build_langgraph(
+        InvestigationGraph(
+            InMemoryRetriever([passage]), ScriptedLLM([RuntimeError("bad output")]), adaptive=False
+        ),
+        checkpointer=InMemorySaver(),
+    )
+    assert InvestigationWorker(db, RuntimeGraphRunner(db, graph)).run_once().outcome == "completed"
+    assert db.get_incident(incident["id"])["reports"][0]["status"] == "insufficient_evidence"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.OperationalError("the connection is closed"),
+        psycopg.errors.AdminShutdown("terminating connection due to administrator command"),
+        OperationalError("SELECT 1", {}, Exception("server closed the connection")),
+    ],
+)
+def test_connection_errors_do_not_spend_an_attempt(tmp_path, error):
+    """REL-2: a Postgres restart used to burn all attempts in milliseconds."""
+    db, incident_id = setup_db(tmp_path)
+
+    def broken(incident, investigation, *, ensure_owned):
+        raise error
+
+    worker = InvestigationWorker(db, broken, max_attempts=1, infrastructure_delay_seconds=60)
+    result = worker.run_once()
+    assert result.outcome == "infrastructure_error"
+    row = delivery(db)
+    assert row["status"] == "pending" and row["attempts"] == 0
+    assert row["available_at"] is not None
+    assert db.get_incident(incident_id)["state"] != "failed"
+    assert worker.run_once().outcome == "idle"  # backing off, not hammering
+
+
+def test_failed_attempt_backs_off_before_the_next_claim(tmp_path):
+    db, _ = setup_db(tmp_path)
+
+    def broken(incident, investigation, *, ensure_owned):
+        raise RuntimeError("bad input")
+
+    worker = InvestigationWorker(db, broken, retry_backoff_seconds=30)
+    assert worker.run_once().outcome == "failed"
+    assert worker.run_once().outcome == "idle"
+
+
+def test_failed_attempt_logs_message_and_traceback(tmp_path, caplog):
+    """REL-10: the cause used to reach only the database."""
+    db, incident_id = setup_db(tmp_path)
+
+    def broken(incident, investigation, *, ensure_owned):
+        raise RuntimeError("provider said no: detail-1234")
+
+    with caplog.at_level(logging.WARNING, logger="fabguard.worker"):
+        InvestigationWorker(db, broken).run_once()
+    record = next(r for r in caplog.records if r.getMessage() == "investigation attempt failed")
+    assert record.exc_info and "detail-1234" in str(record.exc_info[1])
+    assert record.incident_id == incident_id and "detail-1234" in record.error_message
+
+
+def test_contended_incident_is_released_with_a_delay(tmp_path):
+    """REL-4: a contended oldest delivery used to be re-claimed in a tight loop."""
+    db, incident_id = setup_db(tmp_path)
+    worker = InvestigationWorker(
+        db, lambda *a, **k: None, worker_id="worker-b", contended_delay_seconds=30
+    )
+    with db.incident_lock(incident_id) as held:
+        assert held is not None
+        assert worker.run_once().outcome == "contended"
+    row = delivery(db)
+    assert row["status"] == "pending" and row["attempts"] == 0 and row["available_at"]
+    assert worker.run_once().outcome == "idle"
+
+
+class RecordingShutdown(ShutdownSignal):
+    def __init__(self):
+        super().__init__(grace_seconds=1)
+        self.waits: list[float] = []
+
+    def wait(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        return super().wait(timeout)
+
+
+class ScriptedWorker:
+    def __init__(self, outcomes, shutdown):
+        self.outcomes = list(outcomes)
+        self.shutdown = shutdown
+
+    def run_once(self):
+        outcome = self.outcomes.pop(0)
+        if not self.outcomes:
+            self.shutdown.request()
+        return WorkerResult(outcome)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "contended", "lease_lost", "dead", "idle"])
+def test_loop_pauses_after_every_outcome_except_completed(outcome):
+    shutdown = RecordingShutdown()
+    worker = ScriptedWorker(["completed", outcome], shutdown)
+    code = run_loop(worker, shutdown, poll_seconds=1.0, once=False, emit=lambda _: None)
+    assert code == 0
+    assert len(shutdown.waits) == 1 and shutdown.waits[0] >= 1.0
+
+
+def test_loop_exits_nonzero_after_repeated_infrastructure_errors():
+    shutdown = RecordingShutdown()
+    worker = ScriptedWorker(["infrastructure_error"] * 9, shutdown)
+    code = run_loop(
+        worker,
+        shutdown,
+        poll_seconds=0.1,
+        once=False,
+        emit=lambda _: None,
+        max_infrastructure_errors=3,
+    )
+    assert code == 1
+    assert len(worker.outcomes) == 6  # stopped after three, did not keep going
+
+
+def test_loop_recovers_when_infrastructure_comes_back():
+    shutdown = RecordingShutdown()
+    worker = ScriptedWorker(
+        [
+            "infrastructure_error",
+            "infrastructure_error",
+            "completed",
+            "infrastructure_error",
+            "idle",
+        ],
+        shutdown,
+    )
+    code = run_loop(
+        worker,
+        shutdown,
+        poll_seconds=0.1,
+        once=False,
+        emit=lambda _: None,
+        max_infrastructure_errors=3,
+    )
+    assert code == 0
+
+
+def test_claim_failure_is_an_infrastructure_error_not_a_crash(tmp_path):
+    db, _ = setup_db(tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    db.claim_event = refuse  # type: ignore[method-assign]
+    assert InvestigationWorker(db, lambda *a, **k: None).run_once().outcome == (
+        "infrastructure_error"
+    )
+
+
+def test_heartbeat_is_beaten_at_every_ownership_check(tmp_path):
+    db, _ = setup_db(tmp_path)
+    beats = []
+
+    def runner(incident, investigation, *, ensure_owned):
+        before = len(beats)
+        ensure_owned()
+        assert len(beats) == before + 1
+        db.save_report(
+            incident["id"],
+            revision=investigation["revision"],
+            status="ready",
+            content={},
+            ticket_draft={"title": "Inspect"},
+        )
+
+    worker = InvestigationWorker(db, runner, heartbeat=lambda: beats.append(1))
+    assert worker.run_once().outcome == "completed"

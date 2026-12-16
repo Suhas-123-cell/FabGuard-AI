@@ -116,3 +116,60 @@ def test_wav_and_pcm_inputs_are_resampled_to_42_khz(tmp_path):
     assert abs(sum(len(chunk) for chunk in chunks) - 2 * SAMPLE_RATE_HZ) <= len(chunks)
     with pytest.raises(ValueError, match="channel"):
         next(read_wav(path, channel=2))
+
+
+def test_failed_submission_is_recorded_and_the_stream_keeps_flowing(tmp_path):
+    """REL-5: an API restart used to kill the monitor at the moment an alarm fired."""
+    import httpx
+
+    attempts = []
+
+    def unreachable(artifact):
+        attempts.append(artifact["artifact_id"])
+        raise httpx.ConnectError("connection refused")
+
+    events = _events(
+        _machine(100, fault_after=80),
+        tmp_path,
+        submit=unreachable,
+        submit_attempts=3,
+        sleep=lambda _: None,
+    )
+    alarm = next(e for e in events if e["event"] == "alarm")
+    assert len(attempts) == 3 and len(set(attempts)) == 1  # same artifact, retried
+    assert "ConnectError" in alarm["submission"]["error"]
+    assert Path(alarm["artifact_path"]).is_file()  # evidence is still on disk
+    assert events[-1]["t_seconds"] > alarm["t_seconds"]  # and the stream was fully consumed
+
+
+def test_transient_submission_failure_is_retried_to_success(tmp_path):
+    import httpx
+
+    calls = []
+
+    def flaky(artifact):
+        calls.append(1)
+        if len(calls) < 3:
+            raise httpx.ConnectError("connection refused")
+        return {"created": True}
+
+    events = _events(_machine(100, fault_after=80), tmp_path, submit=flaky, sleep=lambda _: None)
+    alarm = next(e for e in events if e["event"] == "alarm")
+    assert alarm["submission"] == {"created": True} and len(calls) == 3
+
+
+def test_client_error_is_not_retried(tmp_path):
+    import httpx
+
+    calls = []
+
+    def rejected(artifact):
+        calls.append(1)
+        request = httpx.Request("POST", "http://api/v1/events")
+        raise httpx.HTTPStatusError(
+            "422", request=request, response=httpx.Response(422, request=request)
+        )
+
+    events = _events(_machine(100, fault_after=80), tmp_path, submit=rejected, sleep=lambda _: None)
+    alarm = next(e for e in events if e["event"] == "alarm")
+    assert len(calls) == 1 and "422" in alarm["submission"]["error"]

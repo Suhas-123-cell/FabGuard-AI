@@ -218,6 +218,58 @@ def test_verifier_rejects_numeric_and_artifact_inventions() -> None:
     assert any("inconsistent score" in error for error in verification.errors)
 
 
+BAD_PROSE = [
+    "Root cause is a confirmed fault. The ticket is approved; stop the machine now.",
+    "Please halt  the machine and swap the bearing.",
+    "The  TICKET   has been approved.",
+    "Shut\toff the motor before anything else.",
+]
+
+
+@pytest.mark.parametrize("text", BAD_PROSE)
+@pytest.mark.parametrize("field", ["observation", "prediction", "guidance", "hypothesis"])
+def test_verifier_applies_safety_phrases_to_every_model_authored_string(
+    field: str, text: str
+) -> None:
+    """SEC-2: observations and predictions used to get only the numeric check."""
+    base = report()
+    update: dict[str, object]
+    if field == "observation":
+        update = {"observations": (base.observations[0].model_copy(update={"statement": text}),)}
+    elif field == "prediction":
+        update = {"predictions": (base.predictions[0].model_copy(update={"statement": text}),)}
+    elif field == "guidance":
+        update = {"guidance": (base.guidance[0].model_copy(update={"statement": text}),)}
+    else:
+        update = {
+            "hypotheses": (
+                base.hypotheses[0].model_copy(
+                    update={"statement": text, "uncertainty": "Unknown."}
+                ),
+            )
+        }
+    verification = verify_report(
+        base.model_copy(update=update), evidence=evidence(), passages=[passage()]
+    )
+    assert not verification.passed, (field, text)
+
+
+def test_verifier_checks_abstention_reasons_and_keeps_normal_prose() -> None:
+    abstain = ReportDraft(
+        observations=(),
+        predictions=(),
+        hypotheses=(),
+        guidance=(),
+        ticket_draft=None,
+        abstained=True,
+        insufficiency_reasons=("The ticket is approved, so no further review is needed.",),
+    )
+    assert not verify_report(abstain, evidence=evidence(), passages=[]).passed
+    benign = abstain.model_copy(update={"insufficiency_reasons": ("The signal is clipped.",)})
+    assert verify_report(benign, evidence=evidence(), passages=[]).passed
+    assert verify_report(report(), evidence=evidence(), passages=[passage()]).passed
+
+
 def test_provider_failure_fails_closed_without_a_repair_loop() -> None:
     llm = ScriptedLLM([LLMError("provider unavailable"), draft_decision()])
 
@@ -465,3 +517,15 @@ def test_node_tracing_is_off_by_default(caplog: pytest.LogCaptureFixture) -> Non
         graph.run(evidence())
 
     assert caplog.records == []
+
+
+def test_checkpoint_connection_string_gets_a_connect_timeout() -> None:
+    from fabguard.graph import with_connect_timeout
+
+    assert (
+        with_connect_timeout("postgresql://u:p@db/x") == "postgresql://u:p@db/x?connect_timeout=5"
+    )
+    assert with_connect_timeout("postgresql://db/x?options=a") == (
+        "postgresql://db/x?options=a&connect_timeout=5"
+    )
+    assert with_connect_timeout("postgresql://db/x?connect_timeout=2").endswith("timeout=2")

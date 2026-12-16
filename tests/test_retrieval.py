@@ -235,3 +235,26 @@ def test_postgres_vectors_from_another_embedder_are_ignored(postgres_runtime) ->
     stale.embedder_name = "some-other-model"
 
     assert stale.search("inner race defect") == []
+
+
+def test_embedder_mismatch_fails_loudly_instead_of_degrading_to_full_text(caplog):
+    """REL-7: a worker configured for bge on a hash-built index used to lose vector search."""
+    from fabguard.retrieval import EmbedderMismatch, check_embedder_counts
+
+    check_embedder_counts({"hash": 58}, "hash")
+    with pytest.raises(EmbedderMismatch, match="FABGUARD_EMBEDDER"):
+        check_embedder_counts({"hash": 58}, "bge")
+    with caplog.at_level("WARNING", logger="fabguard.retrieval"):
+        check_embedder_counts({"hash": 3, "bge": 55}, "bge")
+        check_embedder_counts({}, "bge")
+    assert "3 reference passages" in caplog.text and "index is empty" in caplog.text
+
+
+def test_verify_indexed_embedder_against_a_real_index(postgres_runtime):
+    from fabguard.retrieval import EmbedderMismatch, verify_indexed_embedder
+
+    settings, _ = postgres_runtime
+    expected = len(ingest_documents(load_reference_corpus("references/corpus.json")))
+    assert verify_indexed_embedder(settings.database_url, "hash") == {"hash": expected}
+    with pytest.raises(EmbedderMismatch):
+        verify_indexed_embedder(settings.database_url, "bge")

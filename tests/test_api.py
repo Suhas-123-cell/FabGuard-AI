@@ -182,3 +182,43 @@ def test_readiness_fails_when_migrations_are_missing(tmp_path):
     response = client.get("/health")
     assert response.status_code == 503
     assert response.json() == {"detail": "runtime database unavailable"}
+
+
+def test_second_investigation_while_one_is_pending_is_a_409(api):
+    """SEC-5: distinct Idempotency-Keys must not queue unbounded revisions."""
+    client, _, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    url = f"/v1/incidents/{incident_id}/investigations"
+    # The ingest already queued revision 1, so any new key conflicts until it finishes.
+    for key in ("analyst:retry-0001", "analyst:retry-0002"):
+        response = client.post(url, headers={**auth("analyst-token"), "Idempotency-Key": key})
+        assert response.status_code == 409
+        assert "in progress" in response.json()["detail"]
+    detail = client.get(f"/v1/incidents/{incident_id}", headers=auth("analyst-token")).json()
+    assert [item["revision"] for item in detail["investigations"]] == [1]
+
+
+def test_missing_artifact_file_is_a_503_not_a_generic_500(api):
+    client, db, artifact_id = api
+    for path in (db.artifact_root / "objects").iterdir():
+        path.unlink()
+    body = {
+        "evidence_artifact_id": artifact_id,
+        "prediction": {
+            "score": 0.9,
+            "threshold": 0.5,
+            "decision": "abnormal",
+            "evaluation_scope": "s",
+        },
+        "evidence_version": "ev1",
+        "model_version": "m1",
+        "graph_version": "g1",
+        "prompt_version": "p1",
+    }
+    response = client.post(
+        "/v1/events",
+        json=body,
+        headers={**auth("producer-token"), "Idempotency-Key": "event:api-9999"},
+    )
+    assert response.status_code == 503
+    assert response.json() == {"detail": "artifact storage unavailable"}

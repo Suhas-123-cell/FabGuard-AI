@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select, update
 
-from fabguard.storage import Conflict, Database, StaleRevision
+from fabguard.storage import (
+    ArtifactUnavailable,
+    Conflict,
+    Database,
+    StaleRevision,
+    event_deliveries,
+    utcnow,
+)
 
 
 @pytest.fixture
@@ -177,3 +186,131 @@ def test_released_event_keeps_its_attempt_budget(db: Database):
     claimed = db.claim_event("worker-a")
     assert claimed is not None
     assert db.fail_event(claimed.id, "worker-a", "boom", max_attempts=2) == "pending"
+
+
+def expire_lease(db: Database, event_id: str) -> None:
+    with db.engine.begin() as conn:
+        conn.execute(
+            update(event_deliveries)
+            .where(event_deliveries.c.id == event_id)
+            .values(lease_expires_at=utcnow() - timedelta(seconds=5))
+        )
+
+
+def test_delivery_that_keeps_killing_its_worker_is_dead_lettered(db: Database):
+    """SEC-3 / REL-3: attempts are enforced when an expired lease is reclaimed."""
+    incident, _ = ingest(db, artifact(db))
+    claimed_attempts = []
+    for _ in range(3):
+        event = db.claim_event("worker-a", max_attempts=3)
+        assert event is not None
+        claimed_attempts.append(event.attempts)
+        db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+        expire_lease(db, event.id)  # the worker was OOM-killed: no fail_event, no release
+    assert claimed_attempts == [1, 2, 3]
+
+    assert db.claim_event("worker-b", max_attempts=3) is None
+    with db.engine.connect() as conn:
+        row = conn.execute(select(event_deliveries)).mappings().one()
+    assert row["status"] == "dead" and "attempts" in row["last_error"]
+    assert db.get_investigation_revision(incident["id"], 1)["status"] == "failed"
+    assert db.get_incident(incident["id"])["state"] == "failed"
+    assert db.claim_event("worker-b", max_attempts=3) is None
+
+
+def test_dead_lettering_skips_to_the_next_claimable_delivery(db: Database):
+    first, _ = ingest(db, artifact(db), key="event:00000001")
+    second, _ = ingest(db, artifact(db), key="event:00000002")
+    for _ in range(2):
+        event = db.claim_event("worker-a", max_attempts=2)
+        assert event is not None and event.incident_id == first["id"]
+        expire_lease(db, event.id)
+    follow_up = db.claim_event("worker-b", max_attempts=2)
+    assert follow_up is not None and follow_up.incident_id == second["id"]
+    assert db.get_incident(first["id"])["state"] == "failed"
+
+
+def test_released_event_waits_out_its_delay(db: Database):
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a")
+    assert event is not None
+    db.release_event(event.id, "worker-a", "incident is locked", delay_seconds=60)
+    assert db.claim_event("worker-b") is None
+    with db.engine.begin() as conn:
+        conn.execute(update(event_deliveries).values(available_at=utcnow() - timedelta(seconds=1)))
+    assert db.claim_event("worker-b") is not None
+
+
+def test_failed_event_backs_off_before_its_next_attempt(db: Database):
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a")
+    assert event is not None
+    assert db.fail_event(event.id, "worker-a", "boom", retry_delay_seconds=60) == "pending"
+    assert db.claim_event("worker-b") is None
+
+
+def test_contended_delivery_does_not_block_younger_incidents(db: Database):
+    """REL-4: a delayed oldest delivery must not hide the ones queued behind it."""
+    first, _ = ingest(db, artifact(db), key="event:00000001")
+    second, _ = ingest(db, artifact(db), key="event:00000002")
+    event = db.claim_event("worker-a")
+    assert event is not None and event.incident_id == first["id"]
+    db.release_event(event.id, "worker-a", "incident is locked", delay_seconds=30)
+    follow_up = db.claim_event("worker-b")
+    assert follow_up is not None and follow_up.incident_id == second["id"]
+
+
+def test_second_investigation_is_refused_while_one_is_in_flight(db: Database):
+    """SEC-5: an analyst cannot queue unbounded revisions or make a report stale."""
+    incident, _ = ingest(db, artifact(db))
+    # Revision 1 is still pending, so a different key must conflict.
+    with pytest.raises(Conflict, match="in progress"):
+        db.request_investigation(incident["id"], request_key="analyst:retry-0001")
+    revision = db.get_investigation_revision(incident["id"], 1)
+    db.mark_investigation_running(revision["id"])
+    with pytest.raises(Conflict, match="in progress"):
+        db.request_investigation(incident["id"], request_key="analyst:retry-0002")
+    db.save_report(
+        incident["id"], revision=1, status="ready", content={}, ticket_draft={"title": "t"}
+    )
+    created, was_created = db.request_investigation(
+        incident["id"], request_key="analyst:retry-0003"
+    )
+    assert was_created and created["revision"] == 2
+
+
+def test_in_flight_guard_keeps_idempotent_replay_of_the_same_key(db: Database):
+    incident, _ = ingest(db, artifact(db))
+    db.save_report(
+        incident["id"], revision=1, status="ready", content={}, ticket_draft={"title": "t"}
+    )
+    first, created = db.request_investigation(incident["id"], request_key="analyst:retry-0001")
+    again, created_again = db.request_investigation(
+        incident["id"], request_key="analyst:retry-0001"
+    )
+    assert created and not created_again and again["id"] == first["id"]
+
+
+def test_missing_artifact_file_is_reported_as_missing_not_corrupt(db: Database):
+    """REL-8: a worker without the shared volume must see the real cause."""
+    artifact_id = artifact(db)
+    for path in (db.artifact_root / "objects").iterdir():
+        path.unlink()
+    with pytest.raises(ArtifactUnavailable, match="missing"):
+        db.resolve_artifact(artifact_id)
+
+
+def test_postgres_engine_options_keep_url_options_and_add_timeouts():
+    """REL-6: bounded connect and statement time, without clobbering a search_path option."""
+    from fabguard.storage import _engine_options
+
+    plain = _engine_options("postgresql+psycopg://u:p@db/fabguard")
+    args = plain["connect_args"]
+    assert args["connect_timeout"] == 5
+    assert "statement_timeout=30000" in args["options"]
+    assert "idle_in_transaction_session_timeout=60000" in args["options"]
+    assert plain["pool_pre_ping"] and plain["pool_timeout"] == 30 and plain["pool_recycle"] == 1800
+
+    scoped = _engine_options("postgresql+psycopg://u:p@db/fabguard?options=-csearch_path%3Dtest")
+    assert scoped["connect_args"]["options"].startswith("-csearch_path=test ")
+    assert _engine_options("sqlite:///x.db") == {"pool_pre_ping": True}

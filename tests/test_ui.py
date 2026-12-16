@@ -27,6 +27,7 @@ def test_streamlit_replay_incident_results_and_revision(
         "FABGUARD_PRODUCER_TOKEN": settings.producer_token,
         "FABGUARD_ANALYST_TOKEN": settings.analyst_token,
         "FABGUARD_REVIEWER_TOKEN": settings.reviewer_token,
+        "FABGUARD_UI_ALLOW_APPROVE": "1",
     }
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
@@ -74,3 +75,66 @@ def test_streamlit_missing_artifacts_shows_setup_message(tmp_path, monkeypatch):
     app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py")).run()
     assert not app.exception
     assert "manifest or model is missing" in app.warning[0].value
+
+
+def _incident_with_ticket_draft():
+    return {
+        "id": "3f9cb2a8-e76c-4ce0-82da-ab6cd269b37f",
+        "state": "review",
+        "prediction": {},
+        "evidence_version": "e1",
+        "model_version": "m1",
+        "graph_version": "g1",
+        "prompt_version": "p1",
+        "investigations": [{"revision": 1, "status": "completed"}],
+        "tickets": [],
+        "reports": [
+            {
+                "revision": 1,
+                "status": "ready",
+                "content": {},
+                "ticket_draft": {"title": "Inspect bearing"},
+            }
+        ],
+    }
+
+
+def _incident_view(monkeypatch, tmp_path, *, allow: bool):
+    import httpx
+
+    posts = []
+    monkeypatch.setenv("FABGUARD_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("FABGUARD_MODEL", str(tmp_path / "missing.joblib"))
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-fixture-012345")
+    monkeypatch.setenv("FABGUARD_REVIEWER_TOKEN", "reviewer-fixture-012345")
+    if allow:
+        monkeypatch.setenv("FABGUARD_UI_ALLOW_APPROVE", "1")
+    else:
+        monkeypatch.delenv("FABGUARD_UI_ALLOW_APPROVE", raising=False)
+
+    def fake_get(url, headers=None, timeout=None):
+        posts.append(("GET", headers["Authorization"]))
+        request = httpx.Request("GET", url)
+        return httpx.Response(200, json=_incident_with_ticket_draft(), request=request)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("Incident").run()
+    app.text_input[0].set_value("3f9cb2a8-e76c-4ce0-82da-ab6cd269b37f").run()
+    click(app, "Load / refresh incident")
+    return app, posts
+
+
+def test_ui_without_opt_in_has_no_approve_button_and_never_uses_the_reviewer_token(
+    monkeypatch, tmp_path
+):
+    """SEC-1: an unauthenticated UI must not be able to approve tickets."""
+    app, calls = _incident_view(monkeypatch, tmp_path, allow=False)
+    assert [b for b in app.button if b.label == "Approve concrete ticket draft"] == []
+    assert any("Approval is disabled" in item.value for item in app.info)
+    assert calls and all(token == "Bearer analyst-fixture-012345" for _, token in calls)
+
+
+def test_ui_offers_approval_only_when_explicitly_enabled(monkeypatch, tmp_path):
+    app, _ = _incident_view(monkeypatch, tmp_path, allow=True)
+    assert [b for b in app.button if b.label == "Approve concrete ticket draft"]

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -93,7 +93,27 @@ class RuntimeSettings(BaseSettings):
     producer_token: str | None = None
     analyst_token: str | None = None
     reviewer_token: str | None = None
+    # The Streamlit UI has no login. Only when this is true does it load the reviewer token and
+    # offer an Approve button, so enable it for a local demo bound to 127.0.0.1 and nowhere else.
+    ui_allow_approve: bool = False
     reviewer_subject: str = Field(default="local-reviewer", min_length=1, max_length=100)
+    log_format: Literal["json", "text"] = "text"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    # 0 disables the worker's Prometheus endpoint (compose, Kubernetes and AWS set 9100).
+    worker_metrics_port: int = Field(default=0, ge=0, le=65535)
+    # After SIGTERM/SIGINT an in-flight investigation may keep running for this long; at the
+    # next graph-node boundary after it elapses the delivery is released (not failed).
+    worker_shutdown_grace_seconds: int = Field(default=20, ge=0)
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _lower_log_format(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _upper_log_level(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
 
     @property
     def checkpoint_url(self) -> str:

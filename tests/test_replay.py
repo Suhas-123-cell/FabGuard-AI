@@ -94,3 +94,26 @@ def test_replay_scores_opaque_recording_without_label_leakage(tmp_path):
             recording_id="opaque-recording-1",
             output_directory=tmp_path / "tampered-artifacts",
         )
+
+
+def test_missing_model_file_is_named_not_reported_as_a_missing_sidecar(tmp_path):
+    source = tmp_path / "recording.csv"
+    np.savetxt(source, np.zeros((200, 5)), delimiter=",")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "recording_id": "r1",
+                        "canonical_path": str(source),
+                        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                        "technically_usable": True,
+                    }
+                ]
+            }
+        )
+    )
+    missing = tmp_path / "runs" / "model.joblib"
+    with pytest.raises(ValueError, match=r"model file .*model\.joblib not found.*fabguard-train"):
+        replay_recording(manifest_path=manifest, model_path=missing, recording_id="r1")

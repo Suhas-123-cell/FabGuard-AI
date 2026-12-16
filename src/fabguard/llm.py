@@ -7,6 +7,7 @@ model for repair.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
@@ -15,7 +16,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -391,16 +392,41 @@ class OpenAICompatibleLLM:
             ) from exc
 
 
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _read_within_deadline(response: Any, deadline: float, monotonic: Callable[[], float]) -> bytes:
+    """Read a body in chunks so the *whole* call, not each socket read, honours the deadline.
+
+    ``urlopen(timeout=)`` bounds each blocking socket operation only; a provider trickling
+    bytes would otherwise keep one call alive far past ``llm_timeout_seconds``.
+    """
+    body = bytearray()
+    while True:
+        if monotonic() > deadline:
+            raise TimeoutError("provider response exceeded the call deadline")
+        chunk = response.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            return bytes(body)
+        body += chunk
+        if len(body) > _MAX_RESPONSE_BYTES:
+            raise InvalidStructuredOutput("provider response was too large")
+
+
 def _default_transport(
     url: str,
     headers: Mapping[str, str],
     body: bytes,
     timeout: float,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> Mapping[str, object]:
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+    deadline = monotonic() + timeout
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            decoded = json.loads(response.read().decode("utf-8"))
+            decoded = json.loads(_read_within_deadline(response, deadline, monotonic))
     except urllib.error.HTTPError as exc:
         if exc.code in {408, 409, 429} or exc.code >= 500:
             try:
@@ -411,9 +437,11 @@ def _default_transport(
                 f"provider returned HTTP {exc.code}", retry_after=retry_after
             ) from exc
         raise LLMError(f"provider returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (OSError, http.client.HTTPException) as exc:
+        # URLError, TimeoutError, ConnectionResetError, IncompleteRead and friends: all
+        # network-level, including failures that happen while the body is being read.
         raise TransientLLMError("provider request timed out or failed") from exc
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:  # JSONDecodeError and UnicodeDecodeError
         raise InvalidStructuredOutput("provider response was not JSON") from exc
     if not isinstance(decoded, Mapping):
         raise InvalidStructuredOutput("provider response root was not an object")

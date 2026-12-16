@@ -17,16 +17,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import sys
+import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from math import gcd
 from pathlib import Path
 from typing import Any, BinaryIO
 
+import httpx
 import numpy as np
 import soundfile
 from scipy.signal import resample_poly
+from sqlalchemy.exc import SQLAlchemyError
 
 from fabguard.alerting import DEFAULT_ALERT_RULE
 from fabguard.calibration import MIN_BASELINE_WINDOWS, InsufficientBaseline
@@ -215,12 +219,42 @@ class Monitor:
         }
 
 
+logger = logging.getLogger(__name__)
+
+
+def _submit_with_retry(
+    submit: Any, artifact: dict[str, Any], *, attempts: int, sleep: Any
+) -> dict[str, Any]:
+    """Submit an alarm, retrying outages; never raise into the live stream.
+
+    The idempotency key is derived from the artifact id, so retrying is safe. Client errors
+    (4xx) are not retried: repeating a rejected request cannot help. A final failure is
+    returned as ``{"error": ...}`` and the artifact stays on disk for a later manual submit.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return submit(artifact)
+        except (httpx.HTTPError, SQLAlchemyError, OSError) as exc:
+            client_error = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
+            logger.warning(
+                "alarm submission failed",
+                exc_info=True,
+                extra={"artifact_id": artifact["artifact_id"], "attempt": attempt},
+            )
+            if client_error or attempt == attempts:
+                return {"error": f"{type(exc).__name__}: {exc}"}
+            sleep(min(30.0, 2.0**attempt))
+    return {"error": "no submission attempt was made"}
+
+
 def run(
     chunks: Iterable[np.ndarray],
     monitor: Monitor,
     *,
     output_directory: str | Path,
     submit: Any = None,
+    submit_attempts: int = 4,
+    sleep: Any = time.sleep,
 ) -> Iterator[dict[str, Any]]:
     for chunk in chunks:
         for event in monitor.feed(chunk):
@@ -233,7 +267,9 @@ def run(
                 artifact["artifact_path"] = str(path.resolve())
                 event["artifact_path"] = artifact["artifact_path"]
                 if submit is not None:
-                    event["submission"] = submit(artifact)
+                    event["submission"] = _submit_with_retry(
+                        submit, artifact, attempts=submit_attempts, sleep=sleep
+                    )
             yield event
 
 

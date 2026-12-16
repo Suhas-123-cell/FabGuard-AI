@@ -10,11 +10,16 @@ import httpx
 import pytest
 from sqlalchemy import text
 
-from fabguard.graph import InvestigationGraph, build_langgraph, postgres_saver_factory
-from fabguard.llm import LocalTemplateLLM
+from fabguard.graph import (
+    InvestigationGraph,
+    build_langgraph,
+    pooled_postgres_saver,
+    postgres_saver_factory,
+)
+from fabguard.llm import LocalTemplateLLM, TransientLLMError
 from fabguard.replay import register_and_submit
 from fabguard.retrieval import postgres_retriever
-from fabguard.worker import InvestigationWorker, RuntimeGraphRunner
+from fabguard.worker import InvestigationWorker, RuntimeGraphRunner, ShutdownSignal
 
 
 def submit(replay, settings, url):
@@ -125,3 +130,101 @@ def test_process_crash_resumes_postgres_worker(live_api, replay_fixture, crash_p
     report = db.get_incident(incident_id)["reports"][0]
     assert report["status"] == "ready"
     assert report["content"]["retrieval_count"] == report["content"]["llm_call_count"] == 1
+
+
+class OnceFlakyLLM:
+    """Delegates to the offline template LLM; the first call hits a provider outage."""
+
+    def __init__(self):
+        self.inner = LocalTemplateLLM()
+        self.usage = self.inner.usage
+        self.calls = 0
+
+    def complete(self, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise TransientLLMError("provider unavailable")
+        return self.inner.complete(**kwargs)
+
+
+def test_provider_outage_resumes_from_the_postgres_checkpoint(live_api, replay_fixture):
+    """REL-1 against real PostgreSQL: the retry resumes at the planner, retrieval is not redone."""
+    url, settings, db = live_api
+    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
+    llm = OnceFlakyLLM()
+    with pooled_postgres_saver(settings.checkpoint_url) as saver:
+        graph = build_langgraph(
+            InvestigationGraph(postgres_retriever(settings.database_url), llm, adaptive=False),
+            checkpointer=saver,
+        )
+        worker = InvestigationWorker(db, RuntimeGraphRunner(db, graph), max_attempts=3)
+        assert worker.run_once().outcome == "infrastructure_error"
+        assert db.get_incident(incident_id)["reports"] == []
+        assert worker.run_once().outcome == "completed"
+    report = db.get_incident(incident_id)["reports"][0]
+    assert report["status"] == "ready"
+    assert report["content"]["retrieval_count"] == 1
+
+
+def test_sigterm_grace_expiry_releases_at_a_node_boundary_and_another_worker_resumes(
+    live_api, replay_fixture
+):
+    """The unverified part of the shutdown contract: a real graph, a real checkpointer."""
+    url, settings, db = live_api
+    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
+    shutdown = ShutdownSignal(grace_seconds=0)
+
+    class ShutdownDuringPlanner(LocalTemplateLLM):
+        done = False
+
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if not self.done:
+                self.done = True
+                shutdown.request()
+            return result
+
+    llm = ShutdownDuringPlanner()
+    with pooled_postgres_saver(settings.checkpoint_url) as saver:
+        graph = build_langgraph(
+            InvestigationGraph(postgres_retriever(settings.database_url), llm, adaptive=False),
+            checkpointer=saver,
+        )
+        first = InvestigationWorker(
+            db, RuntimeGraphRunner(db, graph), worker_id="draining", shutdown=shutdown
+        )
+        assert first.run_once().outcome == "released"
+        assert db.get_incident(incident_id)["reports"] == []
+        with db.engine.connect() as connection:
+            row = connection.execute(
+                text("SELECT status, attempts FROM event_deliveries WHERE incident_id = :i"),
+                {"i": incident_id},
+            ).one()
+        assert tuple(row) == ("pending", 0)
+        second = InvestigationWorker(db, RuntimeGraphRunner(db, graph), worker_id="replacement")
+        assert second.run_once().outcome == "completed"
+    assert db.get_incident(incident_id)["reports"][0]["status"] == "ready"
+
+
+def test_delivery_that_kills_every_worker_is_dead_lettered_on_postgres(live_api, replay_fixture):
+    """SEC-3 / REL-3 against real PostgreSQL (FOR UPDATE SKIP LOCKED path)."""
+    url, settings, db = live_api
+    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
+    for expected in (1, 2, 3):
+        event = db.claim_event("doomed", lease_seconds=60, max_attempts=3)
+        assert event is not None and event.attempts == expected
+        with db.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE event_deliveries SET lease_expires_at = now() - interval '1 second' "
+                    "WHERE incident_id = :i"
+                ),
+                {"i": incident_id},
+            )
+    assert db.claim_event("survivor", max_attempts=3) is None
+    assert db.get_incident(incident_id)["state"] == "failed"
+    with db.engine.connect() as connection:
+        status = connection.execute(
+            text("SELECT status FROM event_deliveries WHERE incident_id = :i"), {"i": incident_id}
+        ).scalar_one()
+    assert status == "dead"

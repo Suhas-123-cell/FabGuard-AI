@@ -1,17 +1,27 @@
 """Narrow FastAPI surface for ingestion, review, and human approval."""
 
 import hmac
+import logging
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from .config import RuntimeSettings
+from .observability import (
+    ApiMetrics,
+    BoundedCall,
+    DeadlineExceeded,
+    RequestContextMiddleware,
+    configure_logging,
+)
 from .storage import (
+    ArtifactUnavailable,
     Conflict,
     Database,
     NotFound,
@@ -20,6 +30,8 @@ from .storage import (
     validate_artifact_id,
     validate_key,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -66,10 +78,15 @@ def create_app(
     api_keys: dict[str, Principal],
     graph_version: str | None = None,
     prompt_version: str | None = None,
+    readiness_timeout_seconds: float = 3.0,
 ) -> FastAPI:
     """Build an app with explicit dependencies; secrets never have defaults."""
     app = FastAPI(title="FabGuard API", version="1.0")
     app.state.database = database
+    metrics = ApiMetrics(database)
+    app.state.metrics = metrics
+    app.add_middleware(RequestContextMiddleware, metrics=metrics)
+    readiness_probe = BoundedCall(readiness_timeout_seconds)
 
     def get_principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
         if not authorization or not authorization.startswith("Bearer "):
@@ -107,15 +124,39 @@ def create_app(
     async def conflict(_: Request, exc: Conflict):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
+    @app.exception_handler(ArtifactUnavailable)
+    async def artifact_unavailable(_: Request, exc: ArtifactUnavailable):
+        logger.error("artifact storage unavailable", extra={"error": str(exc)})
+        return JSONResponse(status_code=503, content={"detail": "artifact storage unavailable"})
+
     @app.exception_handler(SQLAlchemyError)
     async def database_unavailable(_: Request, exc: SQLAlchemyError):
         return JSONResponse(status_code=503, content={"detail": "runtime database unavailable"})
 
+    @app.get("/livez")
+    async def livez():
+        """Process liveness only: no database, so an outage never restarts the pod."""
+        return {"status": "alive"}
+
+    @app.get("/readyz")
     @app.get("/health")
-    def health():
-        with database.engine.connect() as connection:
-            connection.execute(select(event_deliveries.c.id).limit(1))
+    def readyz():
+        """Readiness: the schema must be queryable. ``/health`` is the legacy alias."""
+
+        def check() -> None:
+            with database.engine.connect() as connection:
+                connection.execute(select(event_deliveries.c.id).limit(1))
+
+        try:
+            readiness_probe(check)
+        except (SQLAlchemyError, DeadlineExceeded) as exc:
+            logger.warning("readiness check failed", extra={"error": type(exc).__name__})
+            return JSONResponse(status_code=503, content={"detail": "runtime database unavailable"})
         return {"status": "ready"}
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics():
+        return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_PLAIN_0_0_4)
 
     @app.post("/v1/events", status_code=201)
     def ingest_event(
@@ -144,8 +185,16 @@ def create_app(
                 graph_version=pinned_graph,
                 prompt_version=pinned_prompt,
             )
+        except NotFound:
+            metrics.events_ingested.labels("not_found").inc()
+            raise
+        except Conflict:
+            metrics.events_ingested.labels("conflict").inc()
+            raise
         except ValueError as exc:
+            metrics.events_ingested.labels("rejected").inc()
             raise HTTPException(422, str(exc)) from exc
+        metrics.events_ingested.labels("created" if created else "duplicate").inc()
         if not created:
             response.status_code = status.HTTP_200_OK
         return {"created": created, "incident": incident}
@@ -194,8 +243,19 @@ def create_app(
                 action=body.action,
                 idempotency_key=idempotency_key,
             )
+        except StaleRevision:
+            metrics.approvals.labels("stale_revision").inc()
+            raise
+        except Conflict:
+            metrics.approvals.labels("conflict").inc()
+            raise
+        except NotFound:
+            metrics.approvals.labels("not_found").inc()
+            raise
         except ValueError as exc:
+            metrics.approvals.labels("rejected").inc()
             raise HTTPException(422, str(exc)) from exc
+        metrics.approvals.labels("created" if created else "duplicate").inc()
         return {"created": created, "ticket": ticket}
 
     return app
@@ -205,6 +265,16 @@ def create_runtime_app() -> FastAPI:
     """Uvicorn factory using environment-only credentials."""
 
     settings = RuntimeSettings()
+    configure_logging(
+        settings.log_format,
+        settings.log_level,
+        secrets=[
+            settings.producer_token,
+            settings.analyst_token,
+            settings.reviewer_token,
+            settings.llm_api_key,
+        ],
+    )
     tokens = {
         "producer": settings.producer_token,
         "analyst": settings.analyst_token,
@@ -237,7 +307,14 @@ def create_runtime_app() -> FastAPI:
 def main() -> None:
     import uvicorn
 
-    uvicorn.run("fabguard.api:create_runtime_app", factory=True, host="127.0.0.1", port=8000)
+    # log_config=None leaves logging to configure_logging() in the app factory.
+    uvicorn.run(
+        "fabguard.api:create_runtime_app",
+        factory=True,
+        host="127.0.0.1",
+        port=8000,
+        log_config=None,
+    )
 
 
 if __name__ == "__main__":

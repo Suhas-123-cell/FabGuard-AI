@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import re
 from collections import Counter
@@ -23,6 +24,8 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .embeddings import Embedder, get_embedder, hash_embedding
+
+logger = logging.getLogger(__name__)
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_TAG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -430,6 +433,53 @@ def postgres_retriever(
     return PostgresRetriever(
         execute=execute, embed=backend.embed_query, embedder_name=backend.name, mode=mode
     )
+
+
+class EmbedderMismatch(RuntimeError):
+    """The index was built with a different embedder than this process is configured for."""
+
+
+def check_embedder_counts(counts: Mapping[str, int], configured: str) -> None:
+    """Raise if rows exist but none were embedded by ``configured``; warn on a mixed index.
+
+    The vector branch filters on the configured embedder, so a mismatch does not error: it
+    returns no vector rows and hybrid search silently degrades to full-text only.
+    """
+
+    total = sum(counts.values())
+    if total == 0:
+        logger.warning("reference index is empty; run fabguard-init before investigating")
+        return
+    if counts.get(configured, 0) == 0:
+        raise EmbedderMismatch(
+            f"reference passages were embedded with {sorted(counts)} but FABGUARD_EMBEDDER is "
+            f"{configured!r}; vector search would return nothing. Re-run fabguard-init with the "
+            "same FABGUARD_EMBEDDER as the worker."
+        )
+    stale = total - counts[configured]
+    if stale:
+        logger.warning(
+            "%d reference passages were embedded with another embedder and are ignored by "
+            "vector search; re-run fabguard-init",
+            stale,
+        )
+
+
+def verify_indexed_embedder(database_url: str, embedder: str | None = None) -> dict[str, int]:
+    """Fail fast at startup if the stored vectors cannot be searched with this configuration."""
+
+    import psycopg
+
+    from .config import RuntimeSettings
+
+    configured = embedder or RuntimeSettings().embedder
+    with psycopg.connect(_psycopg_url(database_url), connect_timeout=5) as connection:
+        rows = connection.execute(
+            "SELECT embedder, count(*) FROM reference_passages GROUP BY embedder"
+        ).fetchall()
+    counts = {str(name): int(count) for name, count in rows}
+    check_embedder_counts(counts, configured)
+    return counts
 
 
 def index_reference_corpus(

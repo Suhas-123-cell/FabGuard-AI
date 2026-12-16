@@ -12,8 +12,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 from uuid import UUID
@@ -22,6 +22,7 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .llm import StructuredLLM
+from .resilience import is_infrastructure_error
 from .retrieval import Passage, Retriever
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,17 @@ _UNAUTHORIZED_GUIDANCE = (
     "perform maintenance",
     "shut down",
     "shutdown",
+)
+# Rewording defeats a substring list ("halt the machine", "swap the bearing"), so these
+# patterns catch the common synonyms too. Both lists are best-effort: human review of every
+# report is the real control, and nothing here approves or acts on its own.
+_UNAUTHORIZED_ACTION_PATTERNS = (
+    re.compile(
+        r"\b(?:stop|halt|kill|shut\s*(?:down|off)|power\s*(?:off|down)|turn\s+off|switch\s+off)"
+        r"\b.{0,30}\b(?:machine|machinery|equipment|motor|spindle|line|rig)\b"
+    ),
+    re.compile(r"\b(?:replace|swap|exchange|renew|install\s+a\s+new)\b.{0,25}\bbearings?\b"),
+    re.compile(r"\b(?:ticket|work\s+order)\b.{0,30}\b(?:approved|authori[sz]ed)\b"),
 )
 # A bare number in prose must round to a value the report is allowed to know.
 _PROSE_NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?!\.?\w)")
@@ -394,6 +406,22 @@ def _validate_planner_scope(
         raise ValueError("planner requested an unauthorized action")
 
 
+def _dependency_failure(node: str, exc: Exception) -> str:
+    """Reason for a domain failure; infrastructure errors are re-raised for a worker retry.
+
+    Called from inside an ``except`` block. An outage (database connection lost, provider
+    unreachable) says nothing about this incident, so it must not become a permanent
+    "insufficient evidence" report. The exception escapes to the worker, which releases the
+    delivery and resumes from the saved checkpoint. The full error goes to the log; the
+    report only carries the exception class.
+    """
+    if is_infrastructure_error(exc):
+        logger.warning("%s hit an infrastructure error; retrying later", node, exc_info=True)
+        raise exc
+    logger.warning("%s dependency failed: %s", node, exc, exc_info=True)
+    return f"investigation dependency failed: {type(exc).__name__}"
+
+
 def _known_numbers(evidence: InvestigationInput, passages: Sequence[Passage]) -> list[float]:
     telemetry = evidence.telemetry
     known = [
@@ -427,6 +455,23 @@ def _unknown_prose_numbers(text: str, known: Sequence[float]) -> list[str]:
     return unknown
 
 
+def _normalise(text: str) -> str:
+    """Casefold and collapse whitespace so spacing tricks do not slip past a phrase list."""
+    return " ".join(text.casefold().split())
+
+
+def _states_unauthorized_action(text: str) -> bool:
+    normalised = _normalise(text)
+    return any(phrase in normalised for phrase in _UNAUTHORIZED_GUIDANCE) or any(
+        pattern.search(normalised) for pattern in _UNAUTHORIZED_ACTION_PATTERNS
+    )
+
+
+def _states_unsupported_diagnosis(text: str) -> bool:
+    normalised = _normalise(text)
+    return any(phrase in normalised for phrase in _UNSUPPORTED_HYPOTHESIS)
+
+
 def verify_report(
     report: ReportDraft,
     *,
@@ -436,8 +481,13 @@ def verify_report(
     """Verify provenance, structured numerics, citations, and safety policy."""
 
     errors: list[str] = []
+    # Every model-authored string is read by the reviewer, so the same two policy checks run
+    # over all of it, including the reasons for abstaining.
+    for index, reason in enumerate(report.insufficiency_reasons):
+        if _states_unauthorized_action(reason) or _states_unsupported_diagnosis(reason):
+            errors.append(f"abstention reason {index} states a diagnosis or an unauthorized action")
     if report.abstained:
-        return VerificationResult(passed=True)
+        return VerificationResult(passed=not errors, errors=tuple(errors))
 
     artifact_values: dict[str, Mapping[str, float]] = {
         evidence.telemetry.artifact_id: evidence.telemetry.features,
@@ -445,6 +495,10 @@ def verify_report(
     if evidence.audio is not None and evidence.audio.usable and evidence.audio_policy_enabled:
         artifact_values[evidence.audio.artifact_id] = evidence.audio.findings
     for index, observation in enumerate(report.observations):
+        if _states_unauthorized_action(observation.statement):
+            errors.append(f"observation {index} proposes an unauthorized action")
+        if _states_unsupported_diagnosis(observation.statement):
+            errors.append(f"observation {index} states an unsupported diagnosis")
         values = artifact_values.get(observation.artifact_id)
         if values is None:
             errors.append(f"observation {index} cites an artifact outside the incident")
@@ -457,6 +511,10 @@ def verify_report(
 
     expected = evidence.telemetry
     for index, prediction in enumerate(report.predictions):
+        if _states_unauthorized_action(prediction.statement):
+            errors.append(f"prediction {index} proposes an unauthorized action")
+        if _states_unsupported_diagnosis(prediction.statement):
+            errors.append(f"prediction {index} states an unsupported diagnosis")
         if not math.isclose(prediction.score, expected.anomaly_score, rel_tol=1e-7, abs_tol=1e-9):
             errors.append(f"prediction {index} has an inconsistent score")
         if not math.isclose(prediction.threshold, expected.threshold, rel_tol=1e-7, abs_tol=1e-9):
@@ -471,9 +529,11 @@ def verify_report(
     passage_by_id = {passage.passage_id: passage for passage in passages}
     applicable = {tag.casefold() for tag in evidence.applicability}
     for index, guidance in enumerate(report.guidance):
-        lowered = guidance.statement.casefold()
-        if any(phrase in lowered for phrase in _UNAUTHORIZED_GUIDANCE):
+        lowered = _normalise(guidance.statement)
+        if _states_unauthorized_action(guidance.statement):
             errors.append(f"guidance {index} proposes an unauthorized action")
+        if _states_unsupported_diagnosis(guidance.statement):
+            errors.append(f"guidance {index} states an unsupported diagnosis")
         if re.search(r"\bwithin\s+\d+\s*(?:hours?|days?|weeks?)\b", lowered):
             errors.append(f"guidance {index} invents an inspection deadline")
         cited: list[Passage] = []
@@ -502,9 +562,11 @@ def verify_report(
             errors.append(f"guidance {index} has insufficient lexical support in its citations")
 
     for index, hypothesis in enumerate(report.hypotheses):
-        text = f"{hypothesis.statement} {hypothesis.uncertainty}".casefold()
-        if any(phrase in text for phrase in _UNSUPPORTED_HYPOTHESIS):
+        text = _normalise(f"{hypothesis.statement} {hypothesis.uncertainty}")
+        if _states_unsupported_diagnosis(text):
             errors.append(f"hypothesis {index} states an unsupported diagnosis")
+        if _states_unauthorized_action(text):
+            errors.append(f"hypothesis {index} proposes an unauthorized action")
         if re.search(r"\b\d{1,3}(?:\.\d+)?%\s+(?:confidence|certain)", text):
             errors.append(f"hypothesis {index} invents diagnosis confidence")
 
@@ -515,8 +577,8 @@ def verify_report(
                 report.ticket_draft.summary,
                 *report.ticket_draft.actions,
             )
-        ).casefold()
-        if any(phrase in ticket_text for phrase in _UNAUTHORIZED_GUIDANCE):
+        )
+        if _states_unauthorized_action(ticket_text):
             errors.append("ticket draft proposes an unauthorized action")
 
     known = _known_numbers(evidence, passages)
@@ -818,7 +880,7 @@ def build_langgraph(
                 raise RuntimeError("initial reference retrieval returned no applicable passages")
             update["initial_passages"] = [item.model_dump(mode="json") for item in passages]
         except Exception as exc:
-            update["failure"] = f"investigation dependency failed: {type(exc).__name__}"
+            update["failure"] = _dependency_failure("initial_retrieval", exc)
         return update
 
     def planner_node(state: _LangGraphState) -> _LangGraphState:
@@ -861,7 +923,7 @@ def build_langgraph(
             if decision.initial_draft is not None:
                 update["report"] = decision.initial_draft.model_dump(mode="json")
         except Exception as exc:
-            update["failure"] = f"investigation dependency failed: {type(exc).__name__}"
+            update["failure"] = _dependency_failure("planner", exc)
         return update
 
     def refined_retrieval_node(state: _LangGraphState) -> _LangGraphState:
@@ -891,7 +953,7 @@ def build_langgraph(
                 raise RuntimeError("refined retrieval returned no applicable passages")
             update["refined_passages"] = [item.model_dump(mode="json") for item in passages]
         except Exception as exc:
-            update["failure"] = f"investigation dependency failed: {type(exc).__name__}"
+            update["failure"] = _dependency_failure("refined_retrieval", exc)
         return update
 
     def final_generation_node(state: _LangGraphState) -> _LangGraphState:
@@ -921,7 +983,7 @@ def build_langgraph(
                 raise TimeoutError("investigation deadline exceeded")
             update["report"] = report.model_dump(mode="json")
         except Exception as exc:
-            update["failure"] = f"investigation dependency failed: {type(exc).__name__}"
+            update["failure"] = _dependency_failure("final_generation", exc)
         return update
 
     def verifier_node(state: _LangGraphState) -> _LangGraphState:
@@ -1039,6 +1101,15 @@ def build_langgraph(
     )
 
 
+def with_connect_timeout(connection_string: str, seconds: int = 5) -> str:
+    """Add libpq ``connect_timeout`` to a URL that has none (a blackholed host otherwise hangs)."""
+
+    if "connect_timeout=" in connection_string:
+        return connection_string
+    separator = "&" if "?" in connection_string else "?"
+    return f"{connection_string}{separator}connect_timeout={seconds}"
+
+
 def postgres_saver_factory(connection_string: str) -> object:
     """Return the official PostgresSaver context manager without opening it."""
 
@@ -1049,8 +1120,51 @@ def postgres_saver_factory(connection_string: str) -> object:
     except ImportError as exc:  # pragma: no cover - depends on optional runtime
         raise RuntimeError("langgraph-checkpoint-postgres is not installed") from exc
     return PostgresSaver.from_conn_string(
-        connection_string.replace("postgresql+psycopg://", "postgresql://", 1)
+        with_connect_timeout(connection_string.replace("postgresql+psycopg://", "postgresql://", 1))
     )
+
+
+@contextmanager
+def pooled_postgres_saver(connection_string: str, *, max_size: int = 2) -> Iterator[Any]:
+    """A PostgresSaver on a self-healing connection pool, for long-running processes.
+
+    ``from_conn_string`` holds one connection for the life of the process, so a database
+    restart, failover or idle-connection drop leaves every later checkpoint call failing
+    with "the connection is closed". The pool tests each connection when it is handed out
+    and transparently replaces dead ones. While the database is down, checkpoint calls
+    raise ``PoolTimeout`` after ``timeout`` seconds, which the worker treats as an
+    infrastructure error.
+    """
+
+    if not connection_string.startswith(("postgresql://", "postgresql+psycopg://")):
+        raise ValueError("a PostgreSQL connection string is required")
+    try:
+        from langgraph.checkpoint.postgres import PostgresSaver
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+    except ImportError as exc:  # pragma: no cover - depends on optional runtime
+        raise RuntimeError("langgraph-checkpoint-postgres is not installed") from exc
+    pool = ConnectionPool(
+        connection_string.replace("postgresql+psycopg://", "postgresql://", 1),
+        min_size=1,
+        max_size=max_size,
+        # The options LangGraph's own from_conn_string uses, plus a bounded connect.
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+            "connect_timeout": 5,
+        },
+        check=ConnectionPool.check_connection,
+        timeout=10,
+        max_lifetime=1800,
+        open=False,
+    )
+    pool.open(wait=False)
+    try:
+        yield PostgresSaver(pool)
+    finally:
+        pool.close()
 
 
 __all__ = [
@@ -1071,6 +1185,7 @@ __all__ = [
     "build_langgraph",
     "enforce_ticket_policy",
     "insufficient_report",
+    "pooled_postgres_saver",
     "postgres_saver_factory",
     "verify_report",
 ]

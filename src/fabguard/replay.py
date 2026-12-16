@@ -56,6 +56,11 @@ def replay_recording(
     if file_sha256(entry["canonical_path"]) != entry["sha256"]:
         raise ValueError("recording failed integrity verification against the audit manifest")
     model_file = Path(model_path)
+    if not model_file.is_file():
+        raise ValueError(
+            f"model file {model_file} not found; run fabguard-train or place model.joblib "
+            "and model.joblib.sha256 under runs/"
+        )
     digest_file = model_file.with_suffix(model_file.suffix + ".sha256")
     if not digest_file.is_file():
         raise ValueError("model digest sidecar is missing")

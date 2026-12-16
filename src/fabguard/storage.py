@@ -43,7 +43,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 metadata = MetaData()
@@ -76,6 +76,7 @@ event_deliveries = Table(
     Column("lease_expires_at", DateTime(timezone=True)),
     Column("attempts", Integer, nullable=False),
     Column("last_error", Text),
+    Column("available_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     ForeignKeyConstraint(
@@ -167,6 +168,14 @@ class NotFound(StorageError):
     pass
 
 
+class ArtifactUnavailable(StorageError):
+    """The artifact is registered but its file is not readable from this process.
+
+    The usual cause is a worker or API container that does not mount the same artifact
+    volume as the producer, so it is reported separately from a corrupted file.
+    """
+
+
 class Conflict(StorageError):
     pass
 
@@ -227,10 +236,71 @@ def validate_key(value: str, *, name: str = "key") -> str:
     return value
 
 
+# Bounds for a blackholed or hung PostgreSQL (failover, security-group change, proxy hang).
+# Without them every connect or query waits for the OS TCP timeout, about two minutes.
+CONNECT_TIMEOUT_SECONDS = 5
+STATEMENT_TIMEOUT_MS = 30_000
+IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000
+
+
+def _engine_options(url: str) -> dict[str, Any]:
+    options: dict[str, Any] = {"pool_pre_ping": True}
+    if url.startswith("postgresql"):
+        # connect_args override URL query parameters, so keep any ``options`` the URL carries
+        # (for example a search_path) and append the timeouts to them.
+        existing = make_url(url).query.get("options", "")
+        if not isinstance(existing, str):
+            existing = " ".join(existing)
+        timeouts = (
+            f"-c statement_timeout={STATEMENT_TIMEOUT_MS} "
+            f"-c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_TIMEOUT_MS}"
+        )
+        options.update(
+            pool_timeout=30,
+            pool_recycle=1800,
+            connect_args={
+                "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+                "options": f"{existing} {timeouts}".strip(),
+            },
+        )
+    return options
+
+
 def validate_artifact_id(value: str) -> str:
     if not _ARTIFACT_RE.fullmatch(value):
         raise ValueError("invalid artifact id")
     return value
+
+
+def _not_before(delay_seconds: float) -> datetime | None:
+    return utcnow() + timedelta(seconds=delay_seconds) if delay_seconds > 0 else None
+
+
+def _fail_revision(conn: Connection, incident_id: str, revision: int) -> None:
+    """Mark a revision failed, and its incident too when it is the latest revision."""
+    now = utcnow()
+    conn.execute(
+        update(investigation_revisions)
+        .where(
+            and_(
+                investigation_revisions.c.incident_id == incident_id,
+                investigation_revisions.c.revision == revision,
+                investigation_revisions.c.status.in_(("pending", "running")),
+            )
+        )
+        .values(status="failed", updated_at=now)
+    )
+    latest = conn.execute(
+        select(func.max(investigation_revisions.c.revision)).where(
+            investigation_revisions.c.incident_id == incident_id
+        )
+    ).scalar_one()
+    if latest == revision:
+        conn.execute(
+            update(incidents)
+            .where(incidents.c.id == incident_id)
+            .values(state="failed", updated_at=now)
+        )
 
 
 class Database:
@@ -243,7 +313,7 @@ class Database:
         artifact_root: str | Path = "runs/artifacts",
         engine: Engine | None = None,
     ):
-        self.engine = engine or create_engine(url, pool_pre_ping=True)
+        self.engine = engine or create_engine(url, **_engine_options(url))
         self.artifact_root = Path(artifact_root).resolve()
         self._fallback_locks: dict[str, threading.Lock] = {}
         self._fallback_guard = threading.Lock()
@@ -392,6 +462,30 @@ class Database:
                 )
                 if incident is None:
                     raise NotFound("incident not found")
+                replay = _row(
+                    conn.execute(
+                        select(investigation_revisions).where(
+                            investigation_revisions.c.request_key == request_key
+                        )
+                    ).first()
+                )
+                if replay is not None:
+                    if replay["incident_id"] != incident_id:
+                        raise Conflict("request key belongs to another incident")
+                    return replay, False
+                # Serialised by the incident row lock above. A second revision while one is
+                # queued or running would only burn LLM calls and make the report the
+                # reviewer is reading stale.
+                in_flight = conn.execute(
+                    select(func.count()).where(
+                        and_(
+                            investigation_revisions.c.incident_id == incident_id,
+                            investigation_revisions.c.status.in_(("pending", "running")),
+                        )
+                    )
+                ).scalar_one()
+                if in_flight:
+                    raise Conflict("an investigation is already in progress for this incident")
                 latest = conn.execute(
                     select(func.max(investigation_revisions.c.revision)).where(
                         investigation_revisions.c.incident_id == incident_id
@@ -517,22 +611,7 @@ class Database:
                 .mappings()
                 .one()
             )
-            conn.execute(
-                update(investigation_revisions)
-                .where(investigation_revisions.c.id == investigation_id)
-                .values(status="failed", updated_at=utcnow())
-            )
-            latest = conn.execute(
-                select(func.max(investigation_revisions.c.revision)).where(
-                    investigation_revisions.c.incident_id == investigation["incident_id"]
-                )
-            ).scalar_one()
-            if latest == investigation["revision"]:
-                conn.execute(
-                    update(incidents)
-                    .where(incidents.c.id == investigation["incident_id"])
-                    .values(state="failed", updated_at=utcnow())
-                )
+            _fail_revision(conn, investigation["incident_id"], int(investigation["revision"]))
 
     def save_report(
         self,
@@ -757,62 +836,89 @@ class Database:
                 raise Conflict("idempotency key was already used for another approval") from exc
             return ticket, False
 
-    def claim_event(self, owner: str, *, lease_seconds: int = 120) -> ClaimedEvent | None:
-        if not owner or len(owner) > 100 or lease_seconds < 1:
+    def claim_event(
+        self, owner: str, *, lease_seconds: int = 120, max_attempts: int = 3
+    ) -> ClaimedEvent | None:
+        """Lease the oldest claimable delivery.
+
+        A delivery is claimable when it is pending and its ``available_at`` has passed, or when
+        its lease has expired. An expired lease means the previous owner never reported back
+        (OOM kill, node loss, SIGKILL), so ``fail_event`` never ran for it. Such a delivery that
+        has already used ``max_attempts`` is dead-lettered here instead of being leased again,
+        and its revision and incident are marked failed in the same transaction.
+        """
+        if not owner or len(owner) > 100 or lease_seconds < 1 or max_attempts < 1:
             raise ValueError("invalid lease parameters")
         now, expires = utcnow(), utcnow() + timedelta(seconds=lease_seconds)
+        claimable = or_(
+            and_(
+                event_deliveries.c.status == "pending",
+                or_(
+                    event_deliveries.c.available_at.is_(None),
+                    event_deliveries.c.available_at <= now,
+                ),
+            ),
+            and_(
+                event_deliveries.c.status == "leased",
+                event_deliveries.c.lease_expires_at < now,
+            ),
+        )
         with self.engine.begin() as conn:
-            stmt = (
-                select(event_deliveries)
-                .where(
-                    or_(
-                        event_deliveries.c.status == "pending",
-                        and_(
-                            event_deliveries.c.status == "leased",
-                            event_deliveries.c.lease_expires_at < now,
-                        ),
-                    )
+            # Bounded so a backlog of poisoned deliveries cannot hold one transaction open.
+            for _ in range(25):
+                stmt = (
+                    select(event_deliveries)
+                    .where(claimable)
+                    .order_by(event_deliveries.c.created_at)
+                    .limit(1)
                 )
-                .order_by(event_deliveries.c.created_at)
-                .limit(1)
-            )
-            if self.is_postgresql:
-                stmt = stmt.with_for_update(skip_locked=True)
-            candidate = _row(conn.execute(stmt).first())
-            if candidate is None:
-                return None
-            claimed = conn.execute(
-                update(event_deliveries)
-                .where(
-                    and_(
-                        event_deliveries.c.id == candidate["id"],
-                        or_(
-                            event_deliveries.c.status == "pending",
-                            and_(
-                                event_deliveries.c.status == "leased",
-                                event_deliveries.c.lease_expires_at < now,
+                if self.is_postgresql:
+                    stmt = stmt.with_for_update(skip_locked=True)
+                candidate = _row(conn.execute(stmt).first())
+                if candidate is None:
+                    return None
+                if candidate["status"] == "leased" and candidate["attempts"] >= max_attempts:
+                    conn.execute(
+                        update(event_deliveries)
+                        .where(event_deliveries.c.id == candidate["id"])
+                        .values(
+                            status="dead",
+                            lease_owner=None,
+                            lease_expires_at=None,
+                            last_error=(
+                                f"lease expired after {candidate['attempts']} attempts without "
+                                "a result; the worker was probably killed (OOM or SIGKILL)"
                             ),
-                        ),
+                            updated_at=now,
+                        )
+                    )
+                    _fail_revision(
+                        conn, candidate["incident_id"], int(candidate["investigation_revision"])
+                    )
+                    continue
+                claimed = conn.execute(
+                    update(event_deliveries)
+                    .where(and_(event_deliveries.c.id == candidate["id"], claimable))
+                    .values(
+                        status="leased",
+                        lease_owner=owner,
+                        lease_expires_at=expires,
+                        available_at=None,
+                        attempts=event_deliveries.c.attempts + 1,
+                        updated_at=now,
                     )
                 )
-                .values(
-                    status="leased",
-                    lease_owner=owner,
-                    lease_expires_at=expires,
-                    attempts=event_deliveries.c.attempts + 1,
-                    updated_at=now,
+                if claimed.rowcount != 1:
+                    return None
+                return ClaimedEvent(
+                    candidate["id"],
+                    candidate["incident_id"],
+                    candidate["delivery_key"],
+                    owner,
+                    int(candidate["attempts"]) + 1,
+                    int(candidate["investigation_revision"]),
                 )
-            )
-            if claimed.rowcount != 1:
-                return None
-            return ClaimedEvent(
-                candidate["id"],
-                candidate["incident_id"],
-                candidate["delivery_key"],
-                owner,
-                int(candidate["attempts"]) + 1,
-                int(candidate["investigation_revision"]),
-            )
+        return None
 
     def lease_is_owned(self, event_id: str, owner: str) -> bool:
         with self.engine.connect() as conn:
@@ -847,8 +953,14 @@ class Database:
             if result.rowcount != 1:
                 raise LeaseLost("event lease is no longer owned")
 
-    def release_event(self, event_id: str, owner: str, reason: str) -> None:
-        """Hand a claimed event back without spending one of its attempts."""
+    def release_event(
+        self, event_id: str, owner: str, reason: str, *, delay_seconds: float = 0
+    ) -> None:
+        """Hand a claimed event back without spending one of its attempts.
+
+        ``delay_seconds`` keeps it out of the queue for that long, so a contended or
+        infrastructure-blocked delivery does not spin and does not hide younger ones.
+        """
 
         with self.engine.begin() as conn:
             released = conn.execute(
@@ -866,6 +978,7 @@ class Database:
                     else func.max(event_deliveries.c.attempts - 1, 0),
                     lease_owner=None,
                     lease_expires_at=None,
+                    available_at=_not_before(delay_seconds),
                     last_error=reason[:2000],
                     updated_at=utcnow(),
                 )
@@ -873,7 +986,15 @@ class Database:
         if not released:
             raise LeaseLost("event lease is no longer owned")
 
-    def fail_event(self, event_id: str, owner: str, error: str, *, max_attempts: int = 3) -> str:
+    def fail_event(
+        self,
+        event_id: str,
+        owner: str,
+        error: str,
+        *,
+        max_attempts: int = 3,
+        retry_delay_seconds: float = 0,
+    ) -> str:
         with self.engine.begin() as conn:
             current = _row(
                 conn.execute(
@@ -897,6 +1018,7 @@ class Database:
                     status=status,
                     lease_owner=None,
                     lease_expires_at=None,
+                    available_at=_not_before(retry_delay_seconds) if status == "pending" else None,
                     last_error=error[:2000],
                     updated_at=utcnow(),
                 )
@@ -908,7 +1030,9 @@ class Database:
         """Hold a session advisory lock for one incident."""
         incident_id = _uuid(incident_id)
         if self.is_postgresql:
-            conn = self.engine.connect()
+            # AUTOCOMMIT: the session advisory lock outlives transactions, and an open
+            # transaction here would be killed by idle_in_transaction_session_timeout.
+            conn = self.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
             acquired = bool(
                 conn.execute(
                     text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"),
@@ -1029,6 +1153,11 @@ class Database:
             resolved.relative_to(self.artifact_root)
         except ValueError as exc:
             raise StorageError("stored artifact path escapes configured root") from exc
-        if not resolved.is_file() or file_sha256(resolved) != record["sha256"]:
+        if not resolved.is_file():
+            raise ArtifactUnavailable(
+                "artifact file is missing from this process; every service that reads "
+                "artifacts must mount the same artifact volume as the producer"
+            )
+        if file_sha256(resolved) != record["sha256"]:
             raise StorageError("artifact content failed integrity verification")
         return resolved

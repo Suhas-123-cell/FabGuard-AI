@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import random
+import signal
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -26,16 +29,64 @@ from .graph import (
     QualityStatus,
     TelemetryEvidence,
     build_langgraph,
-    postgres_saver_factory,
+    pooled_postgres_saver,
 )
 from .llm import LocalTemplateLLM, OpenAICompatibleLLM
+from .observability import Heartbeat, WorkerMetrics, configure_logging, start_worker_http_server
+from .resilience import is_infrastructure_error
 from .retrieval import (
     InMemoryRetriever,
     ingest_documents,
     load_reference_corpus,
     postgres_retriever,
+    verify_indexed_embedder,
 )
 from .storage import Database, LeaseLost
+
+logger = logging.getLogger(__name__)
+
+# Delays that keep a delivery out of the queue so it neither spins nor hides younger ones.
+RETRY_BACKOFF_SECONDS = 5.0  # doubled per attempt, capped at MAX_BACKOFF_SECONDS
+CONTENDED_DELAY_SECONDS = 5.0
+INFRASTRUCTURE_DELAY_SECONDS = 15.0
+MAX_BACKOFF_SECONDS = 60.0
+# Consecutive infrastructure failures after which the process exits non-zero, so the
+# container supervisor restarts it with fresh connections instead of it idling forever.
+MAX_CONSECUTIVE_INFRASTRUCTURE_ERRORS = 5
+
+
+class ShutdownRequested(Exception):
+    """Raised at a safe boundary to hand the in-flight delivery back for another worker."""
+
+
+class ShutdownSignal:
+    """Thread-safe shutdown flag with a grace period for the in-flight investigation.
+
+    The first ``request()`` starts the grace clock. Until it runs out, the current
+    investigation may finish normally; afterwards it is interrupted at the next
+    ownership check (a graph-node boundary) and its delivery is released.
+    """
+
+    def __init__(self, grace_seconds: float = 20.0):
+        self.grace_seconds = grace_seconds
+        self._event = threading.Event()
+        self._deadline: float | None = None
+
+    def request(self) -> None:
+        if not self._event.is_set():
+            self._deadline = time.monotonic() + self.grace_seconds
+            self._event.set()
+
+    @property
+    def requested(self) -> bool:
+        return self._event.is_set()
+
+    @property
+    def grace_expired(self) -> bool:
+        return self._deadline is not None and time.monotonic() >= self._deadline
+
+    def wait(self, timeout: float) -> bool:
+        return self._event.wait(timeout)
 
 
 class InvestigationRunner(Protocol):
@@ -72,7 +123,19 @@ class InvestigationWorker:
         worker_id: str | None = None,
         lease_seconds: int = 120,
         max_attempts: int = 3,
+        shutdown: ShutdownSignal | None = None,
+        metrics: WorkerMetrics | None = None,
+        heartbeat: Callable[[], None] | None = None,
+        retry_backoff_seconds: float = 0.0,
+        contended_delay_seconds: float = 0.0,
+        infrastructure_delay_seconds: float = 0.0,
     ):
+        self.heartbeat = heartbeat or (lambda: None)
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.contended_delay_seconds = contended_delay_seconds
+        self.infrastructure_delay_seconds = infrastructure_delay_seconds
+        self.shutdown = shutdown or ShutdownSignal()
+        self.metrics = metrics or WorkerMetrics()
         self.database = database
         self.runner = runner
         self.worker_id = worker_id or f"{socket.gethostname()}:{uuid.uuid4().hex[:12]}"
@@ -80,24 +143,47 @@ class InvestigationWorker:
         self.max_attempts = max_attempts
 
     def run_once(self) -> WorkerResult:
-        event = self.database.claim_event(self.worker_id, lease_seconds=self.lease_seconds)
+        self.heartbeat()
+        try:
+            event = self.database.claim_event(
+                self.worker_id, lease_seconds=self.lease_seconds, max_attempts=self.max_attempts
+            )
+        except Exception as exc:
+            if not is_infrastructure_error(exc):
+                raise
+            logger.error("could not claim a delivery", exc_info=True)
+            self.metrics.investigations.labels("infrastructure_error").inc()
+            return WorkerResult("infrastructure_error")
+        finally:
+            self.heartbeat()
         if event is None:
             return WorkerResult("idle")
         investigation: Mapping[str, Any] | None = None
+        run_started: float | None = None
         try:
             with self.database.incident_lock(event.incident_id) as lock_connection:
                 if lock_connection is None:
                     # Another worker holds the incident; waiting is not a failed attempt.
-                    self.database.release_event(event.id, self.worker_id, "incident is locked")
-                    return WorkerResult("contended", event.incident_id, event.id)
+                    self.database.release_event(
+                        event.id,
+                        self.worker_id,
+                        "incident is locked",
+                        delay_seconds=self.contended_delay_seconds,
+                    )
+                    return self._finish("contended", event, run_started)
 
-                def ensure_owned() -> None:
+                def ensure_owned(*, interruptible: bool = True) -> None:
+                    self.heartbeat()
                     try:
                         lock_connection.execute(text("SELECT 1")).scalar_one()
                     except SQLAlchemyError as exc:
                         raise LeaseLost("incident lock connection was lost") from exc
                     if not self.database.lease_is_owned(event.id, self.worker_id):
                         raise LeaseLost("event lease is no longer owned")
+                    # Called between graph nodes, whose checkpoints are saved synchronously,
+                    # so stopping here loses no work: the next claim resumes from the checkpoint.
+                    if interruptible and self.shutdown.grace_expired:
+                        raise ShutdownRequested("worker is shutting down")
 
                 ensure_owned()
                 incident = self.database.get_incident(event.incident_id)
@@ -105,34 +191,126 @@ class InvestigationWorker:
                     event.incident_id, event.investigation_revision
                 )
                 if investigation["status"] == "completed":
+                    # Report already saved by an earlier attempt; only the delivery is open.
                     self.database.finish_event(event.id, self.worker_id)
                     return WorkerResult("completed", event.incident_id, event.id)
                 if investigation["status"] == "failed":
                     raise RuntimeError("investigation revision is terminally failed")
                 self.database.mark_investigation_running(investigation["id"])
+                run_started = time.monotonic()
                 self.runner(incident, investigation, ensure_owned=ensure_owned)
                 completed = self.database.get_investigation_revision(
                     event.incident_id, event.investigation_revision
                 )
                 if completed["status"] != "completed":
                     raise RuntimeError("runner returned without saving a terminal report")
-                # A session-level advisory lock disappears with its connection.
-                # Validate that connection before publishing completion.
-                ensure_owned()
+                # A session-level advisory lock disappears with its connection. Validate that
+                # connection before publishing completion. A saved report is never discarded
+                # for shutdown, so this last check is not interruptible.
+                ensure_owned(interruptible=False)
                 self.database.finish_event(event.id, self.worker_id)
-            return WorkerResult("completed", event.incident_id, event.id)
+            return self._finish(self._report_outcome(event), event, run_started, "completed")
+        except ShutdownRequested:
+            try:
+                self.database.release_event(
+                    event.id, self.worker_id, "worker shutdown requested before completion"
+                )
+            except LeaseLost:
+                return self._finish("lease_lost", event, run_started)
+            return self._finish("released", event, run_started)
         except LeaseLost:
-            return WorkerResult("lease_lost", event.incident_id, event.id)
+            return self._finish("lease_lost", event, run_started)
         except Exception as exc:
+            if is_infrastructure_error(exc):
+                return self._release_for_infrastructure(exc, event, run_started)
             try:
                 status = self.database.fail_event(
-                    event.id, self.worker_id, str(exc), max_attempts=self.max_attempts
+                    event.id,
+                    self.worker_id,
+                    str(exc),
+                    max_attempts=self.max_attempts,
+                    retry_delay_seconds=min(
+                        MAX_BACKOFF_SECONDS,
+                        self.retry_backoff_seconds * 2 ** max(event.attempts - 1, 0),
+                    ),
                 )
                 if status == "dead" and investigation is not None:
                     self.database.mark_investigation_failed(investigation["id"])
             except LeaseLost:
-                return WorkerResult("lease_lost", event.incident_id, event.id)
-            return WorkerResult("failed", event.incident_id, event.id)
+                return self._finish("lease_lost", event, run_started)
+            logger.warning(
+                "investigation attempt failed",
+                exc_info=True,
+                extra={
+                    "incident_id": event.incident_id,
+                    "event_id": event.id,
+                    "attempt": event.attempts,
+                    "delivery_status": status,
+                    "error": type(exc).__name__,
+                    "error_message": str(exc)[:500],
+                },
+            )
+            return self._finish(
+                "dead" if status == "dead" else "failed", event, run_started, "failed"
+            )
+
+    def _release_for_infrastructure(
+        self, exc: Exception, event: Any, run_started: float | None
+    ) -> WorkerResult:
+        """A lost connection or provider outage is not the incident's fault.
+
+        Hand the delivery back without spending an attempt and keep it out of the queue for a
+        while. If the database itself is unreachable the release fails too; the lease then
+        simply expires and the delivery is reclaimed (attempt accounting still protects it).
+        """
+        logger.error(
+            "infrastructure error during investigation; delivery released",
+            exc_info=True,
+            extra={
+                "incident_id": event.incident_id,
+                "event_id": event.id,
+                "error": type(exc).__name__,
+                "error_message": str(exc)[:500],
+            },
+        )
+        try:
+            self.database.release_event(
+                event.id,
+                self.worker_id,
+                f"infrastructure error: {type(exc).__name__}",
+                delay_seconds=self.infrastructure_delay_seconds,
+            )
+        except Exception:
+            logger.error("could not release the delivery; its lease will expire", exc_info=True)
+        return self._finish("infrastructure_error", event, run_started)
+
+    def _report_outcome(self, event: Any) -> str:
+        """``ready_for_review`` or ``insufficient_evidence`` for the report this run saved."""
+        try:
+            reports = self.database.get_incident(event.incident_id)["reports"]
+            status = next(
+                r["status"] for r in reports if r["revision"] == event.investigation_revision
+            )
+        except (StopIteration, SQLAlchemyError):
+            return "ready_for_review"
+        return "ready_for_review" if status == "ready" else "insufficient_evidence"
+
+    def _finish(
+        self,
+        outcome: str,
+        event: Any,
+        run_started: float | None,
+        result_outcome: str | None = None,
+    ) -> WorkerResult:
+        """Record metrics and shape the result.
+
+        ``outcome`` is the metric label; ``result_outcome`` is the stable ``WorkerResult``
+        value (``completed``/``failed``) when the two differ.
+        """
+        self.metrics.investigations.labels(outcome).inc()
+        if run_started is not None:
+            self.metrics.investigation_duration.observe(time.monotonic() - run_started)
+        return WorkerResult(result_outcome or outcome, event.incident_id, event.id)
 
 
 class RuntimeGraphRunner:
@@ -303,6 +481,71 @@ def _load_retriever(path: str | Path) -> InMemoryRetriever:
     return InMemoryRetriever(ingest_documents(load_reference_corpus(path)))
 
 
+def install_signal_handlers(shutdown: ShutdownSignal) -> Callable[[], None]:
+    """Turn SIGTERM/SIGINT into a graceful-shutdown request; returns a restore function."""
+
+    def handler(signum: int, _frame: object) -> None:
+        shutdown.request()
+        # Logging from a signal handler is safe here: it only runs between bytecodes of
+        # the main thread, and the handler does no I/O beyond one log record.
+        logger.info(
+            "shutdown requested",
+            extra={"signal": signal.Signals(signum).name, "grace_s": shutdown.grace_seconds},
+        )
+
+    previous = {s: signal.signal(s, handler) for s in (signal.SIGTERM, signal.SIGINT)}
+
+    def restore() -> None:
+        for number, old in previous.items():
+            signal.signal(number, old)
+
+    return restore
+
+
+def run_loop(
+    worker: InvestigationWorker,
+    shutdown: ShutdownSignal,
+    *,
+    poll_seconds: float,
+    once: bool,
+    emit: Callable[[WorkerResult], None],
+    max_infrastructure_errors: int = MAX_CONSECUTIVE_INFRASTRUCTURE_ERRORS,
+) -> int:
+    """Claim deliveries until ``once`` completes or shutdown is requested; return exit code.
+
+    After a shutdown request no new delivery is claimed. Every pause is interruptible, so
+    SIGTERM never waits out a poll interval. Anything other than a completed delivery pauses
+    briefly (with jitter) so a failing or contended delivery cannot turn the loop into a
+    busy spin. Repeated infrastructure errors back off exponentially and, past
+    ``max_infrastructure_errors`` in a row, end the process with exit code 1 so the
+    supervisor restarts it with fresh connections.
+    """
+
+    consecutive_infrastructure_errors = 0
+    while not shutdown.requested:
+        result = worker.run_once()
+        emit(result)
+        if result.outcome == "infrastructure_error":
+            consecutive_infrastructure_errors += 1
+            if once or consecutive_infrastructure_errors >= max_infrastructure_errors:
+                logger.error(
+                    "exiting after infrastructure errors",
+                    extra={"consecutive_errors": consecutive_infrastructure_errors},
+                )
+                return 1
+        else:
+            consecutive_infrastructure_errors = 0
+        if once:
+            return 0
+        if result.outcome == "completed":
+            continue
+        pause = max(0.1, poll_seconds)
+        if consecutive_infrastructure_errors:
+            pause = min(MAX_BACKOFF_SECONDS, pause * 2**consecutive_infrastructure_errors)
+        shutdown.wait(pause * (1 + 0.25 * random.random()))  # jitter, not security
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="claim at most one event")
@@ -312,8 +555,19 @@ def main() -> None:
     parser.add_argument("--adaptive", action="store_true")
     args = parser.parse_args()
     settings = RuntimeSettings()
-    if settings.trace_nodes:
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    configure_logging(
+        settings.log_format,
+        # Per-node latency lines are INFO; keep them behind FABGUARD_TRACE_NODES.
+        settings.log_level,
+        secrets=[
+            settings.llm_api_key,
+            settings.producer_token,
+            settings.analyst_token,
+            settings.reviewer_token,
+        ],
+    )
+    if not settings.trace_nodes:
+        logging.getLogger("fabguard.graph").setLevel(logging.WARNING)
     if settings.llm_timeout_seconds * 4 > settings.run_deadline_seconds - 10:
         raise RuntimeError("LLM timeout/retry budget exceeds the investigation deadline")
     database = Database(settings.database_url, artifact_root=settings.artifact_root)
@@ -329,6 +583,9 @@ def main() -> None:
     )
     if settings.llm_provider != "offline" and not settings.llm_api_key:
         raise RuntimeError("FABGUARD_LLM_API_KEY is required for the configured provider")
+    if args.retrieval == "postgres":
+        # Fail at startup, not as silently worse retrieval, if init and worker disagree.
+        verify_indexed_embedder(settings.database_url, settings.embedder)
     investigation = InvestigationGraph(
         retriever=(
             postgres_retriever(settings.database_url)
@@ -340,27 +597,71 @@ def main() -> None:
         deadline_seconds=settings.run_deadline_seconds,
         trace_nodes=settings.trace_nodes,
     )
-    with postgres_saver_factory(settings.checkpoint_url) as saver:
-        saver.setup()
-        runner = RuntimeGraphRunner(
-            database,
-            build_langgraph(investigation, checkpointer=saver),
-            graph_version=settings.graph_version,
-            prompt_version=settings.prompt_version,
-            audio_enabled=settings.audio_enabled,
+    metrics = WorkerMetrics(database)
+    # The loop beats at every poll and every graph-node boundary, so the longest quiet spell
+    # is one blocking node (bounded by the LLM timeout). The margin covers a slow database.
+    heartbeat = Heartbeat(
+        max(settings.run_deadline_seconds + 60, 2 * MAX_BACKOFF_SECONDS), gauge=metrics.last_poll
+    )
+    metrics_server = None
+    if settings.worker_metrics_port:
+        metrics_server, _ = start_worker_http_server(
+            settings.worker_metrics_port, metrics.registry, heartbeat
         )
-        worker = InvestigationWorker(
-            database,
-            runner,
-            lease_seconds=settings.run_deadline_seconds + 30,
+        logger.info(
+            "worker http listening (/metrics, /livez)",
+            extra={"port": settings.worker_metrics_port},
         )
-        while True:
-            result = worker.run_once()
-            print(json.dumps(asdict(result)))
-            if args.once:
-                return
-            if result.outcome == "idle":
-                time.sleep(max(0.1, args.poll_seconds))
+    shutdown = ShutdownSignal(settings.worker_shutdown_grace_seconds)
+    restore_signals = install_signal_handlers(shutdown)
+
+    def emit(result: WorkerResult) -> None:
+        if args.once:
+            # Stable machine-readable line for scripts; the loop logs instead.
+            print(json.dumps(asdict(result)), flush=True)
+        else:
+            logger.log(
+                logging.DEBUG if result.outcome == "idle" else logging.INFO,
+                "worker result",
+                extra={
+                    "outcome": result.outcome,
+                    "incident_id": result.incident_id,
+                    "event_id": result.event_id,
+                },
+            )
+
+    try:
+        with pooled_postgres_saver(settings.checkpoint_url) as saver:
+            saver.setup()
+            runner = RuntimeGraphRunner(
+                database,
+                build_langgraph(investigation, checkpointer=saver),
+                graph_version=settings.graph_version,
+                prompt_version=settings.prompt_version,
+                audio_enabled=settings.audio_enabled,
+            )
+            worker = InvestigationWorker(
+                database,
+                runner,
+                lease_seconds=settings.run_deadline_seconds + 30,
+                shutdown=shutdown,
+                metrics=metrics,
+                heartbeat=heartbeat.beat,
+                retry_backoff_seconds=RETRY_BACKOFF_SECONDS,
+                contended_delay_seconds=CONTENDED_DELAY_SECONDS,
+                infrastructure_delay_seconds=INFRASTRUCTURE_DELAY_SECONDS,
+            )
+            exit_code = run_loop(
+                worker, shutdown, poll_seconds=args.poll_seconds, once=args.once, emit=emit
+            )
+    finally:
+        restore_signals()
+        if metrics_server is not None:
+            metrics_server.shutdown()
+            metrics_server.server_close()
+        database.engine.dispose()
+    logger.info("worker stopped", extra={"exit_code": exit_code})
+    raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

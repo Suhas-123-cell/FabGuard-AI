@@ -19,9 +19,15 @@ SETTINGS = RuntimeSettings()
 MANIFEST = ROOT / SETTINGS.manifest
 MODEL = ROOT / SETTINGS.model
 API_URL = SETTINGS.api_url
-API_TOKEN = SETTINGS.reviewer_token or SETTINGS.analyst_token or ""
+# The UI has no login of its own, so anyone who can reach it acts with the credentials it
+# holds. The reviewer token, which can approve tickets, is therefore only loaded when the
+# deployment explicitly opts in (FABGUARD_UI_ALLOW_APPROVE=1, local demo only); otherwise
+# approval is done through the API by an authenticated human.
+ALLOW_APPROVE = SETTINGS.ui_allow_approve
+REVIEWER_TOKEN = (SETTINGS.reviewer_token or "") if ALLOW_APPROVE else ""
 PRODUCER_TOKEN = SETTINGS.producer_token or ""
 ANALYST_TOKEN = SETTINGS.analyst_token or ""
+API_TOKEN = ANALYST_TOKEN or REVIEWER_TOKEN
 DATABASE_URL = SETTINGS.database_url
 
 st.set_page_config(page_title="FabGuard AI", page_icon="⚙️", layout="wide")
@@ -227,16 +233,26 @@ elif view == "Incident":
             if report["status"] == "insufficient_evidence":
                 st.warning("; ".join(content.get("insufficiency_reasons", [])))
             st.write("Ticket preview", report.get("ticket_draft"))
-            if report.get("ticket_draft") and st.button(
-                "Approve concrete ticket draft",
-                key=f"approve-{report['revision']}",
-                disabled=(not SETTINGS.reviewer_token or report["revision"] != latest_revision),
+            if report.get("ticket_draft") and not ALLOW_APPROVE:
+                st.info(
+                    "Approval is disabled in this UI because it has no login. A reviewer "
+                    "approves through the API (POST /v1/incidents/{id}/approve) with their "
+                    "own credential."
+                )
+            if (
+                report.get("ticket_draft")
+                and ALLOW_APPROVE
+                and st.button(
+                    "Approve concrete ticket draft",
+                    key=f"approve-{report['revision']}",
+                    disabled=(not REVIEWER_TOKEN or report["revision"] != latest_revision),
+                )
             ):
                 try:
                     approval = httpx.post(
                         f"{API_URL.rstrip('/')}/v1/incidents/{incident['id']}/approve",
                         headers={
-                            **api_headers(SETTINGS.reviewer_token or ""),
+                            **api_headers(REVIEWER_TOKEN),
                             "Idempotency-Key": f"ui:{incident['id']}:{report['revision']}",
                         },
                         json={

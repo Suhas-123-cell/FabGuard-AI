@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 
 import pytest
@@ -84,3 +85,77 @@ def test_retry_honours_retry_after_within_the_cap() -> None:
     client.complete(instruction="Answer.", payload={}, response_model=Answer)
 
     assert waits == [5.0]
+
+
+class _FakeResponse:
+    """A urlopen() result whose reads are scripted."""
+
+    def __init__(self, reads, on_read=None):
+        self._reads = list(reads)
+        self._on_read = on_read
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, _size=-1):
+        if self._on_read:
+            self._on_read()
+        item = self._reads.pop(0) if self._reads else b""
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _call(monkeypatch, response, *, monotonic=None):
+    from fabguard import llm
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", lambda *a, **k: response)
+    kwargs = {"monotonic": monotonic} if monotonic else {}
+    return llm._default_transport("http://provider/v1", {}, b"{}", 5.0, **kwargs)
+
+
+def test_transport_returns_a_normal_response(monkeypatch):
+    response = _FakeResponse([b'{"choices":', b" []}", b""])
+    assert _call(monkeypatch, response) == {"choices": []}
+
+
+def test_slow_trickling_provider_is_cut_off_by_a_total_deadline(monkeypatch):
+    """REL-9: urlopen's timeout is per socket read, so a drip-feed used to run unbounded."""
+    from fabguard.llm import TransientLLMError
+
+    now = [0.0]
+
+    def tick():
+        now[0] += 2.0  # every read "takes" 2 s; the 5 s budget runs out on the third
+
+    response = _FakeResponse([b"{", b" ", b" ", b" ", b"}"], on_read=tick)
+    with pytest.raises(TransientLLMError):
+        _call(monkeypatch, response, monotonic=lambda: now[0])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError("reset by peer"),
+        http.client.IncompleteRead(b"{"),
+    ],
+)
+def test_errors_while_reading_the_body_are_transient(monkeypatch, error):
+    from fabguard.llm import TransientLLMError
+
+    with pytest.raises(TransientLLMError):
+        _call(monkeypatch, _FakeResponse([b"{", error]))
+
+
+def test_non_json_and_oversized_bodies_are_invalid_output_not_transient(monkeypatch):
+    from fabguard import llm
+    from fabguard.llm import InvalidStructuredOutput
+
+    with pytest.raises(InvalidStructuredOutput):
+        _call(monkeypatch, _FakeResponse([b"<html>", b""]))
+    huge = [b"x" * llm._READ_CHUNK_BYTES] * (llm._MAX_RESPONSE_BYTES // llm._READ_CHUNK_BYTES + 2)
+    with pytest.raises(InvalidStructuredOutput, match="too large"):
+        _call(monkeypatch, _FakeResponse(huge))
