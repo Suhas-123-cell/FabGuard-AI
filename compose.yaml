@@ -3,7 +3,7 @@
 #   docker compose up -d --build          # everything; works with no configuration
 #   docker compose up -d postgres         # database only, for running the code from a checkout
 #   docker compose --profile tools run --rm -T monitor - --rate 48000   # see `monitor` below
-#   docker compose --profile observability up -d   # adds Prometheus :9090 and Grafana :3000
+#   docker compose --profile observability up -d   # adds Prometheus :9090, Alertmanager :9093, Grafana :3000
 #
 # Configuration is read from the shell environment, or from a `.env` file next to this file (Compose
 # loads that automatically for ${...} substitution; no service reads it directly). Every variable has
@@ -24,6 +24,40 @@
 
 name: ${COMPOSE_PROJECT_NAME:-fabguard-ai}
 
+# Each service gets only the variables it reads (least privilege): the database URLs go to the
+# processes that open a database connection, the role tokens to the API (all three) and to the
+# clients that call it, and the LLM key to the worker alone.
+x-env-base: &env-base
+  FABGUARD_LOG_FORMAT: json
+  FABGUARD_API_URL: http://api:8000
+  # Hash vectors only: the bge extra (fastembed) is not part of the image.
+  FABGUARD_EMBEDDER: hash
+
+x-env-db: &env-db
+  FABGUARD_DATABASE_URL: postgresql+psycopg://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
+  FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
+
+# Offline template LLM by default so no provider key is needed. For a real provider set
+# FABGUARD_LLM_PROVIDER=groq|openai_compatible and FABGUARD_LLM_API_KEY in your environment.
+x-env-llm: &env-llm
+  FABGUARD_LLM_PROVIDER: ${FABGUARD_LLM_PROVIDER:-offline}
+  FABGUARD_LLM_MODEL: ${FABGUARD_LLM_MODEL:-openai/gpt-oss-20b}
+  FABGUARD_LLM_BASE_URL: ${FABGUARD_LLM_BASE_URL:-https://api.groq.com/openai/v1}
+  FABGUARD_LLM_API_KEY: ${FABGUARD_LLM_API_KEY:-}
+
+# LOCAL-ONLY defaults. The three tokens must be distinct and at least 16 characters.
+x-env-tokens: &env-tokens
+  FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
+  FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
+  FABGUARD_REVIEWER_TOKEN: ${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}
+
+# Docker's default json-file driver never rotates, and the API writes a JSON line per request.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 x-app: &app
   image: ${FABGUARD_IMAGE:-fabguard-ai:local}
   user: "${FABGUARD_UID:-10001}:${FABGUARD_GID:-10001}"
@@ -32,25 +66,9 @@ x-app: &app
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  logging: *logging
   tmpfs:
     - /tmp:size=64m,mode=1777
-  environment: &app-env
-    FABGUARD_DATABASE_URL: postgresql+psycopg://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
-    FABGUARD_CHECKPOINT_DATABASE_URL: postgresql://fabguard:${POSTGRES_PASSWORD:-fabguard}@postgres:5432/fabguard
-    FABGUARD_API_URL: http://api:8000
-    FABGUARD_LOG_FORMAT: json
-    # Offline template LLM by default so no provider key is needed. For a real provider set
-    # FABGUARD_LLM_PROVIDER=groq|openai_compatible and FABGUARD_LLM_API_KEY in your environment.
-    FABGUARD_LLM_PROVIDER: ${FABGUARD_LLM_PROVIDER:-offline}
-    FABGUARD_LLM_MODEL: ${FABGUARD_LLM_MODEL:-openai/gpt-oss-20b}
-    FABGUARD_LLM_BASE_URL: ${FABGUARD_LLM_BASE_URL:-https://api.groq.com/openai/v1}
-    FABGUARD_LLM_API_KEY: ${FABGUARD_LLM_API_KEY:-}
-    # Hash vectors only: the bge extra (fastembed) is not part of the image.
-    FABGUARD_EMBEDDER: hash
-    # LOCAL-ONLY defaults. The three tokens must be distinct and at least 16 characters.
-    FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
-    FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
-    FABGUARD_REVIEWER_TOKEN: ${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}
 
 x-limits-small: &limits-small
   limits: {cpus: "1.0", memory: 512M, pids: 256}
@@ -60,6 +78,7 @@ services:
     # pgvector/pgvector:pg16, pinned to the multi-arch index digest
     image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: fabguard
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fabguard} # LOCAL-ONLY default
@@ -100,8 +119,9 @@ services:
         CREATED: ${FABGUARD_CREATED:-unknown}
     command: ["fabguard-init"]
     restart: "no"
-    healthcheck:
-      disable: true
+    # Migrations and the reference corpus only: database URLs, no tokens, no LLM key.
+    environment:
+      <<: [*env-base, *env-db]
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,6 +132,9 @@ services:
     <<: *app
     command:
       ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    # The API holds all three role tokens (it authenticates the callers). No LLM key.
+    environment:
+      <<: [*env-base, *env-db, *env-tokens]
     ports:
       - "127.0.0.1:${FABGUARD_API_PORT:-8000}:8000"
     volumes:
@@ -140,8 +163,9 @@ services:
     # SIGTERM stops claiming, lets the in-flight investigation run for FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS
     # (20) plus at most one LLM call (FABGUARD_LLM_TIMEOUT_SECONDS, 25), then releases the delivery.
     stop_grace_period: 60s
+    # The worker needs the database and the LLM key, and no role token.
     environment:
-      <<: *app-env
+      <<: [*env-base, *env-db, *env-llm]
       FABGUARD_WORKER_METRICS_PORT: "9100"
     volumes:
       - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs:ro
@@ -168,6 +192,18 @@ services:
   ui:
     <<: *app
     command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+    # The UI has no login, so it holds the least it can: the producer and analyst tokens, no LLM
+    # key, and the reviewer token only when FABGUARD_UI_ALLOW_APPROVE is set to a non-empty value.
+    # Set it to 1 to enable the Approve button, and leave it unset to keep approval out of the UI:
+    # Compose treats any non-empty value, including 0 or false, as "set" and would still pass the
+    # token (the UI ignores it unless the flag parses as true). With it on, approving is one click
+    # for anyone who can reach 127.0.0.1:8501.
+    environment:
+      <<: [*env-base, *env-db]
+      FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
+      FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
+      FABGUARD_UI_ALLOW_APPROVE: ${FABGUARD_UI_ALLOW_APPROVE:-0}
+      FABGUARD_REVIEWER_TOKEN: ${FABGUARD_UI_ALLOW_APPROVE:+${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}}
     ports:
       - "127.0.0.1:${FABGUARD_UI_PORT:-8501}:8501"
     tmpfs:
@@ -200,9 +236,11 @@ services:
     <<: *app
     entrypoint: ["fabguard-monitor"]
     restart: "no"
+    # --submit registers the alarm in the database and posts it with the producer token.
+    environment:
+      <<: [*env-base, *env-db]
+      FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
     profiles: ["tools"]
-    healthcheck:
-      disable: true
     volumes:
       - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs
     depends_on:
@@ -212,7 +250,7 @@ services:
       resources:
         limits: {cpus: "1.0", memory: 1G, pids: 256}
 
-  # Observability profile: `docker compose --profile observability up -d`. Both UIs are bound to
+  # Observability profile: `docker compose --profile observability up -d`. All three UIs are bound to
   # 127.0.0.1. Prometheus scrapes api:8000 and worker:9100; the rules, dashboard and datasource
   # live in deploy/observability (see its README).
   prometheus:
@@ -220,6 +258,7 @@ services:
     image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     profiles: ["observability"]
     restart: unless-stopped
+    logging: *logging
     init: true
     read_only: true
     cap_drop: [ALL]
@@ -252,11 +291,46 @@ services:
       resources:
         limits: {cpus: "1.0", memory: 512M, pids: 256}
 
+  # Receives the alerts Prometheus fires. The receiver has no notification integration (see
+  # deploy/observability/alertmanager/alertmanager.yml), so alerts are grouped and shown at
+  # 127.0.0.1:9093 but not sent anywhere.
+  alertmanager:
+    # prom/alertmanager:v0.35.1 (multi-arch index digest)
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    profiles: ["observability"]
+    restart: unless-stopped
+    logging: *logging
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=0.0.0.0:9093
+    ports:
+      - "127.0.0.1:${FABGUARD_ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./deploy/observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - fabguard-alertmanager-data:/alertmanager
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M, pids: 128}
+
   grafana:
     # grafana/grafana:13.3.3 (multi-arch index digest)
     image: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
     profiles: ["observability"]
     restart: unless-stopped
+    logging: *logging
     init: true
     read_only: true
     cap_drop: [ALL]
@@ -294,4 +368,5 @@ services:
 volumes:
   fabguard-postgres-data:
   fabguard-prometheus-data:
+  fabguard-alertmanager-data:
   fabguard-grafana-data:

@@ -9,6 +9,11 @@ global:
 rule_files:
   - /etc/prometheus/rules/fabguard.rules.yml
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
   - job_name: fabguard-api
     metrics_path: /metrics

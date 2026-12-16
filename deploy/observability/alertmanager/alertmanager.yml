@@ -1,0 +1,16 @@
+# Alertmanager for the Compose stack (profile "observability"). Prometheus sends every firing alert
+# here; Alertmanager groups and deduplicates them and shows them at http://127.0.0.1:9093.
+#
+# The only receiver has no notification integration on purpose: an e-mail, Slack or PagerDuty target
+# needs credentials this repository cannot ship. To page someone, add an integration under
+# `receivers` (for example `slack_configs` with `api_url_file` pointing at a mounted secret) and
+# restart the service. Until then nothing leaves the machine.
+route:
+  receiver: local
+  group_by: [alertname, job]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: local

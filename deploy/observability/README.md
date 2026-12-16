@@ -1,17 +1,18 @@
 # Observability
 
-Prometheus and Grafana for the Docker Compose stack. The metrics come from the application
+Prometheus, Alertmanager and Grafana for the Docker Compose stack. The metrics come from the application
 (`src/fabguard/observability.py`); nothing here invents a series.
 
 ```bash
 make up-observability          # the stack plus Prometheus and Grafana (profile "observability")
 open http://127.0.0.1:9090     # Prometheus: Status > Targets, Alerts
+open http://127.0.0.1:9093     # Alertmanager: the alerts Prometheus has sent it
 open http://127.0.0.1:3000     # Grafana: user admin, dashboard "FabGuard overview"
 make down
 ```
 
-Both UIs listen on `127.0.0.1` only. Override the host ports with `FABGUARD_PROMETHEUS_PORT` and
-`FABGUARD_GRAFANA_PORT`. The Grafana admin password comes from `FABGUARD_GRAFANA_ADMIN_PASSWORD`;
+All three UIs listen on `127.0.0.1` only. Override the host ports with `FABGUARD_PROMETHEUS_PORT`,
+`FABGUARD_ALERTMANAGER_PORT` and `FABGUARD_GRAFANA_PORT`. The Grafana admin password comes from `FABGUARD_GRAFANA_ADMIN_PASSWORD`;
 the Compose default (`insecure-local-grafana-password`) is for a laptop and must not be used
 anywhere reachable from a network. Anonymous access, sign-up, analytics and update checks are off.
 Image tags and digests are pinned in `compose.yaml` and the `Makefile`.
@@ -28,7 +29,10 @@ Things that are easy to get wrong when querying:
 - `fabguard_deliveries_pending` is the same database-wide number on the API and the worker. Always
   aggregate with `max()`, never `sum()`.
 - HTTP series use the route template (`/v1/incidents/{incident_id}`), never the raw path. Unknown
-  paths are grouped as `unmatched`. `/metrics` is not counted; `/livez`, `/readyz` and `/health` are.
+  paths are grouped as `unmatched`. `/metrics` is not counted; `/livez`, `/readyz` and `/health` are,
+  and since the kubelet, Compose and Prometheus call them every few seconds they dominate a quiet
+  API. The error-ratio and latency alerts and panels exclude them with
+  `route!~"/livez|/readyz|/health"`; a failing probe is `FabGuardReadinessFailing`'s job.
 - The pending gauge is computed from the database at scrape time and is left out when the database
   does not answer within 2 seconds. That absence is what `FabGuardDatabaseUnreachableFromApi` uses.
 
@@ -43,9 +47,10 @@ things to check.
 | `FabGuardWorkerDown` | the worker target is down for 2m | critical |
 | `FabGuardReadinessFailing` | `/readyz` (or `/health`) returned 503 for 5m | critical |
 | `FabGuardDatabaseUnreachableFromApi` | the API is up but stopped reporting the pending gauge for 3m | critical |
-| `FabGuardHighServerErrorRate` | more than 5% of requests are 5xx for 10m, with at least 0.05 requests/s | warning |
-| `FabGuardHighLatencyP95` | API p95 above 1s for 10m, with at least 0.05 requests/s | warning |
+| `FabGuardHighServerErrorRate` | more than 5% of non-probe requests are 5xx for 10m, with at least 0.05 non-probe requests/s | warning |
+| `FabGuardHighLatencyP95` | API p95 above 1s for 10m (non-probe routes), with at least 0.05 requests/s | warning |
 | `FabGuardInvestigationsFailing` | `failed` or `dead` investigations above about 3 per 10m for 5m | warning |
+| `FabGuardInfrastructureErrors` | the worker released work as `infrastructure_error` (LLM provider or database unreachable, no attempt spent) for 10m | warning |
 | `FabGuardWorkerStalled` | the worker has not completed a poll or graph-node step for 5m (its own `/livez` is 503 from 3m) | critical |
 | `FabGuardDeliveriesBacklogGrowing` | pending above zero and above its value 15m earlier, for 15m | warning |
 | `FabGuardDeliveriesNotDraining` | the backlog never reached zero in 30m | warning |
@@ -59,8 +64,9 @@ orchestrator restart it.
 ## Dashboard
 
 `grafana/dashboards/fabguard.json` (provisioned read-only, uid `fabguard-overview`): target status,
-pending deliveries, 5xx ratio, p95 latency, failing investigations, request rate by route and
-status, latency percentiles, p95 by route, events ingested, approvals, investigations by outcome,
+pending deliveries, 5xx ratio, p95 latency (both without the probe routes), failing or erroring
+investigations (`failed`, `dead` and `infrastructure_error`), request rate by route and status,
+latency percentiles, p95 by route, events ingested, approvals, investigations by outcome,
 investigation duration, the backlog over time and the seconds since the worker last polled.
 
 ## Checks
@@ -72,19 +78,25 @@ make obs-validate
 - `promtool check rules` and `promtool check config` from the pinned Prometheus image.
 - `promtool test rules` runs `prometheus/tests/fabguard.rules.test.yml`: for each alert, a series
   that must fire it and one that must not (a single 5xx on an idle API, a backlog that drains, a
-  healthy investigation stream).
+  healthy investigation stream, probe-only traffic during a database outage, real 5xx hidden among
+  probes, an LLM outage that only shows as `infrastructure_error`).
 - `scripts/check_observability.py` imports the real metric classes and fails if any dashboard panel
   or alert rule queries a metric or label the code does not export, or an alert has no runbook.
 
 `scripts/smoke_test.sh` (`make smoke`) goes further against a live stack: both targets must be up,
-all rules must load and evaluate without error, none may be firing on a healthy stack, every
+all rules must load and evaluate without error, Prometheus must have discovered Alertmanager, none
+may be firing on a healthy stack, every
 dashboard query must evaluate (the traffic-fed ones must return series), and Grafana must serve the
 provisioned dashboard and a healthy Prometheus datasource.
 
 ## Not covered
 
-- There is no Alertmanager. Alerts are evaluated and visible in Prometheus and Grafana, but nothing
-  sends them anywhere. Adding it means choosing a receiver (email, Slack, PagerDuty).
+- Alertmanager runs (`alertmanager/alertmanager.yml`, profile `observability`) and Prometheus is
+  configured to send it every firing alert; `make smoke` checks that Prometheus has discovered it.
+  Its only receiver has no notification integration, so alerts are grouped and shown at
+  `127.0.0.1:9093` but nothing leaves the machine. Paging someone means adding an e-mail, Slack or
+  PagerDuty integration, which needs credentials this repository cannot ship. No alert has been
+  observed travelling from Prometheus to Alertmanager end to end; only the wiring is checked.
 - No log aggregation. Containers write one JSON object per line to stdout (`FABGUARD_LOG_FORMAT=json`),
   with `request_id` on request logs, ready for whatever collector the platform provides.
 - This Prometheus config uses Compose service names. The Kubernetes manifests expose the same ports

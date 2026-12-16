@@ -40,7 +40,7 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: "More than 5% of API requests are failing with 5xx"
-              runbook: "Find the route: `sum by (route, status) (rate(fabguard_http_requests_total{status=~\"5..\"}[5m]))`, then search the logs for that route (`\"route\":\"...\"`, level ERROR) and use the request_id from a failing response. A 503 mix usually means the database; a 500 mix is a code defect. The rule needs at least 0.05 requests/s so a single failed request on an idle API stays quiet."
+              runbook: "Find the route: `sum by (route, status) (rate(fabguard_http_requests_total{status=~\"5..\"}[5m]))`, then search the logs for that route (`\"route\":\"...\"`, level ERROR) and use the request_id from a failing response. A 503 mix usually means the database; a 500 mix is a code defect. Probe routes (/livez, /readyz, /health) are not counted, and the rule needs at least 0.05 requests/s of real traffic so a single failed request on an idle API stays quiet."
 
   - interval: 1m
     name: a single 5xx on an idle API stays quiet
@@ -91,7 +91,7 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: "Investigations are failing (about 3 or more in 10 minutes)"
-              runbook: "`failed` goes back to the queue for a retry; `dead` exhausted its 3 attempts and marked the investigation failed (it fails closed: no unreviewed report is produced). Search the worker logs for \"investigation attempt failed\", which carries the error class. Typical causes are the LLM provider (timeouts, bad key) and the database."
+              runbook: "`failed` goes back to the queue for a retry; `dead` exhausted its 3 attempts and marked the investigation failed (it fails closed: no unreviewed report is produced). Search the worker logs for \"investigation attempt failed\", which carries the error class. Provider and database outages are not counted here: they are released without spending an attempt and show as outcome=\"infrastructure_error\" (see FabGuardInfrastructureErrors)."
 
   - interval: 1m
     name: healthy investigations alone do not alert
@@ -126,7 +126,7 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: "The delivery backlog has not reached zero in 30 minutes"
-              runbook: "Work is queued but not finishing. Check FabGuardWorkerStalled and the worker logs, the LLM provider (a failing provider shows as failed or dead investigations), and the number of workers. The queue is durable and nothing is lost."
+              runbook: "Work is queued but not finishing. Check FabGuardWorkerStalled and the worker logs, the LLM provider (an unreachable provider shows as infrastructure_error, see FabGuardInfrastructureErrors), and the number of workers. The queue is durable and nothing is lost."
 
   - interval: 1m
     name: a backlog that drains does not alert
@@ -207,3 +207,80 @@ tests:
             exp_annotations:
               summary: "The worker has not completed a poll or graph-node step for over 5 minutes"
               runbook: "The process answers scrapes but its poll loop is not moving (for example after a database restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes without a poll, so the orchestrator should already be restarting it; if it keeps stalling, read the worker logs around the last \"worker result\" line. The queue is durable and nothing is lost."
+
+  - interval: 1m
+    name: probe traffic alone never fires the 5xx or latency alerts, even when readiness is failing
+    input_series:
+      # A database outage: 2 probes/s keep answering 200 on /livez while /readyz returns 503, and the
+      # probes are slow. FabGuardReadinessFailing covers this; the generic alerts must stay quiet.
+      - series: 'fabguard_http_requests_total{method="GET", route="/livez", status="200"}'
+        values: "0+120x40"
+      - series: 'fabguard_http_requests_total{method="GET", route="/readyz", status="503"}'
+        values: "0+120x40"
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="GET", route="/readyz", le="1.0"}'
+        values: "0x40"
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="GET", route="/readyz", le="2.5"}'
+        values: "0+120x40"
+      - series: 'fabguard_http_request_duration_seconds_bucket{method="GET", route="/readyz", le="+Inf"}'
+        values: "0+120x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FabGuardHighServerErrorRate
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: FabGuardHighLatencyP95
+        exp_alerts: []
+
+  - interval: 1m
+    name: real 5xx still alert when probes are 98 percent of the traffic
+    input_series:
+      # 5 probes/s (all 200) against 0.2 real requests/s of which half are 500. Counting the probes
+      # the ratio is about 2%, below the threshold; without them it is 50%.
+      - series: 'fabguard_http_requests_total{method="GET", route="/livez", status="200"}'
+        values: "0+300x40"
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents/{incident_id}", status="200"}'
+        values: "0+6x40"
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents/{incident_id}", status="500"}'
+        values: "0+6x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FabGuardHighServerErrorRate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "More than 5% of API requests are failing with 5xx"
+              runbook: "Find the route: `sum by (route, status) (rate(fabguard_http_requests_total{status=~\"5..\"}[5m]))`, then search the logs for that route (`\"route\":\"...\"`, level ERROR) and use the request_id from a failing response. A 503 mix usually means the database; a 500 mix is a code defect. Probe routes (/livez, /readyz, /health) are not counted, and the rule needs at least 0.05 requests/s of real traffic so a single failed request on an idle API stays quiet."
+
+  - interval: 1m
+    name: provider or database errors that spend no attempt are caught by their own alert
+    input_series:
+      # An LLM outage: every attempt is released as infrastructure_error, nothing fails or dies.
+      - series: 'fabguard_investigations_total{outcome="infrastructure_error"}'
+        values: "0+4x30"
+      - series: 'fabguard_investigations_total{outcome="failed"}'
+        values: "0x30"
+      - series: 'fabguard_investigations_total{outcome="dead"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The worker keeps hitting provider or database errors"
+              runbook: "An LLM provider or database connection error does not spend an attempt: the delivery goes back to the queue and is retried (every 15s at most), so nothing is lost but nothing finishes either, and failed/dead stay at zero. After 5 in a row the worker exits and the orchestrator restarts it. Search the worker logs for \"worker result outcome=infrastructure_error\" and the error class before it: a bad or expired FABGUARD_LLM_API_KEY, an unreachable provider (egress, DNS, outage) or an unreachable database. FabGuardReadinessFailing tells the database case apart."
+      - eval_time: 20m
+        alertname: FabGuardInvestigationsFailing
+        exp_alerts: []
+
+  - interval: 1m
+    name: a healthy worker has a flat infrastructure_error counter and does not alert
+    input_series:
+      - series: 'fabguard_investigations_total{outcome="infrastructure_error"}'
+        values: "0x30"
+      - series: 'fabguard_investigations_total{outcome="ready_for_review"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []

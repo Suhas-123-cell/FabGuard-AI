@@ -27,7 +27,9 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable
 # Third-party test suites are never imported at runtime and weigh over 100 MB uncompressed.
-RUN find /opt/venv -type d -name tests -prune -exec rm -rf {} +
+# uv also leaves an empty, world-writable lock file at the root of the environment.
+RUN find /opt/venv -type d -name tests -prune -exec rm -rf {} + \
+    && rm -f /opt/venv/.lock
 
 # python:3.12-slim-bookworm
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
@@ -77,11 +79,14 @@ RUN apt-get update \
 # Fixed uid/gid 10001 with no home and no login shell. The base image's pip is removed: the
 # runtime has no package installer and no build tools. /app/runs is the one directory owned by the
 # service user, for replay artifacts and the model; everything else under /app is root-owned.
+# /app/data is an empty, root-owned mount point: the recordings are never in the image, and
+# Kubernetes and ECS mount them there (read-only) on a read-only root filesystem.
 RUN groupadd --gid 10001 fabguard \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin fabguard \
     && rm -rf /usr/local/lib/python3.12/site-packages/pip* /usr/local/bin/pip* \
-    && install -d -o 10001 -g 10001 -m 0755 /app/runs
+    && install -d -o 10001 -g 10001 -m 0755 /app/runs \
+    && install -d -m 0755 /app/data
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
@@ -93,9 +98,9 @@ COPY reports ./reports
 
 USER 10001:10001
 EXPOSE 8000
-# Default for the API. Services running another command override this in compose.yaml
-# (UI: /_stcore/health on 8501, worker: its metrics port). Liveness only: /livez does not touch
-# the database, so a Postgres outage does not make the orchestrator restart a healthy API.
-HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/livez', timeout=3)"]
+# No image-level HEALTHCHECK on purpose: this one image runs five different commands (API, worker,
+# Streamlit UI, init, monitor), and a probe fixed to one of them would report "unhealthy" for the
+# rest under a plain `docker run`. Each consumer defines the probe that fits its command: compose.yaml,
+# deploy/k8s and the ECS task definitions (API /livez on 8000, worker /livez on 9100, UI /_stcore/health
+# on 8501). The API's /livez does not touch the database, so an outage does not restart a healthy API.
 CMD ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
