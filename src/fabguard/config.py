@@ -10,6 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+class ConfigurationError(RuntimeError):
+    """A setting an operator must fix; entry points report it in one line, without a traceback."""
+
+
 class FeatureConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -79,6 +83,10 @@ class RuntimeSettings(BaseSettings):
     api_url: str = "http://127.0.0.1:8000"
     manifest: Path = Path("manifests/uored_vafcls_v5.json")
     model: Path = Path("runs/uored-v5-seed17/model.joblib")
+    # The model is a pickle. Pin its sha256 here (not beside the file) so that someone who can
+    # write the model's directory cannot also change what is accepted. Unset, the .sha256 sidecar
+    # guards against corruption only.
+    model_sha256: str | None = None
     embedder: Literal["hash", "bge"] = "hash"
     llm_provider: Literal["offline", "groq", "openai_compatible"] = "groq"
     llm_model: str = "openai/gpt-oss-20b"

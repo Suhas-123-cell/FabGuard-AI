@@ -181,3 +181,108 @@ def test_a_bundle_can_declare_its_own_evaluation_scope(tmp_path):
 def test_a_bundle_without_a_scope_keeps_the_trained_model_evaluation_scope(tmp_path):
     result = _replay_with_bundle_extras(tmp_path)
     assert result["evaluation_scope"] == "UORED v5 primary 15-bearing LOBO; window-level detector"
+
+
+def _model_and_manifest(tmp_path):
+    source = tmp_path / "recording.csv"
+    time = np.arange(200) / 100
+    matrix = np.column_stack(
+        [np.sin(2 * np.pi * 8 * time), np.sin(2 * np.pi * 6 * time)]
+        + [np.full(200, value) for value in (1750, 400, 25)]
+    )
+    np.savetxt(source, matrix, delimiter=",")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "recording_id": "r1",
+                        "canonical_path": str(source),
+                        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                        "technically_usable": True,
+                    }
+                ]
+            }
+        )
+    )
+    model = tmp_path / "model.joblib"
+    dump(
+        {
+            "bundle_version": 1,
+            "model_version": "pinned-model",
+            "model_family": "healthy_reference",
+            "feature_policy": "fusion",
+            "feature_columns": ["vibration__rms"],
+            "threshold": 2.0,
+            "sample_rate_hz": 100,
+            "window_seconds": 1.0,
+            "hop_seconds": 0.5,
+            "frequency_bands_hz": ((0.0, 50.0),),
+            "estimator": HealthyReferenceDetector().fit(np.array([[0.6], [0.7], [0.8]])),
+        },
+        model,
+    )
+    return manifest, model
+
+
+def test_a_pinned_digest_is_the_trust_anchor_not_the_sidecar(tmp_path):
+    """The sidecar sits beside the model, so whoever can replace one can replace both."""
+    manifest, model = _model_and_manifest(tmp_path)
+    pinned = hashlib.sha256(model.read_bytes()).hexdigest()
+    # No sidecar at all: the pin is enough.
+    result = replay_recording(
+        manifest_path=manifest,
+        model_path=model,
+        recording_id="r1",
+        output_directory=tmp_path / "artifacts",
+        expected_model_sha256=pinned,
+    )
+    assert result["model_version"] == "pinned-model"
+
+    # An attacker replaces the model and rewrites the sidecar to match: the pin still refuses it.
+    model.write_bytes(model.read_bytes() + b"swapped")
+    model.with_suffix(".joblib.sha256").write_text(hashlib.sha256(model.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="pinned FABGUARD_MODEL_SHA256"):
+        replay_recording(
+            manifest_path=manifest,
+            model_path=model,
+            recording_id="r1",
+            output_directory=tmp_path / "swapped",
+            expected_model_sha256=pinned,
+        )
+
+
+def test_a_malformed_pin_is_refused_before_the_model_is_read(tmp_path):
+    manifest, model = _model_and_manifest(tmp_path)
+    with pytest.raises(ValueError, match="64 hexadecimal"):
+        replay_recording(
+            manifest_path=manifest,
+            model_path=model,
+            recording_id="r1",
+            output_directory=tmp_path / "artifacts",
+            expected_model_sha256="not-a-digest",
+        )
+
+
+def test_the_verified_bytes_are_the_bytes_that_are_loaded(tmp_path, monkeypatch):
+    """Hashing the path and then loading the path lets a writer swap the file in between."""
+    from fabguard import replay
+
+    manifest, model = _model_and_manifest(tmp_path)
+    model.with_suffix(".joblib.sha256").write_text(hashlib.sha256(model.read_bytes()).hexdigest())
+    seen = []
+    real_load = replay.load
+
+    def spy(source):
+        seen.append(source)
+        return real_load(source)
+
+    monkeypatch.setattr(replay, "load", spy)
+    replay_recording(
+        manifest_path=manifest,
+        model_path=model,
+        recording_id="r1",
+        output_directory=tmp_path / "artifacts",
+    )
+    assert seen and not isinstance(seen[0], (str, bytes)) and not hasattr(seen[0], "__fspath__")

@@ -8,6 +8,7 @@ import logging
 import random
 import signal
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -19,7 +20,7 @@ from typing import Any, Protocol
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from .config import RuntimeSettings
+from .config import ConfigurationError, RuntimeSettings
 from .graph import (
     AudioEvidence,
     GraphRunContext,
@@ -55,6 +56,11 @@ MAX_BACKOFF_SECONDS = 60.0
 # Consecutive infrastructure failures after which the process exits non-zero, so the
 # container supervisor restarts it with fresh connections instead of it idling forever.
 MAX_CONSECUTIVE_INFRASTRUCTURE_ERRORS = 5
+# Infrastructure failures do not spend an attempt, so something else must end a delivery that
+# can never succeed (a payload the provider rejects every time). After this many releases it is
+# dead-lettered and its revision fails: about 12 minutes of outage at the 15 s delay, but 4 hours
+# for a rejected API key (300 s delay), which an operator must fix anyway.
+MAX_INFRASTRUCTURE_RELEASES = 50
 
 
 class ShutdownRequested(Exception):
@@ -132,7 +138,9 @@ class InvestigationWorker:
         contended_delay_seconds: float = 0.0,
         infrastructure_delay_seconds: float = 0.0,
         configuration_delay_seconds: float = 0.0,
+        max_infrastructure_releases: int = MAX_INFRASTRUCTURE_RELEASES,
     ):
+        self.max_infrastructure_releases = max_infrastructure_releases
         self.heartbeat = heartbeat or (lambda: None)
         self.retry_backoff_seconds = retry_backoff_seconds
         self.contended_delay_seconds = contended_delay_seconds
@@ -293,8 +301,11 @@ class InvestigationWorker:
         """A lost connection or provider outage is not the incident's fault.
 
         Hand the delivery back without spending an attempt and keep it out of the queue for a
-        while. If the database itself is unreachable the release fails too; the lease then
-        simply expires and the delivery is reclaimed (attempt accounting still protects it).
+        while, until it has been handed back ``max_infrastructure_releases`` times: then it is
+        dead-lettered and its revision fails, so a reviewer sees an end state instead of an
+        incident that is "investigating" forever. If the database itself is unreachable the
+        release fails too; the lease then simply expires and the delivery is reclaimed (attempt
+        accounting still protects it).
         """
         logger.error(
             "infrastructure error during investigation; delivery released",
@@ -310,14 +321,24 @@ class InvestigationWorker:
         if isinstance(exc, ProviderConfigurationError):
             delay = max(delay, self.configuration_delay_seconds)
         try:
-            self.database.release_event(
+            status = self.database.release_event_for_infrastructure(
                 event.id,
                 self.worker_id,
                 f"infrastructure error: {type(exc).__name__}: {str(exc)[:200]}",
+                max_releases=self.max_infrastructure_releases,
                 delay_seconds=delay,
             )
+        except LeaseLost:
+            return self._finish("lease_lost", event, run_started)
         except Exception:
             logger.error("could not release the delivery; its lease will expire", exc_info=True)
+            return self._finish("infrastructure_error", event, run_started)
+        if status == "dead":
+            logger.error(
+                "delivery dead-lettered after repeated infrastructure errors",
+                extra={"incident_id": event.incident_id, "event_id": event.id},
+            )
+            return self._finish("dead", event, run_started, "failed")
         return self._finish("infrastructure_error", event, run_started)
 
     def _report_outcome(self, event: Any) -> str:
@@ -582,6 +603,28 @@ def run_loop(
     return 0
 
 
+def _build_llm(settings: RuntimeSettings, shutdown: ShutdownSignal):
+    """The configured model client; ``ConfigurationError`` for settings that cannot work."""
+    if settings.llm_timeout_seconds * 4 > settings.run_deadline_seconds - 10:
+        raise ConfigurationError("LLM timeout/retry budget exceeds the investigation deadline")
+    if settings.llm_provider == "offline":
+        return LocalTemplateLLM()
+    if not settings.llm_api_key:
+        raise ConfigurationError(
+            "FABGUARD_LLM_API_KEY is required for the configured provider "
+            f"({settings.llm_provider}); set it, or set FABGUARD_LLM_PROVIDER=offline"
+        )
+    return OpenAICompatibleLLM(
+        api_key=settings.llm_api_key,
+        model=settings.llm_model,
+        base_url=settings.llm_base_url,
+        timeout_seconds=settings.llm_timeout_seconds,
+        # After SIGTERM a failed call is not retried, so one graph node costs at most one
+        # timeout: the worst case stop time is grace + one LLM timeout.
+        should_stop=lambda: shutdown.requested,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="claim at most one event")
@@ -604,25 +647,14 @@ def main() -> None:
     )
     if not settings.trace_nodes:
         logging.getLogger("fabguard.graph").setLevel(logging.WARNING)
-    if settings.llm_timeout_seconds * 4 > settings.run_deadline_seconds - 10:
-        raise RuntimeError("LLM timeout/retry budget exceeds the investigation deadline")
-    database = Database(settings.database_url, artifact_root=settings.artifact_root)
     shutdown = ShutdownSignal(settings.worker_shutdown_grace_seconds)
-    llm = (
-        OpenAICompatibleLLM(
-            api_key=settings.llm_api_key or "",
-            model=settings.llm_model,
-            base_url=settings.llm_base_url,
-            timeout_seconds=settings.llm_timeout_seconds,
-            # After SIGTERM a failed call is not retried, so one graph node costs at most one
-            # timeout: the worst case stop time is grace + one LLM timeout.
-            should_stop=lambda: shutdown.requested,
-        )
-        if settings.llm_provider in {"groq", "openai_compatible"}
-        else LocalTemplateLLM()
-    )
-    if settings.llm_provider != "offline" and not settings.llm_api_key:
-        raise RuntimeError("FABGUARD_LLM_API_KEY is required for the configured provider")
+    try:
+        llm = _build_llm(settings, shutdown)
+    except (ConfigurationError, ProviderConfigurationError) as exc:
+        # An operator mistake, not a crash: one line and a distinct exit code, no traceback.
+        print(f"fabguard-worker: configuration error: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(2) from None
+    database = Database(settings.database_url, artifact_root=settings.artifact_root)
     if args.retrieval == "postgres":
         # Fail at startup, not as silently worse retrieval, if init and worker disagree.
         verify_indexed_embedder(settings.database_url, settings.embedder)

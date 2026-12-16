@@ -633,3 +633,85 @@ def test_each_ownership_check_renews_the_lease_so_slow_nodes_do_not_lose_it(tmp_
     worker = InvestigationWorker(db, runner, lease_seconds=600)
     assert worker.run_once().outcome == "completed"
     assert expiries[1] > expiries[0]
+
+
+def test_a_delivery_that_keeps_hitting_a_provider_failure_is_dead_lettered(tmp_path: Path):
+    """Refunded attempts used to make a persistent 5xx a retry loop with no end."""
+    db, incident_id = setup_db(tmp_path)
+
+    def always_down(incident, investigation, *, ensure_owned):
+        raise TransientLLMError("provider returned HTTP 503")
+
+    worker = InvestigationWorker(db, always_down, max_infrastructure_releases=3)
+    outcomes = [worker.run_once().outcome for _ in range(3)]
+
+    assert outcomes == ["infrastructure_error", "infrastructure_error", "failed"]
+    row = delivery(db)
+    assert row["status"] == "dead" and row["infrastructure_releases"] == 3
+    assert "infrastructure errors" in row["last_error"] and "HTTP 503" in row["last_error"]
+    assert db.get_incident(incident_id)["state"] == "failed"
+    assert db.get_investigation_revision(incident_id, 1)["status"] == "failed"
+    assert worker.run_once().outcome == "idle"
+
+
+def test_the_worker_counts_the_dead_letter_as_a_dead_delivery(tmp_path: Path):
+    from fabguard.observability import WorkerMetrics
+
+    db, _ = setup_db(tmp_path)
+    metrics = WorkerMetrics()
+
+    def always_down(incident, investigation, *, ensure_owned):
+        raise TransientLLMError("provider returned HTTP 503")
+
+    worker = InvestigationWorker(db, always_down, metrics=metrics, max_infrastructure_releases=1)
+    assert worker.run_once().outcome == "failed"
+    assert metrics.investigations.labels("dead")._value.get() == 1
+
+
+def test_worker_reports_lease_lost_when_the_incident_lock_connection_dies_before_completion(
+    postgres_runtime,
+):
+    """The advisory lock lives and dies with its connection; the last check must notice."""
+    import psycopg
+
+    settings, db = postgres_runtime
+    path = db.artifact_root / "evidence"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    artifact_id = db.register_artifact(
+        artifact_key="worker:evidence", path=path, sha256=hashlib.sha256(b"x").hexdigest()
+    )
+    incident, _ = db.ingest_event(
+        delivery_key="worker:event01",
+        evidence_artifact_id=artifact_id,
+        prediction={"score": 1},
+        evidence_version="e1",
+        model_version="m1",
+        graph_version="g1",
+        prompt_version="p1",
+    )
+
+    def kill_lock_holder_then_finish(incident, investigation, *, ensure_owned):
+        admin_url = settings.checkpoint_url
+        with psycopg.connect(admin_url, autocommit=True) as admin:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()"
+            )
+        db.save_report(
+            incident["id"],
+            revision=investigation["revision"],
+            status="ready",
+            content={},
+            ticket_draft={"title": "Inspect"},
+        )
+
+    worker = InvestigationWorker(db, kill_lock_holder_then_finish, worker_id="worker-1")
+    result = worker.run_once()
+
+    assert result.outcome == "lease_lost"
+    with db.engine.connect() as conn:
+        row = dict(conn.execute(select(event_deliveries)).mappings().one())
+    # Not published as finished: the lease expires and another worker confirms the saved report.
+    assert row["status"] == "leased"
+    assert db.get_incident(incident["id"])["reports"][0]["status"] == "ready"

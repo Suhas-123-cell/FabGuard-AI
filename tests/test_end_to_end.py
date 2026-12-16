@@ -286,3 +286,25 @@ def test_long_approval_keys_are_a_client_error_not_a_database_outage(
         timeout=30,
     )
     assert response.status_code == status, response.text
+
+
+def test_live_api_over_real_http_rejects_a_non_finite_score_with_a_422_and_a_huge_body_with_a_413(
+    live_api,
+):
+    """Over a real socket and PostgreSQL: a NaN used to be a 500 and a body had no size limit."""
+    url, settings, _ = live_api
+    headers = {
+        "Authorization": f"Bearer {settings.producer_token}",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "event:live-nan-0001",
+    }
+    body = (
+        '{"evidence_artifact_id":"art_00000000000000000000000000000000","prediction":'
+        '{"score":NaN,"threshold":0.5,"decision":"abnormal","evaluation_scope":"live"},'
+        '"evidence_version":"e","model_version":"m","graph_version":"g","prompt_version":"p"}'
+    )
+    nan = httpx.post(f"{url}/v1/events", content=body, headers=headers)
+    assert nan.status_code == 422 and "NaN" not in nan.text
+    huge = httpx.post(f"{url}/v1/events", content=b" " * (3 * 1024 * 1024), headers=headers)
+    assert huge.status_code == 413
+    assert httpx.post(f"{url}/v1/events", content=b"{bad").status_code == 401

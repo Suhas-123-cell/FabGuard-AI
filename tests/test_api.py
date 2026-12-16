@@ -260,3 +260,124 @@ def test_approval_key_leaves_room_for_the_ticket_prefix(api):
         headers={**auth("reviewer-token"), "Idempotency-Key": "k" * 193},
     )
     assert longest.status_code == 200 and longest.json()["created"] is True
+
+
+def _event_body(artifact_id: str, **prediction) -> str:
+    """A JSON text: ``json=`` refuses the non-finite constants NaN and Infinity."""
+    fields = {
+        "score": "0.9",
+        "threshold": "0.5",
+        "decision": '"abnormal"',
+        "evaluation_scope": '"held-out bearing"',
+    }
+    fields.update({key: str(value) for key, value in prediction.items()})
+    prediction_json = ",".join(f'"{key}":{value}' for key, value in fields.items())
+    return (
+        f'{{"evidence_artifact_id":"{artifact_id}","prediction":{{{prediction_json}}},'
+        '"evidence_version":"ev1","model_version":"m1","graph_version":"g1","prompt_version":"p1"}'
+    )
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("field", ["score", "threshold"])
+def test_non_finite_prediction_is_a_422_that_does_not_echo_the_input(api, constant, field):
+    client, _, artifact_id = api
+    response = client.post(
+        "/v1/events",
+        content=_event_body(artifact_id, **{field: constant}),
+        headers={
+            **auth("producer-token"),
+            "Content-Type": "application/json",
+            "Idempotency-Key": "event:non-finite",
+        },
+    )
+    assert response.status_code == 422, response.text
+    errors = response.json()["detail"]
+    assert errors and errors[0]["loc"][:3] == ["body", "prediction", field]
+    assert constant.lstrip("-").lower() not in response.text.lower()
+
+
+def test_malformed_json_is_a_422_after_authentication(api):
+    client, _, _ = api
+    headers = {"Content-Type": "application/json", "Idempotency-Key": "event:malformed"}
+    assert client.post("/v1/events", content="{not json", headers=headers).status_code == 401
+    assert (
+        client.post(
+            "/v1/events", content="{not json", headers={**headers, **auth("analyst-token")}
+        ).status_code
+        == 403
+    )
+    response = client.post(
+        "/v1/events", content="{not json", headers={**headers, **auth("producer-token")}
+    )
+    assert response.status_code == 422
+
+
+def test_invalid_body_still_reports_each_validation_error(api):
+    client, _, _ = api
+    response = client.post(
+        "/v1/events",
+        json={"evidence_artifact_id": "short", "extra": 1},
+        headers={**auth("producer-token"), "Idempotency-Key": "event:invalid-body"},
+    )
+    assert response.status_code == 422
+    locations = {tuple(error["loc"]) for error in response.json()["detail"]}
+    assert ("body", "evidence_artifact_id") in locations
+    assert ("body", "extra") in locations
+    assert ("body", "prediction") in locations
+
+
+def test_oversized_body_is_refused_before_it_is_parsed(api):
+    client, _, artifact_id = api
+    headers = {
+        **auth("producer-token"),
+        "Content-Type": "application/json",
+        "Idempotency-Key": "event:oversized",
+    }
+    padding = " " * (2 * 1024 * 1024)
+    declared = client.post(
+        "/v1/events", content=_event_body(artifact_id) + padding, headers=headers
+    )
+    assert declared.status_code == 413
+    assert declared.json() == {"detail": "request body too large"}
+
+    def chunks():  # no Content-Length: the limit must hold for a streamed body too
+        yield _event_body(artifact_id).encode()
+        for _ in range(64):
+            yield b" " * 32768
+
+    streamed = client.post("/v1/events", content=chunks(), headers=headers)
+    assert streamed.status_code == 413
+    assert (
+        client.post("/v1/events", content=_event_body(artifact_id), headers=headers).status_code
+        == 201
+    )
+
+
+def test_malformed_incident_id_is_a_404_on_every_route(api):
+    client, _, _ = api
+    reviewer = {**auth("reviewer-token"), "Idempotency-Key": "approval:badid01"}
+    analyst = {**auth("analyst-token"), "Idempotency-Key": "analyst:badid01"}
+    assert client.get("/v1/incidents/nope", headers=auth("analyst-token")).status_code == 404
+    assert client.post("/v1/incidents/nope/investigations", headers=analyst).status_code == 404
+    response = client.post(
+        "/v1/incidents/nope/approve",
+        json={"report_revision": 1, "action": "create_internal_ticket"},
+        headers=reviewer,
+    )
+    assert response.status_code == 404
+
+
+def test_approving_a_revision_that_does_not_exist_is_a_404_not_a_stale_conflict(api):
+    client, db, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    db.save_report(
+        incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+    )
+    response = client.post(
+        f"/v1/incidents/{incident_id}/approve",
+        json={"report_revision": 9, "action": "create_internal_ticket"},
+        headers={**auth("reviewer-token"), "Idempotency-Key": "approval:futurerev"},
+    )
+    assert response.status_code == 404
+    assert "stale" not in response.text

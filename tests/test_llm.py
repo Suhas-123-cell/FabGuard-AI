@@ -163,7 +163,7 @@ class _FakeResponse:
 def _call(monkeypatch, response, *, monotonic=None):
     from fabguard import llm
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", lambda *a, **k: response)
+    monkeypatch.setattr(llm._OPENER, "open", lambda *a, **k: response)
     kwargs = {"monotonic": monotonic} if monotonic else {}
     return llm._default_transport("http://provider/v1", {}, b"{}", 5.0, **kwargs)
 
@@ -232,7 +232,7 @@ def test_rejected_credentials_or_model_are_a_configuration_error(monkeypatch, co
     from fabguard import llm
     from fabguard.llm import ProviderConfigurationError, TransientLLMError
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", _raising_urlopen(_http_error(code)))
+    monkeypatch.setattr(llm._OPENER, "open", _raising_urlopen(_http_error(code)))
     with pytest.raises(ProviderConfigurationError) as caught:
         llm._default_transport("http://provider/v1", {}, b"{}", 5.0)
     assert not isinstance(caught.value, TransientLLMError)
@@ -244,7 +244,90 @@ def test_a_rejected_request_stays_a_plain_llm_error(monkeypatch, code):
     from fabguard import llm
     from fabguard.llm import LLMError, ProviderConfigurationError
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", _raising_urlopen(_http_error(code)))
+    monkeypatch.setattr(llm._OPENER, "open", _raising_urlopen(_http_error(code)))
     with pytest.raises(LLMError) as caught:
         llm._default_transport("http://provider/v1", {}, b"{}", 5.0)
     assert not isinstance(caught.value, ProviderConfigurationError)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://api.example.com/v1",
+        "ftp://api.example.com/v1",
+        "api.example.com/v1",
+        "https://user:pass@api.example.com/v1",
+        "https:///v1",
+        "http://localhost.example.com/v1",
+    ],
+)
+def test_base_url_must_be_https_or_loopback_when_a_key_is_sent(base_url):
+    from fabguard.llm import ProviderConfigurationError
+
+    with pytest.raises(ProviderConfigurationError, match="FABGUARD_LLM_BASE_URL"):
+        OpenAICompatibleLLM(api_key="not-a-real-key", base_url=base_url)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.groq.com/openai/v1",
+        "https://gateway.internal:8443/v1/",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+    ],
+)
+def test_https_and_loopback_base_urls_are_accepted(base_url):
+    assert OpenAICompatibleLLM(api_key="not-a-real-key", base_url=base_url).base_url == base_url
+
+
+def test_a_redirect_is_not_followed_so_the_key_is_not_replayed_elsewhere():
+    """urllib keeps the Authorization header across a redirect to another host."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from fabguard import llm
+    from fabguard.llm import LLMError
+
+    seen: list[str | None] = []
+
+    class Sink(BaseHTTPRequestHandler):
+        def do_GET(self):  # urllib turns the redirected POST into a GET
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices": []}')
+
+        def log_message(self, *args):
+            pass
+
+    sink = HTTPServer(("127.0.0.1", 0), Sink)
+    target = f"http://127.0.0.1:{sink.server_port}/capture"
+
+    class Redirector(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirector = HTTPServer(("127.0.0.1", 0), Redirector)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (sink, redirector)]
+    for thread in threads:
+        thread.start()
+    try:
+        with pytest.raises(LLMError, match="HTTP 302"):
+            llm._default_transport(
+                f"http://127.0.0.1:{redirector.server_port}/chat/completions",
+                {"Authorization": "Bearer secret-key"},
+                b"{}",
+                5.0,
+            )
+    finally:
+        for server in (sink, redirector):
+            server.shutdown()
+            server.server_close()
+    assert seen == []

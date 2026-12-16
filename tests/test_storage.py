@@ -348,3 +348,201 @@ def test_renewing_a_lease_extends_it_only_for_its_owner(db: Database):
     expire_lease(db, event.id)
     # An expired lease may already belong to another worker; it is never silently revived.
     assert db.renew_lease(event.id, "worker-a", lease_seconds=600) is False
+
+
+def test_infrastructure_releases_refund_the_attempt_but_are_capped(db: Database):
+    """A payload that makes the provider fail every time must end somewhere a reviewer can see."""
+    incident, _ = ingest(db, artifact(db))
+    outcomes = []
+    for _ in range(3):
+        event = db.claim_event("worker-a")
+        assert event is not None
+        outcomes.append(
+            db.release_event_for_infrastructure(
+                event.id, "worker-a", "provider returned HTTP 503", max_releases=3
+            )
+        )
+        with db.engine.connect() as conn:
+            row = conn.execute(select(event_deliveries)).mappings().one()
+        assert row["attempts"] == 0 or outcomes[-1] == "dead"
+    assert outcomes == ["released", "released", "dead"]
+    assert row["status"] == "dead"
+    assert row["infrastructure_releases"] == 3
+    assert "3 infrastructure errors" in row["last_error"]
+    assert "provider returned HTTP 503" in row["last_error"]
+    assert db.get_investigation_revision(incident["id"], 1)["status"] == "failed"
+    assert db.get_incident(incident["id"])["state"] == "failed"
+    assert db.claim_event("worker-b") is None
+
+
+def test_contention_and_shutdown_releases_do_not_count_toward_the_infrastructure_cap(
+    db: Database,
+):
+    ingest(db, artifact(db))
+    for _ in range(4):
+        event = db.claim_event("worker-a")
+        assert event is not None
+        db.release_event(event.id, "worker-a", "incident is locked")
+    event = db.claim_event("worker-a")
+    assert event is not None
+    assert (
+        db.release_event_for_infrastructure(event.id, "worker-a", "outage", max_releases=2)
+        == "released"
+    )
+
+
+def test_infrastructure_release_by_a_worker_that_lost_the_lease_is_refused(db: Database):
+    from fabguard.storage import LeaseLost
+
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a")
+    assert event is not None
+    with pytest.raises(LeaseLost):
+        db.release_event_for_infrastructure(event.id, "worker-b", "outage", max_releases=2)
+
+
+def test_save_report_replay_is_idempotent_and_a_changed_revision_is_refused(db: Database):
+    incident, _ = ingest(db, artifact(db))
+    content = {"observations": ["a"]}
+    draft = {"title": "Inspect"}
+    db.save_report(incident["id"], revision=1, status="ready", content=content, ticket_draft=draft)
+
+    # The same content again is a replay (a retried worker), not a second revision.
+    db.save_report(incident["id"], revision=1, status="ready", content=content, ticket_draft=draft)
+    assert len(db.get_incident(incident["id"])["reports"]) == 1
+
+    for changed in (
+        dict(status="ready", content={"observations": ["b"]}, ticket_draft=draft),
+        dict(status="ready", content=content, ticket_draft={"title": "Other"}),
+        dict(status="insufficient_evidence", content=content, ticket_draft=None),
+    ):
+        with pytest.raises(Conflict, match="immutable"):
+            db.save_report(incident["id"], revision=1, **changed)
+    report = db.get_incident(incident["id"])["reports"][0]
+    assert report["content"] == content and report["ticket_draft"] == draft
+
+
+def _race(db: Database, statement_prefix: str, winner):
+    """Run ``winner`` once, just before ``db`` first executes a statement starting with the prefix.
+
+    It stands in for a concurrent request that gets to the unique key first, which the row locks
+    make hard to hit by timing alone. ``winner`` uses its own connection, so it commits first.
+    """
+    from sqlalchemy import event
+
+    fired = []
+
+    @event.listens_for(db.engine, "before_cursor_execute")
+    def hook(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith(statement_prefix) and not fired:
+            fired.append(True)
+            winner()
+
+    return fired
+
+
+def _second_handle(db: Database) -> Database:
+    return Database(str(db.engine.url), artifact_root=db.artifact_root)
+
+
+def test_request_investigation_race_on_one_key_returns_the_winners_revision(db: Database):
+    incident, _ = ingest(db, artifact(db))
+    db.save_report(
+        incident["id"], revision=1, status="insufficient_evidence", content={}, ticket_draft=None
+    )
+    other = _second_handle(db)
+    winners = []
+    fired = _race(
+        db,
+        "INSERT INTO investigation_revisions",
+        lambda: winners.append(
+            other.request_investigation(incident["id"], request_key="race:key-0001")
+        ),
+    )
+    investigation, created = db.request_investigation(incident["id"], request_key="race:key-0001")
+    assert fired and winners[0][1] is True
+    assert created is False and investigation["id"] == winners[0][0]["id"]
+    assert [r["revision"] for r in db.get_incident(incident["id"])["investigations"]] == [1, 2]
+
+
+def test_request_investigation_race_on_a_key_owned_by_another_incident_is_a_conflict(
+    db: Database,
+):
+    first, _ = ingest(db, artifact(db), key="event:00000001")
+    second, _ = ingest(db, artifact(db), key="event:00000002")
+    for incident in (first, second):
+        db.save_report(
+            incident["id"],
+            revision=1,
+            status="insufficient_evidence",
+            content={},
+            ticket_draft=None,
+        )
+    other = _second_handle(db)
+    _race(
+        db,
+        "INSERT INTO investigation_revisions",
+        lambda: other.request_investigation(first["id"], request_key="race:key-0002"),
+    )
+    with pytest.raises(Conflict, match="another incident"):
+        db.request_investigation(second["id"], request_key="race:key-0002")
+
+
+def _approvable(db: Database) -> dict:
+    incident, _ = ingest(db, artifact(db))
+    db.save_report(
+        incident["id"], revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+    )
+    return incident
+
+
+def _approve(db: Database, incident_id: str, *, reviewer: str, key: str):
+    return db.approve_ticket(
+        incident_id,
+        report_revision=1,
+        reviewer_id=reviewer,
+        action="create_internal_ticket",
+        idempotency_key=key,
+    )
+
+
+def test_approval_race_on_one_key_returns_the_winners_ticket(db: Database):
+    incident = _approvable(db)
+    other = _second_handle(db)
+    winners = []
+    fired = _race(
+        db,
+        "INSERT INTO approvals",
+        lambda: winners.append(
+            _approve(other, incident["id"], reviewer="op-1", key="approval:race1")
+        ),
+    )
+    ticket, created = _approve(db, incident["id"], reviewer="op-1", key="approval:race1")
+    assert fired and created is False and ticket["id"] == winners[0][0]["id"]
+    assert len(db.get_incident(incident["id"])["tickets"]) == 1
+
+
+def test_approval_race_with_another_reviewers_use_of_the_key_is_a_conflict(db: Database):
+    incident = _approvable(db)
+    other = _second_handle(db)
+    _race(
+        db,
+        "INSERT INTO approvals",
+        lambda: _approve(other, incident["id"], reviewer="op-2", key="approval:race2"),
+    )
+    with pytest.raises(Conflict, match="already used"):
+        _approve(db, incident["id"], reviewer="op-1", key="approval:race2")
+    assert len(db.get_incident(incident["id"])["tickets"]) == 1
+
+
+def test_approval_race_on_the_same_revision_with_another_key_is_a_conflict(db: Database):
+    incident = _approvable(db)
+    other = _second_handle(db)
+    _race(
+        db,
+        "INSERT INTO approvals",
+        lambda: _approve(other, incident["id"], reviewer="op-2", key="approval:race3a"),
+    )
+    with pytest.raises(Conflict):
+        _approve(db, incident["id"], reviewer="op-1", key="approval:race3b")
+    assert len(db.get_incident(incident["id"])["tickets"]) == 1

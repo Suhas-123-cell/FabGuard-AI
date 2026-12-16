@@ -284,3 +284,57 @@ def test_dead_lettered_delivery_leaves_no_running_revision_on_postgres(postgres_
     assert db.get_incident(incident["id"])["state"] == "failed"
     revision, created = db.request_investigation(incident["id"], request_key="retry:00000001")
     assert created is True and revision["revision"] == 2
+
+
+def test_incident_lock_is_exclusive_across_connections(postgres_runtime):
+    """Two workers on one incident: the second must be told so, not run beside the first."""
+    _, db = postgres_runtime
+    incident, _ = ingest(db, register(db), "event:00000001")
+    other, _ = ingest(db, register(db), "event:00000002")
+    with db.incident_lock(incident["id"]) as first:
+        assert first is not None
+        with db.incident_lock(incident["id"]) as second:
+            assert second is None
+        # A different incident is independent.
+        with db.incident_lock(other["id"]) as unrelated:
+            assert unrelated is not None
+    # Released with the holder, so the next claimant gets it.
+    with db.incident_lock(incident["id"]) as again:
+        assert again is not None
+
+
+def _delivery(db: Database) -> dict[str, Any]:
+    with db.engine.connect() as conn:
+        return dict(conn.execute(text("SELECT * FROM event_deliveries")).mappings().one())
+
+
+def test_release_event_refunds_the_attempt_and_never_goes_below_zero(postgres_runtime):
+    _, db = postgres_runtime
+    ingest(db, register(db), "event:00000001")
+    for _ in range(3):
+        event = db.claim_event("worker-a")
+        assert event is not None and event.attempts == 1
+        db.release_event(event.id, "worker-a", "incident is locked")
+        assert _delivery(db)["attempts"] == 0
+    event = db.claim_event("worker-a")
+    assert event is not None
+    with db.engine.begin() as conn:
+        conn.execute(text("UPDATE event_deliveries SET attempts = 0"))
+    db.release_event(event.id, "worker-a", "incident is locked")
+    assert _delivery(db)["attempts"] == 0
+
+
+def test_infrastructure_releases_are_capped_on_postgres(postgres_runtime):
+    _, db = postgres_runtime
+    incident, _ = ingest(db, register(db), "event:00000001")
+    results = []
+    for _ in range(2):
+        event = db.claim_event("worker-a")
+        assert event is not None and event.attempts == 1
+        results.append(
+            db.release_event_for_infrastructure(event.id, "worker-a", "outage", max_releases=2)
+        )
+    assert results == ["released", "dead"]
+    row = _delivery(db)
+    assert row["status"] == "dead" and row["infrastructure_releases"] == 2
+    assert db.get_incident(incident["id"])["state"] == "failed"

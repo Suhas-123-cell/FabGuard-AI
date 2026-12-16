@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -43,11 +45,17 @@ def replay_recording(
     recording_id: str,
     output_directory: str | Path = "runs/replays",
     baseline_scores: Sequence[float] | None = None,
+    expected_model_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Score all complete windows without exposing evaluator labels or source names.
 
     ``baseline_scores`` are this machine's healthy window scores; they can only raise the fleet
     threshold and raise ``InsufficientBaseline`` when too short to trust.
+
+    ``model.joblib`` is a pickle, so loading it runs code. The ``.sha256`` sidecar next to it
+    catches corruption but is no trust anchor: whoever can write the model's directory can write
+    both. ``expected_model_sha256`` (``FABGUARD_MODEL_SHA256``) is the anchor: a digest that comes
+    from configuration the writer cannot reach. When given, the sidecar is not consulted.
     """
 
     entry = _manifest_entry(manifest_path, recording_id)
@@ -61,13 +69,22 @@ def replay_recording(
             f"model file {model_file} not found; run fabguard-train or place model.joblib "
             "and model.joblib.sha256 under runs/"
         )
-    digest_file = model_file.with_suffix(model_file.suffix + ".sha256")
-    if not digest_file.is_file():
-        raise ValueError("model digest sidecar is missing")
-    expected_digest = digest_file.read_text(encoding="ascii").strip()
-    if file_sha256(model_file) != expected_digest:
-        raise ValueError("model artifact failed integrity verification")
-    bundle = load(model_file)
+    if expected_model_sha256 is not None:
+        expected_digest = expected_model_sha256.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+            raise ValueError("the pinned model digest must be 64 hexadecimal characters")
+        mismatch = "model artifact does not match the pinned FABGUARD_MODEL_SHA256"
+    else:
+        digest_file = model_file.with_suffix(model_file.suffix + ".sha256")
+        if not digest_file.is_file():
+            raise ValueError("model digest sidecar is missing")
+        expected_digest = digest_file.read_text(encoding="ascii").strip()
+        mismatch = "model artifact failed integrity verification"
+    # Hash the bytes that are then loaded, so the file cannot change between check and use.
+    model_bytes = model_file.read_bytes()
+    if hashlib.sha256(model_bytes).hexdigest() != expected_digest:
+        raise ValueError(mismatch)
+    bundle = load(io.BytesIO(model_bytes))
     if bundle.get("bundle_version") != 1:
         raise ValueError("unsupported model bundle version")
     matrix = read_numeric_table(entry["canonical_path"])
@@ -243,6 +260,7 @@ def main() -> None:
         model_path=args.model,
         recording_id=args.recording_id,
         output_directory=args.output_dir,
+        expected_model_sha256=settings.model_sha256,
     )
     if args.submit:
         if not settings.producer_token:

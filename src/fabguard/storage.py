@@ -77,6 +77,7 @@ event_deliveries = Table(
     Column("attempts", Integer, nullable=False),
     Column("last_error", Text),
     Column("available_at", DateTime(timezone=True)),
+    Column("infrastructure_releases", Integer, nullable=False, server_default="0"),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     ForeignKeyConstraint(
@@ -742,6 +743,8 @@ class Database:
                 ).scalar_one()
                 if latest is None:
                     raise NotFound("report not found")
+                if report_revision > int(latest):
+                    raise NotFound("report revision not found")
                 if int(latest) != report_revision:
                     raise StaleRevision("only the latest report revision can be approved")
                 report = _row(
@@ -987,6 +990,65 @@ class Database:
             ).rowcount
         if not released:
             raise LeaseLost("event lease is no longer owned")
+
+    def release_event_for_infrastructure(
+        self,
+        event_id: str,
+        owner: str,
+        reason: str,
+        *,
+        max_releases: int,
+        delay_seconds: float = 0,
+    ) -> str:
+        """Hand a delivery back after an infrastructure failure, up to ``max_releases`` times.
+
+        Like ``release_event`` this refunds the attempt, because the outage says nothing about
+        the incident. A payload that makes the provider fail every time would otherwise be retried
+        forever with its incident stuck in ``investigating``. The release that reaches the cap
+        dead-letters the delivery and fails its revision in the same transaction, with a
+        ``last_error`` that says so. Returns ``"released"`` or ``"dead"``.
+        """
+        with self.engine.begin() as conn:
+            current = _row(
+                conn.execute(
+                    select(event_deliveries)
+                    .where(
+                        and_(
+                            event_deliveries.c.id == event_id,
+                            event_deliveries.c.lease_owner == owner,
+                        )
+                    )
+                    .with_for_update()
+                ).first()
+            )
+            if current is None:
+                raise LeaseLost("event lease is no longer owned")
+            releases = int(current["infrastructure_releases"]) + 1
+            dead = releases >= max_releases
+            if dead:
+                last_error = (
+                    f"gave up after {releases} infrastructure errors without a result; "
+                    f"last: {reason}"
+                )
+            else:
+                last_error = reason
+            conn.execute(
+                update(event_deliveries)
+                .where(event_deliveries.c.id == event_id)
+                .values(
+                    status="dead" if dead else "pending",
+                    attempts=current["attempts"] if dead else max(current["attempts"] - 1, 0),
+                    infrastructure_releases=releases,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    available_at=None if dead else _not_before(delay_seconds),
+                    last_error=last_error[:2000],
+                    updated_at=utcnow(),
+                )
+            )
+            if dead:
+                _fail_revision(conn, current["incident_id"], int(current["investigation_revision"]))
+        return "dead" if dead else "released"
 
     def fail_event(
         self,

@@ -116,21 +116,37 @@ def test_main_skips_the_metrics_server_when_the_port_is_zero(entry):
     assert calls.metrics_server is None
 
 
-def test_main_refuses_an_llm_timeout_that_cannot_fit_the_deadline(entry, monkeypatch):
+def test_main_refuses_an_llm_timeout_that_cannot_fit_the_deadline(entry, monkeypatch, capsys):
     run, calls = entry
     monkeypatch.setenv("FABGUARD_RUN_DEADLINE_SECONDS", "60")
     monkeypatch.setenv("FABGUARD_LLM_TIMEOUT_SECONDS", "25")
-    with pytest.raises(RuntimeError, match="exceeds the investigation deadline"):
-        run("--once")
+    assert run("--once") == 2
+    assert "exceeds the investigation deadline" in capsys.readouterr().err
     assert calls.loop is None
 
 
-def test_main_requires_an_api_key_for_a_real_provider(entry, monkeypatch):
+def test_main_requires_an_api_key_for_a_real_provider_in_one_line(entry, monkeypatch, capsys):
+    """A missing key is an operator mistake: say so in a line, not a traceback."""
     run, calls = entry
     monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "groq")
-    with pytest.raises(RuntimeError, match="FABGUARD_LLM_API_KEY is required"):
-        run("--once")
+    assert run("--once") == 2
+    err = capsys.readouterr().err
+    assert err.strip().splitlines() == [
+        "fabguard-worker: configuration error: FABGUARD_LLM_API_KEY is required for the "
+        "configured provider (groq); set it, or set FABGUARD_LLM_PROVIDER=offline"
+    ]
     assert calls.loop is None
+
+
+def test_main_reports_an_insecure_llm_base_url_in_one_line(entry, monkeypatch, capsys):
+    run, calls = entry
+    monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("FABGUARD_LLM_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("FABGUARD_LLM_BASE_URL", "http://api.example.com/v1")
+    assert run("--once") == 2
+    err = capsys.readouterr().err
+    assert "configuration error: FABGUARD_LLM_BASE_URL uses http" in err
+    assert "Traceback" not in err and calls.loop is None
 
 
 def test_main_fails_at_startup_when_the_index_was_built_with_another_embedder(entry, monkeypatch):

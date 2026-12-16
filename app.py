@@ -66,6 +66,7 @@ if view == "Replay":
                         model_path=MODEL,
                         recording_id=selected,
                         output_directory=ROOT / SETTINGS.artifact_root,
+                        expected_model_sha256=SETTINGS.model_sha256,
                     )
                 st.session_state["last_replay"] = replay
             except (ValueError, OSError) as error:

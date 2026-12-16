@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import logging
 import time
 from pathlib import Path
 
@@ -13,13 +14,30 @@ from .config import RuntimeSettings
 from .graph import postgres_saver_factory
 from .retrieval import index_reference_corpus
 
+logger = logging.getLogger(__name__)
+
 # Arbitrary constant shared by every fabguard-init process.
 INIT_ADVISORY_LOCK_KEY = 0x46414247696E6974 & 0x7FFFFFFFFFFFFFFF
 INIT_LOCK_TIMEOUT_SECONDS = 300
 
-# A record of what ran, not a gate. Every script is idempotent SQL and still runs on every start, so
-# a deploy can read this table to see which migrations an old database last went through and with
-# which file contents (sha256), but nothing is skipped because of it.
+# What ran, and with which file contents (sha256). A script recorded with the same hash is skipped:
+# even a no-op ``ADD COLUMN IF NOT EXISTS`` takes ACCESS EXCLUSIVE on a live table. A recorded
+# script whose file has since changed stops the run (``MigrationDrift``): an applied migration is
+# history, so a change goes in a new numbered file.
+#
+# A database initialized before this ledger existed has no rows, so its scripts run once more
+# (they are all idempotent) and are recorded.
+# A DDL statement waits for ACCESS EXCLUSIVE, and every new query on that table queues behind the
+# wait, so a script must not wait long: it gives up after the timeout and is tried again.
+MIGRATION_LOCK_TIMEOUT_MS = 5_000
+MIGRATION_LOCK_ATTEMPTS = 6
+MIGRATION_LOCK_RETRY_SECONDS = 5.0
+
+
+class MigrationDrift(RuntimeError):
+    """An applied migration file no longer matches the hash recorded when it ran."""
+
+
 LEDGER_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     filename varchar(200) PRIMARY KEY,
@@ -32,6 +50,24 @@ LEDGER_UPSERT = """
 INSERT INTO schema_migrations (filename, sha256) VALUES (%s, %s)
 ON CONFLICT (filename) DO UPDATE SET sha256 = EXCLUDED.sha256, last_applied_at = now()
 """
+
+
+def _apply_script(connection: psycopg.Connection, script: Path, content: bytes) -> None:
+    """Run one script under a lock timeout, trying again while a reader holds the table."""
+    for attempt in range(1, MIGRATION_LOCK_ATTEMPTS + 1):
+        try:
+            connection.execute(content.decode("utf-8"))
+            return
+        except psycopg.errors.LockNotAvailable:
+            # A script that opens its own BEGIN is left in an aborted transaction.
+            connection.execute("ROLLBACK")
+            if attempt == MIGRATION_LOCK_ATTEMPTS:
+                raise
+            logger.warning(
+                "migration waited too long for a table lock; trying again",
+                extra={"migration": script.name, "attempt": attempt},
+            )
+            time.sleep(MIGRATION_LOCK_RETRY_SECONDS)
 
 
 def _acquire_init_lock(connection: psycopg.Connection) -> None:
@@ -69,10 +105,25 @@ def initialize_runtime(
     with psycopg.connect(database_url, autocommit=True, connect_timeout=5) as connection:
         _acquire_init_lock(connection)
         connection.execute(LEDGER_DDL)
-        for script in scripts:
-            content = script.read_bytes()
-            connection.execute(content.decode("utf-8"))
-            connection.execute(LEDGER_UPSERT, (script.name, hashlib.sha256(content).hexdigest()))
+        recorded = dict(connection.execute("SELECT filename, sha256 FROM schema_migrations"))
+        contents = {script: script.read_bytes() for script in scripts}
+        # Check every file before running any, so a drifted file never leaves a half-applied set.
+        for script, content in contents.items():
+            digest = hashlib.sha256(content).hexdigest()
+            if script.name in recorded and recorded[script.name] != digest:
+                raise MigrationDrift(
+                    f"{script.name} changed after it was applied (recorded sha256 "
+                    f"{recorded[script.name][:12]}, file {digest[:12]}); put the change in a new "
+                    "numbered migration instead of editing an applied one"
+                )
+        connection.execute(f"SET lock_timeout = {int(MIGRATION_LOCK_TIMEOUT_MS)}")
+        for script, content in contents.items():
+            digest = hashlib.sha256(content).hexdigest()
+            if recorded.get(script.name) == digest:
+                continue
+            _apply_script(connection, script, content)
+            connection.execute(LEDGER_UPSERT, (script.name, digest))
+        connection.execute("RESET lock_timeout")
         with postgres_saver_factory(settings.checkpoint_url) as saver:
             saver.setup()
         return index_reference_corpus(settings.database_url, corpus)

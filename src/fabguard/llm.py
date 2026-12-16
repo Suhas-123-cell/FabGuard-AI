@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -283,6 +284,35 @@ def _restore_measurements(decoded):
     return decoded
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_base_url(base_url: str) -> str:
+    """Refuse a URL that would send the bearer API key in clear text or to embedded credentials.
+
+    https is required; plain http is accepted only for a loopback host (a local gateway).
+    """
+    try:
+        parts = urlsplit(base_url)
+        host = parts.hostname
+    except ValueError:
+        parts, host = None, None
+    problem = None
+    if parts is None or not host:
+        problem = "is not a valid URL"
+    elif parts.username is not None or parts.password is not None:
+        problem = "must not contain credentials"
+    elif parts.scheme == "http" and host not in _LOOPBACK_HOSTS:
+        problem = "uses http, which would send the API key unencrypted"
+    elif parts.scheme not in {"https", "http"}:
+        problem = "must start with https://"
+    if problem:
+        raise ProviderConfigurationError(
+            f"FABGUARD_LLM_BASE_URL {problem} (plain http is allowed only for localhost)"
+        )
+    return base_url
+
+
 @dataclass(slots=True)
 class OpenAICompatibleLLM:
     """Minimal OpenAI-compatible client suitable for Groq or local gateways."""
@@ -300,6 +330,10 @@ class OpenAICompatibleLLM:
     # Polled before a retry: the worker sets it so a SIGTERM never buys another full timeout.
     should_stop: Callable[[], bool] = lambda: False  # noqa: E731
     usage: Usage = field(default_factory=Usage)
+
+    def __post_init__(self) -> None:
+        if self.api_key:
+            validate_base_url(self.base_url)
 
     @classmethod
     def from_env(cls, **overrides: object) -> OpenAICompatibleLLM:
@@ -427,6 +461,16 @@ def _read_within_deadline(response: Any, deadline: float, monotonic: Callable[[]
             raise InvalidStructuredOutput("provider response was too large")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib replays the Authorization header on a redirect, even to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None  # the 3xx then surfaces as an HTTPError and is reported, not followed
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
 def _default_transport(
     url: str,
     headers: Mapping[str, str],
@@ -438,7 +482,7 @@ def _default_transport(
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     deadline = monotonic() + timeout
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             decoded = json.loads(_read_within_deadline(response, deadline, monotonic))
     except urllib.error.HTTPError as exc:
         if exc.code in {408, 409, 429} or exc.code >= 500:

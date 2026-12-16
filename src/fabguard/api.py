@@ -1,16 +1,21 @@
 """Narrow FastAPI surface for ingestion, review, and human approval."""
 
 import hmac
+import json
 import logging
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import RuntimeSettings
 from .observability import (
@@ -34,9 +39,71 @@ from .storage import (
 
 logger = logging.getLogger(__name__)
 
+# Every legitimate body is a few hundred bytes of bounded fields; this is generous.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+
 
 # Placeholder credentials shipped in compose.yaml, the README and the Kubernetes example Secret.
 PUBLISHED_TOKEN_PREFIXES = ("insecure-local-", "example-")
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class BodyLimitMiddleware:
+    """Refuse a request body over ``max_bytes`` before anything parses it.
+
+    Checks the declared Content-Length up front and counts the bytes of a streamed body, so an
+    unauthenticated caller cannot make the API buffer an arbitrarily large payload.
+    """
+
+    def __init__(self, app: ASGIApp, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        declared = next((v for k, v in scope["headers"] if k == b"content-length"), None)
+        if declared is not None and declared.isdigit() and int(declared) > self.max_bytes:
+            await self._refuse(send)
+            return
+        received = 0
+        started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise _BodyTooLarge
+            return message
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _BodyTooLarge:
+            if started:
+                raise
+            await self._refuse(send)
+
+    @staticmethod
+    async def _refuse(send: Send) -> None:
+        body = b'{"detail":"request body too large"}'
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            (b"connection", b"close"),
+        ]
+        await send({"type": "http.response.start", "status": 413, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
 
 @dataclass(frozen=True)
@@ -84,6 +151,7 @@ def create_app(
     graph_version: str | None = None,
     prompt_version: str | None = None,
     readiness_timeout_seconds: float = 3.0,
+    max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
 ) -> FastAPI:
     """Build an app with explicit dependencies; secrets never have defaults."""
     # No /docs, /redoc or /openapi.json: they are unauthenticated and share the API's port.
@@ -93,6 +161,8 @@ def create_app(
     app.state.database = database
     metrics = ApiMetrics(database)
     app.state.metrics = metrics
+    # Added first, so it sits inside the access log and a refused body is still logged and counted.
+    app.add_middleware(BodyLimitMiddleware, max_bytes=max_body_bytes)
     app.add_middleware(RequestContextMiddleware, metrics=metrics)
     readiness_probe = BoundedCall(readiness_timeout_seconds)
 
@@ -127,6 +197,57 @@ def create_app(
             return principal
 
         return dependency
+
+    # FastAPI's default 422 body echoes each rejected value, and a NaN or Infinity cannot be
+    # encoded as JSON, which turned a client error into a 500. Report where and why, not what.
+    producer_only = require("producer")
+    analyst_only = require("analyst")
+    reviewer_only = require("reviewer")
+
+    Model = TypeVar("Model", bound=BaseModel)
+
+    def json_body(model: type[Model], authorize: Callable[..., Principal]) -> Callable[..., object]:
+        """Parse the body only after the caller is authenticated and holds the role.
+
+        FastAPI parses a declared body before it runs the dependencies, so an anonymous caller
+        got a 422 for malformed JSON and the server parsed whatever it was sent.
+        """
+
+        async def dependency(
+            request: Request, principal: Annotated[Principal, Depends(authorize)]
+        ) -> Model:
+            del principal
+            try:
+                payload = json.loads(await request.body())
+            except (ValueError, RecursionError) as exc:  # JSONDecodeError, UnicodeDecodeError
+                raise RequestValidationError(
+                    [{"type": "json_invalid", "loc": ("body",), "msg": "JSON decode error"}]
+                ) from exc
+            try:
+                return model.model_validate(payload)
+            except ValidationError as exc:
+                raise RequestValidationError(
+                    [
+                        {**error, "loc": ("body", *error["loc"])}
+                        for error in exc.errors(include_url=False, include_input=False)
+                    ]
+                ) from exc
+
+        return dependency
+
+    def incident_uuid(incident_id: str) -> str:
+        try:
+            return str(uuid.UUID(incident_id))
+        except ValueError as exc:
+            raise NotFound("incident not found") from exc
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: Request, exc: RequestValidationError):
+        detail = [
+            {"type": e.get("type"), "loc": list(e.get("loc", ())), "msg": e.get("msg")}
+            for e in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.exception_handler(NotFound)
     async def not_found(_: Request, exc: NotFound):
@@ -176,12 +297,10 @@ def create_app(
 
     @app.post("/v1/events", status_code=201)
     def ingest_event(
-        body: EventInput,
+        body: Annotated[EventInput, Depends(json_body(EventInput, producer_only))],
         response: Response,
-        principal: Annotated[Principal, Depends(require("producer"))],
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
-        del principal
         if idempotency_key is None:
             raise HTTPException(400, "Idempotency-Key header is required")
         try:
@@ -219,19 +338,17 @@ def create_app(
     def get_incident(
         incident_id: str, _: Annotated[Principal, Depends(require("analyst", "reviewer"))]
     ):
-        try:
-            return database.get_incident(incident_id)
-        except ValueError as exc:
-            raise HTTPException(404, "incident not found") from exc
+        return database.get_incident(incident_uuid(incident_id))
 
     @app.post("/v1/incidents/{incident_id}/investigations", status_code=202)
     def investigate(
         incident_id: str,
-        _: Annotated[Principal, Depends(require("analyst"))],
+        _: Annotated[Principal, Depends(analyst_only)],
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
         if idempotency_key is None:
             raise HTTPException(400, "Idempotency-Key header is required")
+        incident_id = incident_uuid(incident_id)
         try:
             investigation, created = database.request_investigation(
                 incident_id, request_key=idempotency_key
@@ -243,12 +360,13 @@ def create_app(
     @app.post("/v1/incidents/{incident_id}/approve")
     def approve(
         incident_id: str,
-        body: ApprovalInput,
-        principal: Annotated[Principal, Depends(require("reviewer"))],
+        body: Annotated[ApprovalInput, Depends(json_body(ApprovalInput, reviewer_only))],
+        principal: Annotated[Principal, Depends(reviewer_only)],
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
         if idempotency_key is None:
             raise HTTPException(400, "Idempotency-Key header is required")
+        incident_id = incident_uuid(incident_id)
         if body.reviewer_id is not None and body.reviewer_id != principal.subject:
             raise HTTPException(403, "reviewer must match authenticated identity")
         try:
