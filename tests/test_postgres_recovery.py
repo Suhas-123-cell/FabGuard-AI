@@ -89,7 +89,7 @@ def _kill_other_backends(url: str) -> None:
     reason="set FABGUARD_TEST_POSTGRES_URL to run PostgreSQL checkpoint recovery coverage",
 )
 def test_checkpointer_connection_survives_a_database_restart():
-    """REL-2: a failover used to leave the worker's one saver connection dead for good."""
+    """A failover used to leave the worker's one saver connection dead for good."""
     from psycopg import OperationalError
 
     url = os.environ["FABGUARD_TEST_POSTGRES_URL"]

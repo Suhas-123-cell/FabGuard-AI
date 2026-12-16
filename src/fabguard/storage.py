@@ -230,8 +230,14 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
 _ARTIFACT_RE = re.compile(r"^art_[a-f0-9]{32}$")
 
 
-def validate_key(value: str, *, name: str = "key") -> str:
-    if not _KEY_RE.fullmatch(value):
+# The ticket's own key is ``ticket:<approval key>`` and tickets.idempotency_key is varchar(200),
+# so an approval key must leave room for the prefix or the INSERT fails with a DataError.
+_TICKET_KEY_PREFIX = "ticket:"
+MAX_APPROVAL_KEY_LENGTH = 200 - len(_TICKET_KEY_PREFIX)
+
+
+def validate_key(value: str, *, name: str = "key", max_length: int = 200) -> str:
+    if len(value) > max_length or not _KEY_RE.fullmatch(value):
         raise ValueError(f"invalid {name}")
     return value
 
@@ -600,19 +606,6 @@ class Database:
             if result.rowcount != 1:
                 raise Conflict("investigation is not resumable")
 
-    def mark_investigation_failed(self, investigation_id: str) -> None:
-        with self.engine.begin() as conn:
-            investigation = (
-                conn.execute(
-                    select(investigation_revisions).where(
-                        investigation_revisions.c.id == investigation_id
-                    )
-                )
-                .mappings()
-                .one()
-            )
-            _fail_revision(conn, investigation["incident_id"], int(investigation["revision"]))
-
     def save_report(
         self,
         incident_id: str,
@@ -704,7 +697,7 @@ class Database:
         idempotency_key: str,
     ) -> tuple[dict[str, Any], bool]:
         incident_id = _uuid(incident_id)
-        validate_key(idempotency_key, name="idempotency key")
+        validate_key(idempotency_key, name="idempotency key", max_length=MAX_APPROVAL_KEY_LENGTH)
         if action != "create_internal_ticket":
             raise ValueError("unsupported approval action")
         if not reviewer_id or len(reviewer_id) > 100:
@@ -801,7 +794,7 @@ class Database:
                     id=str(uuid.uuid4()),
                     approval_id=approval_id,
                     incident_id=incident_id,
-                    idempotency_key=f"ticket:{idempotency_key}",
+                    idempotency_key=f"{_TICKET_KEY_PREFIX}{idempotency_key}",
                     payload=report["ticket_draft"],
                     created_at=now,
                 )
@@ -920,19 +913,28 @@ class Database:
                 )
         return None
 
-    def lease_is_owned(self, event_id: str, owner: str) -> bool:
-        with self.engine.connect() as conn:
-            row = conn.execute(
-                select(event_deliveries.c.id).where(
+    def renew_lease(self, event_id: str, owner: str, *, lease_seconds: int) -> bool:
+        """Extend a lease that ``owner`` still holds; False if it was lost or has expired.
+
+        An expired lease is never revived: another worker may already have reclaimed it.
+        Doubles as the ownership check, so a long investigation keeps its lease as long as it
+        keeps reaching graph-node boundaries.
+        """
+        now = utcnow()
+        with self.engine.begin() as conn:
+            renewed = conn.execute(
+                update(event_deliveries)
+                .where(
                     and_(
                         event_deliveries.c.id == event_id,
                         event_deliveries.c.status == "leased",
                         event_deliveries.c.lease_owner == owner,
-                        event_deliveries.c.lease_expires_at > utcnow(),
+                        event_deliveries.c.lease_expires_at > now,
                     )
                 )
-            ).first()
-        return row is not None
+                .values(lease_expires_at=now + timedelta(seconds=lease_seconds), updated_at=now)
+            ).rowcount
+        return renewed == 1
 
     def finish_event(self, event_id: str, owner: str) -> None:
         with self.engine.begin() as conn:
@@ -1023,6 +1025,10 @@ class Database:
                     updated_at=utcnow(),
                 )
             )
+            if status == "dead":
+                # Same transaction: a dead delivery must never leave its revision "running",
+                # or the incident refuses new revisions and nothing repairs it.
+                _fail_revision(conn, current["incident_id"], int(current["investigation_revision"]))
         return status
 
     @contextmanager

@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
+from datetime import timedelta
 from pathlib import Path
 
 import psycopg
@@ -12,9 +14,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from fabguard.graph import InvestigationGraph, build_langgraph
-from fabguard.llm import LocalTemplateLLM, ScriptedLLM, TransientLLMError
+from fabguard.llm import (
+    LocalTemplateLLM,
+    ProviderConfigurationError,
+    ScriptedLLM,
+    TransientLLMError,
+)
 from fabguard.retrieval import InMemoryRetriever, Passage
-from fabguard.storage import Database, event_deliveries
+from fabguard.storage import Database, event_deliveries, utcnow
 from fabguard.worker import (
     InvestigationWorker,
     RuntimeGraphRunner,
@@ -300,7 +307,7 @@ def delivery(db: Database) -> dict:
 
 
 def test_provider_outage_is_retried_not_saved_as_insufficient_evidence(runtime_case):
-    """REL-1: a transient LLM failure must not become a permanent 'insufficient' report."""
+    """A transient LLM failure must not become a permanent 'insufficient' report."""
     db, incident, passage = runtime_case
     healthy = LocalTemplateLLM()
 
@@ -355,7 +362,7 @@ def test_domain_failure_still_fails_closed_as_a_report(runtime_case):
     ],
 )
 def test_connection_errors_do_not_spend_an_attempt(tmp_path, error):
-    """REL-2: a Postgres restart used to burn all attempts in milliseconds."""
+    """A Postgres restart used to burn all attempts in milliseconds."""
     db, incident_id = setup_db(tmp_path)
 
     def broken(incident, investigation, *, ensure_owned):
@@ -383,7 +390,7 @@ def test_failed_attempt_backs_off_before_the_next_claim(tmp_path):
 
 
 def test_failed_attempt_logs_message_and_traceback(tmp_path, caplog):
-    """REL-10: the cause used to reach only the database."""
+    """The cause used to reach only the database."""
     db, incident_id = setup_db(tmp_path)
 
     def broken(incident, investigation, *, ensure_owned):
@@ -397,7 +404,7 @@ def test_failed_attempt_logs_message_and_traceback(tmp_path, caplog):
 
 
 def test_contended_incident_is_released_with_a_delay(tmp_path):
-    """REL-4: a contended oldest delivery used to be re-claimed in a tight loop."""
+    """A contended oldest delivery used to be re-claimed in a tight loop."""
     db, incident_id = setup_db(tmp_path)
     worker = InvestigationWorker(
         db, lambda *a, **k: None, worker_id="worker-b", contended_delay_seconds=30
@@ -509,3 +516,120 @@ def test_heartbeat_is_beaten_at_every_ownership_check(tmp_path):
 
     worker = InvestigationWorker(db, runner, heartbeat=lambda: beats.append(1))
     assert worker.run_once().outcome == "completed"
+
+
+def test_exhausted_attempts_dead_letter_the_delivery_and_fail_the_revision(tmp_path):
+    db, incident_id = setup_db(tmp_path)
+
+    def broken(incident, investigation, *, ensure_owned):
+        raise RuntimeError("bad input")
+
+    assert InvestigationWorker(db, broken, max_attempts=1).run_once().outcome == "failed"
+    assert delivery(db)["status"] == "dead"
+    assert db.get_investigation_revision(incident_id, 1)["status"] == "failed"
+    assert db.get_incident(incident_id)["state"] == "failed"
+
+
+def test_database_loss_while_recording_a_failure_is_an_infrastructure_error(tmp_path, monkeypatch):
+    """The failure bookkeeping used to escape run_once and kill the process with a traceback."""
+    db, _ = setup_db(tmp_path)
+
+    def broken(incident, investigation, *, ensure_owned):
+        raise ValueError("bad output")
+
+    def database_gone(*args, **kwargs):
+        raise OperationalError("UPDATE", {}, Exception("server closed the connection"))
+
+    monkeypatch.setattr(db, "fail_event", database_gone)
+    result = InvestigationWorker(db, broken).run_once()
+    assert result.outcome == "infrastructure_error"
+    # Nothing was recorded; the lease expiry is what returns the delivery to the queue.
+    assert delivery(db)["status"] == "leased"
+
+
+def test_database_loss_while_releasing_on_shutdown_is_an_infrastructure_error(
+    tmp_path, monkeypatch
+):
+    db, _ = setup_db(tmp_path)
+    shutdown = ShutdownSignal(grace_seconds=0)
+    shutdown.request()
+
+    def runner(incident, investigation, *, ensure_owned):
+        ensure_owned()  # the grace period is over, so this raises ShutdownRequested
+
+    def database_gone(*args, **kwargs):
+        raise psycopg.OperationalError("the connection is closed")
+
+    monkeypatch.setattr(db, "release_event", database_gone)
+    result = InvestigationWorker(db, runner, shutdown=shutdown).run_once()
+    assert result.outcome == "infrastructure_error"
+
+
+def test_a_non_infrastructure_bookkeeping_bug_is_not_swallowed(tmp_path, monkeypatch):
+    db, _ = setup_db(tmp_path)
+
+    def broken(incident, investigation, *, ensure_owned):
+        raise ValueError("bad output")
+
+    def bug(*args, **kwargs):
+        raise KeyError("programming error")
+
+    monkeypatch.setattr(db, "fail_event", bug)
+    with pytest.raises(KeyError):
+        InvestigationWorker(db, broken).run_once()
+
+
+def test_rejected_provider_credentials_are_released_with_a_long_delay_not_reported(runtime_case):
+    """A bad or expired API key must not turn every incident into 'insufficient evidence'."""
+    db, incident, passage = runtime_case
+
+    class RejectedLLM:
+        usage = LocalTemplateLLM().usage
+
+        def complete(self, **kwargs):
+            raise ProviderConfigurationError("provider returned HTTP 401")
+
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), RejectedLLM(), adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    worker = InvestigationWorker(
+        db,
+        RuntimeGraphRunner(db, graph),
+        max_attempts=1,
+        infrastructure_delay_seconds=15,
+        configuration_delay_seconds=300,
+    )
+    assert worker.run_once().outcome == "infrastructure_error"
+    assert db.get_incident(incident["id"])["reports"] == []
+    row = delivery(db)
+    assert row["status"] == "pending" and row["attempts"] == 0
+    assert "ProviderConfigurationError" in row["last_error"]
+    # Held back for the configuration delay, not the short infrastructure one.
+    assert row["available_at"].replace(tzinfo=None) - utcnow().replace(tzinfo=None) > timedelta(
+        seconds=200
+    )
+    assert db.get_incident(incident["id"])["state"] != "failed"
+
+
+def test_each_ownership_check_renews_the_lease_so_slow_nodes_do_not_lose_it(tmp_path):
+    """A node that starts just before the deadline used to outlive a never-renewed lease."""
+    db, _ = setup_db(tmp_path)
+    expiries = []
+
+    def runner(incident, investigation, *, ensure_owned):
+        for _ in range(2):
+            ensure_owned()
+            expiries.append(delivery(db)["lease_expires_at"])
+            time.sleep(0.01)
+        db.save_report(
+            incident["id"],
+            revision=investigation["revision"],
+            status="ready",
+            content={},
+            ticket_draft={"title": "Inspect"},
+        )
+
+    worker = InvestigationWorker(db, runner, lease_seconds=600)
+    assert worker.run_once().outcome == "completed"
+    assert expiries[1] > expiries[0]

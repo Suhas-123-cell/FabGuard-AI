@@ -11,7 +11,7 @@ from __future__ import annotations
 import psycopg
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
-from .llm import TransientLLMError
+from .llm import ProviderConfigurationError, TransientLLMError
 
 _CONNECTION_ERRORS = (
     psycopg.OperationalError,
@@ -21,9 +21,16 @@ _CONNECTION_ERRORS = (
 )
 
 
+_INFRASTRUCTURE_ERRORS = (TransientLLMError, ProviderConfigurationError, *_CONNECTION_ERRORS)
+
+
 def is_infrastructure_error(exc: BaseException) -> bool:
-    """True for connection-class database errors and transient provider errors."""
-    if isinstance(exc, TransientLLMError) or isinstance(exc, _CONNECTION_ERRORS):  # noqa: SIM101
+    """True for connection-class database errors and provider errors that are not the incident's.
+
+    That is a transient provider failure, or a provider that rejects our credentials or model
+    (``ProviderConfigurationError``): the same failure would hit every incident.
+    """
+    if isinstance(exc, _INFRASTRUCTURE_ERRORS):
         return True
     # A DBAPI error raised while the connection was being invalidated.
     return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)

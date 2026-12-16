@@ -35,6 +35,10 @@ from .storage import (
 logger = logging.getLogger(__name__)
 
 
+# Placeholder credentials shipped in compose.yaml, the README and the Kubernetes example Secret.
+PUBLISHED_TOKEN_PREFIXES = ("insecure-local-", "example-")
+
+
 @dataclass(frozen=True)
 class Principal:
     subject: str
@@ -95,9 +99,10 @@ def create_app(
     def get_principal(
         request: Request, authorization: Annotated[str | None, Header()] = None
     ) -> Principal:
-        if not authorization or not authorization.startswith("Bearer "):
+        # RFC 7235: the authentication scheme is case-insensitive.
+        scheme, _, supplied = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not supplied:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer token")
-        supplied = authorization[7:]
         match = next(
             (
                 principal
@@ -173,7 +178,7 @@ def create_app(
     def ingest_event(
         body: EventInput,
         response: Response,
-        principal: Annotated[Principal, Depends(require("producer", "admin"))],
+        principal: Annotated[Principal, Depends(require("producer"))],
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
         del principal
@@ -212,7 +217,7 @@ def create_app(
 
     @app.get("/v1/incidents/{incident_id}")
     def get_incident(
-        incident_id: str, _: Annotated[Principal, Depends(require("analyst", "reviewer", "admin"))]
+        incident_id: str, _: Annotated[Principal, Depends(require("analyst", "reviewer"))]
     ):
         try:
             return database.get_incident(incident_id)
@@ -222,7 +227,7 @@ def create_app(
     @app.post("/v1/incidents/{incident_id}/investigations", status_code=202)
     def investigate(
         incident_id: str,
-        _: Annotated[Principal, Depends(require("analyst", "admin"))],
+        _: Annotated[Principal, Depends(require("analyst"))],
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
         if idempotency_key is None:
@@ -239,7 +244,7 @@ def create_app(
     def approve(
         incident_id: str,
         body: ApprovalInput,
-        principal: Annotated[Principal, Depends(require("reviewer", "admin"))],
+        principal: Annotated[Principal, Depends(require("reviewer"))],
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
         if idempotency_key is None:
@@ -295,6 +300,21 @@ def create_runtime_app() -> FastAPI:
         raise RuntimeError("distinct producer, analyst, and reviewer tokens are required")
     if len(set(tokens.values())) != 3:
         raise RuntimeError("runtime role tokens must be distinct")
+    published = sorted(
+        role for role, token in tokens.items() if token.lower().startswith(PUBLISHED_TOKEN_PREFIXES)
+    )
+    if published and not settings.allow_insecure_defaults:
+        raise RuntimeError(
+            f"the {', '.join(published)} token(s) are published placeholder values "
+            f"(starting {' or '.join(PUBLISHED_TOKEN_PREFIXES)}), so anyone can authenticate with "
+            "them. Set real secrets, or set FABGUARD_ALLOW_INSECURE_DEFAULTS=true for a "
+            "local-only deployment."
+        )
+    if published:
+        logger.warning(
+            "serving with published placeholder tokens (FABGUARD_ALLOW_INSECURE_DEFAULTS is set)",
+            extra={"roles": published},
+        )
     database = Database(
         settings.database_url,
         artifact_root=settings.artifact_root,

@@ -1,0 +1,165 @@
+"""The shipped entry points: startup guards and wiring, with the long-running loop replaced."""
+
+from __future__ import annotations
+
+import contextlib
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from fabguard import initialize, worker
+
+
+@pytest.fixture
+def entry(monkeypatch, tmp_path):
+    """Run ``worker.main`` against a throwaway SQLite database and a stub loop."""
+    for name in (
+        "FABGUARD_LLM_PROVIDER",
+        "FABGUARD_LLM_API_KEY",
+        "FABGUARD_RUN_DEADLINE_SECONDS",
+        "FABGUARD_LLM_TIMEOUT_SECONDS",
+        "FABGUARD_WORKER_METRICS_PORT",
+        "FABGUARD_EMBEDDER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)  # no .env here
+    database_url = f"sqlite:///{tmp_path / 'worker.db'}"
+    monkeypatch.setenv("FABGUARD_DATABASE_URL", database_url)
+    monkeypatch.setenv("FABGUARD_ARTIFACT_ROOT", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "offline")
+
+    calls = SimpleNamespace(
+        database_url=database_url,
+        loop=None,
+        saver_url=None,
+        embedder_check=None,
+        metrics_server=None,
+        restored=False,
+    )
+
+    class Saver:
+        def setup(self):
+            pass
+
+    @contextlib.contextmanager
+    def fake_saver(url):
+        calls.saver_url = url
+        yield Saver()
+
+    def fake_loop(worker_, shutdown, **kwargs):
+        calls.loop = SimpleNamespace(worker=worker_, shutdown=shutdown, **kwargs)
+        return 0
+
+    class Server:
+        def shutdown(self):
+            calls.metrics_server = "stopped"
+
+        def server_close(self):
+            pass
+
+    def fake_metrics_server(port, registry, heartbeat):
+        calls.metrics_server = ("listening", port)
+        return Server(), None
+
+    monkeypatch.setattr(worker, "pooled_postgres_saver", fake_saver)
+    monkeypatch.setattr(worker, "build_langgraph", lambda *args, **kwargs: object())
+    monkeypatch.setattr(worker, "run_loop", fake_loop)
+    monkeypatch.setattr(worker, "start_worker_http_server", fake_metrics_server)
+    monkeypatch.setattr(
+        worker,
+        "verify_indexed_embedder",
+        lambda url, embedder: setattr(calls, "embedder_check", embedder),
+    )
+    monkeypatch.setattr(worker, "_load_retriever", lambda path: object())
+    monkeypatch.setattr(worker, "postgres_retriever", lambda url: object())
+    monkeypatch.setattr(worker, "install_signal_handlers", lambda shutdown: lambda: None)
+
+    def run(*argv: str) -> int:
+        monkeypatch.setattr(sys, "argv", ["fabguard-worker", *argv])
+        with pytest.raises(SystemExit) as stopped:
+            worker.main()
+        return stopped.value.code
+
+    return run, calls
+
+
+def test_main_wires_the_worker_from_settings(entry, monkeypatch):
+    run, calls = entry
+    monkeypatch.setenv("FABGUARD_RUN_DEADLINE_SECONDS", "200")
+    monkeypatch.setenv("FABGUARD_WORKER_METRICS_PORT", "9100")
+    monkeypatch.setenv("FABGUARD_EMBEDDER", "hash")
+
+    assert run("--once", "--poll-seconds", "0.5") == 0
+
+    loop = calls.loop
+    assert loop.once is True and loop.poll_seconds == 0.5
+    assert loop.worker.lease_seconds == 230  # deadline + 30
+    assert loop.worker.retry_backoff_seconds == worker.RETRY_BACKOFF_SECONDS
+    assert loop.worker.infrastructure_delay_seconds == worker.INFRASTRUCTURE_DELAY_SECONDS
+    assert loop.worker.configuration_delay_seconds == worker.CONFIGURATION_DELAY_SECONDS
+    assert loop.worker.shutdown is loop.shutdown
+    assert calls.embedder_check == "hash"  # init and worker must agree on the embedder
+    assert calls.saver_url == calls.database_url  # checkpoints default to the runtime database
+    assert calls.metrics_server == "stopped"  # started on 9100, then shut down in finally
+
+
+def test_main_exit_code_is_the_loops_exit_code(entry, monkeypatch):
+    run, calls = entry
+    monkeypatch.setattr(worker, "run_loop", lambda *a, **k: 1)
+    assert run("--once") == 1
+
+
+def test_main_skips_the_metrics_server_when_the_port_is_zero(entry):
+    run, calls = entry
+    run("--once")
+    assert calls.metrics_server is None
+
+
+def test_main_refuses_an_llm_timeout_that_cannot_fit_the_deadline(entry, monkeypatch):
+    run, calls = entry
+    monkeypatch.setenv("FABGUARD_RUN_DEADLINE_SECONDS", "60")
+    monkeypatch.setenv("FABGUARD_LLM_TIMEOUT_SECONDS", "25")
+    with pytest.raises(RuntimeError, match="exceeds the investigation deadline"):
+        run("--once")
+    assert calls.loop is None
+
+
+def test_main_requires_an_api_key_for_a_real_provider(entry, monkeypatch):
+    run, calls = entry
+    monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "groq")
+    with pytest.raises(RuntimeError, match="FABGUARD_LLM_API_KEY is required"):
+        run("--once")
+    assert calls.loop is None
+
+
+def test_main_fails_at_startup_when_the_index_was_built_with_another_embedder(entry, monkeypatch):
+    run, calls = entry
+
+    def mismatch(url, embedder):
+        raise RuntimeError("reference index was built with bge but the worker uses hash")
+
+    monkeypatch.setattr(worker, "verify_indexed_embedder", mismatch)
+    with pytest.raises(RuntimeError, match="reference index"):
+        run("--once")
+    assert calls.loop is None
+
+
+def test_main_with_memory_retrieval_does_not_check_the_index(entry):
+    run, calls = entry
+    run("--once", "--retrieval", "memory")
+    assert calls.embedder_check is None and calls.loop is not None
+
+
+def test_initialize_main_passes_its_arguments_through(monkeypatch, capsys):
+    seen = {}
+
+    def fake_initialize(settings, *, migrations, corpus):
+        seen.update(migrations=migrations, corpus=corpus)
+        return 42
+
+    monkeypatch.setattr(initialize, "initialize_runtime", fake_initialize)
+    monkeypatch.setattr(sys, "argv", ["fabguard-init", "--migrations", "m", "--corpus", "c.json"])
+    initialize.main()
+    assert seen == {"migrations": "m", "corpus": "c.json"}
+    assert "indexed 42 reviewed passages" in capsys.readouterr().out

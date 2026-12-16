@@ -117,3 +117,67 @@ def test_missing_model_file_is_named_not_reported_as_a_missing_sidecar(tmp_path)
     missing = tmp_path / "runs" / "model.joblib"
     with pytest.raises(ValueError, match=r"model file .*model\.joblib not found.*fabguard-train"):
         replay_recording(manifest_path=manifest, model_path=missing, recording_id="r1")
+
+
+def _replay_with_bundle_extras(tmp_path, **extras):
+    sample_rate = 100
+    source = tmp_path / "recording.csv"
+    time = np.arange(200) / sample_rate
+    matrix = np.column_stack(
+        [np.sin(2 * np.pi * 8 * time), np.sin(2 * np.pi * 6 * time)]
+        + [np.full(200, value) for value in (1750, 400, 25)]
+    )
+    np.savetxt(source, matrix, delimiter=",")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "recording_id": "r1",
+                        "canonical_path": str(source),
+                        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                        "technically_usable": True,
+                    }
+                ]
+            }
+        )
+    )
+    model = tmp_path / "model.joblib"
+    dump(
+        {
+            "bundle_version": 1,
+            "model_version": "scope-model",
+            "model_family": "healthy_reference",
+            "feature_policy": "fusion",
+            "feature_columns": ["vibration__rms"],
+            "threshold": 2.0,
+            "sample_rate_hz": sample_rate,
+            "window_seconds": 1.0,
+            "hop_seconds": 0.5,
+            "frequency_bands_hz": ((0.0, 50.0),),
+            "estimator": HealthyReferenceDetector().fit(np.array([[0.6], [0.7], [0.8]])),
+            **extras,
+        },
+        model,
+    )
+    model.with_suffix(".joblib.sha256").write_text(hashlib.sha256(model.read_bytes()).hexdigest())
+    return replay_recording(
+        manifest_path=manifest,
+        model_path=model,
+        recording_id="r1",
+        output_directory=tmp_path / "artifacts",
+    )
+
+
+def test_a_bundle_can_declare_its_own_evaluation_scope(tmp_path):
+    """A throwaway detector must not cite the headline UORED evaluation."""
+    result = _replay_with_bundle_extras(
+        tmp_path, evaluation_scope="synthetic smoke fixture; no evaluation"
+    )
+    assert result["evaluation_scope"] == "synthetic smoke fixture; no evaluation"
+
+
+def test_a_bundle_without_a_scope_keeps_the_trained_model_evaluation_scope(tmp_path):
+    result = _replay_with_bundle_extras(tmp_path)
+    assert result["evaluation_scope"] == "UORED v5 primary 15-bearing LOBO; window-level detector"

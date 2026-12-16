@@ -1,3 +1,5 @@
+import pytest
+
 from fabguard.config import ExperimentConfig, RuntimeSettings
 
 
@@ -48,3 +50,39 @@ def test_runtime_api_reads_dotenv(tmp_path, monkeypatch):
     )
     app = create_runtime_app()
     assert app.state.database.engine.url.database == str(tmp_path / "runtime.db")
+
+
+def _runtime_env(monkeypatch, tmp_path, producer="producer-0123456789", allow=None):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FABGUARD_PRODUCER_TOKEN", producer)
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-0123456789")
+    monkeypatch.setenv("FABGUARD_REVIEWER_TOKEN", "reviewer-0123456789")
+    monkeypatch.setenv("FABGUARD_DATABASE_URL", f"sqlite:///{tmp_path / 'runtime.db'}")
+    monkeypatch.delenv("FABGUARD_ALLOW_INSECURE_DEFAULTS", raising=False)
+    if allow is not None:
+        monkeypatch.setenv("FABGUARD_ALLOW_INSECURE_DEFAULTS", allow)
+
+
+@pytest.mark.parametrize(
+    "token", ["insecure-local-producer-token", "example-producer-token-not-a-secret"]
+)
+def test_runtime_api_refuses_published_placeholder_tokens(tmp_path, monkeypatch, token):
+    from fabguard.api import create_runtime_app
+
+    _runtime_env(monkeypatch, tmp_path, producer=token)
+    with pytest.raises(RuntimeError, match="published placeholder"):
+        create_runtime_app()
+
+
+def test_runtime_api_accepts_placeholder_tokens_only_with_the_explicit_flag(tmp_path, monkeypatch):
+    from fabguard.api import create_runtime_app
+
+    _runtime_env(monkeypatch, tmp_path, producer="insecure-local-producer-token", allow="true")
+    assert create_runtime_app().state.database is not None
+
+
+def test_runtime_api_accepts_real_tokens_without_the_flag(tmp_path, monkeypatch):
+    from fabguard.api import create_runtime_app
+
+    _runtime_env(monkeypatch, tmp_path)
+    assert create_runtime_app().state.database is not None

@@ -119,7 +119,7 @@ def test_wav_and_pcm_inputs_are_resampled_to_42_khz(tmp_path):
 
 
 def test_failed_submission_is_recorded_and_the_stream_keeps_flowing(tmp_path):
-    """REL-5: an API restart used to kill the monitor at the moment an alarm fired."""
+    """An API restart used to kill the monitor at the moment an alarm fired."""
     import httpx
 
     attempts = []

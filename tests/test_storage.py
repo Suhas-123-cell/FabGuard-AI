@@ -198,7 +198,7 @@ def expire_lease(db: Database, event_id: str) -> None:
 
 
 def test_delivery_that_keeps_killing_its_worker_is_dead_lettered(db: Database):
-    """SEC-3 / REL-3: attempts are enforced when an expired lease is reclaimed."""
+    """Attempts are enforced when an expired lease is reclaimed."""
     incident, _ = ingest(db, artifact(db))
     claimed_attempts = []
     for _ in range(3):
@@ -250,7 +250,7 @@ def test_failed_event_backs_off_before_its_next_attempt(db: Database):
 
 
 def test_contended_delivery_does_not_block_younger_incidents(db: Database):
-    """REL-4: a delayed oldest delivery must not hide the ones queued behind it."""
+    """A delayed oldest delivery must not hide the ones queued behind it."""
     first, _ = ingest(db, artifact(db), key="event:00000001")
     second, _ = ingest(db, artifact(db), key="event:00000002")
     event = db.claim_event("worker-a")
@@ -261,7 +261,7 @@ def test_contended_delivery_does_not_block_younger_incidents(db: Database):
 
 
 def test_second_investigation_is_refused_while_one_is_in_flight(db: Database):
-    """SEC-5: an analyst cannot queue unbounded revisions or make a report stale."""
+    """An analyst cannot queue unbounded revisions or make a report stale."""
     incident, _ = ingest(db, artifact(db))
     # Revision 1 is still pending, so a different key must conflict.
     with pytest.raises(Conflict, match="in progress"):
@@ -292,7 +292,7 @@ def test_in_flight_guard_keeps_idempotent_replay_of_the_same_key(db: Database):
 
 
 def test_missing_artifact_file_is_reported_as_missing_not_corrupt(db: Database):
-    """REL-8: a worker without the shared volume must see the real cause."""
+    """A worker without the shared volume must see the real cause."""
     artifact_id = artifact(db)
     for path in (db.artifact_root / "objects").iterdir():
         path.unlink()
@@ -301,7 +301,7 @@ def test_missing_artifact_file_is_reported_as_missing_not_corrupt(db: Database):
 
 
 def test_postgres_engine_options_keep_url_options_and_add_timeouts():
-    """REL-6: bounded connect and statement time, without clobbering a search_path option."""
+    """Bounded connect and statement time, without clobbering a search_path option."""
     from fabguard.storage import _engine_options
 
     plain = _engine_options("postgresql+psycopg://u:p@db/fabguard")
@@ -314,3 +314,37 @@ def test_postgres_engine_options_keep_url_options_and_add_timeouts():
     scoped = _engine_options("postgresql+psycopg://u:p@db/fabguard?options=-csearch_path%3Dtest")
     assert scoped["connect_args"]["options"].startswith("-csearch_path=test ")
     assert _engine_options("sqlite:///x.db") == {"pool_pre_ping": True}
+
+
+def test_dead_lettering_in_fail_event_fails_the_revision_and_incident_atomically(db: Database):
+    """A delivery that goes dead must never leave its revision running (stuck incident)."""
+    incident, _ = ingest(db, artifact(db))
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None
+    db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+
+    assert db.fail_event(event.id, "worker-a", "boom", max_attempts=1) == "dead"
+
+    assert db.get_investigation_revision(incident["id"], 1)["status"] == "failed"
+    assert db.get_incident(incident["id"])["state"] == "failed"
+    # The incident is not stuck: a new revision may be requested.
+    revision, created = db.request_investigation(incident["id"], request_key="retry:00000001")
+    assert created is True and revision["revision"] == 2
+
+
+def test_renewing_a_lease_extends_it_only_for_its_owner(db: Database):
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a", lease_seconds=10)
+    assert event is not None
+
+    def expiry() -> object:
+        with db.engine.connect() as conn:
+            return conn.execute(select(event_deliveries.c.lease_expires_at)).scalar_one()
+
+    before = expiry()
+    assert db.renew_lease(event.id, "worker-a", lease_seconds=600) is True
+    assert expiry() > before
+    assert db.renew_lease(event.id, "worker-b", lease_seconds=600) is False
+    expire_lease(db, event.id)
+    # An expired lease may already belong to another worker; it is never silently revived.
+    assert db.renew_lease(event.id, "worker-a", lease_seconds=600) is False

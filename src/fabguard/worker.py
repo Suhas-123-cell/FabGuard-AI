@@ -31,7 +31,7 @@ from .graph import (
     build_langgraph,
     pooled_postgres_saver,
 )
-from .llm import LocalTemplateLLM, OpenAICompatibleLLM
+from .llm import LocalTemplateLLM, OpenAICompatibleLLM, ProviderConfigurationError
 from .observability import Heartbeat, WorkerMetrics, configure_logging, start_worker_http_server
 from .resilience import is_infrastructure_error
 from .retrieval import (
@@ -49,6 +49,8 @@ logger = logging.getLogger(__name__)
 RETRY_BACKOFF_SECONDS = 5.0  # doubled per attempt, capped at MAX_BACKOFF_SECONDS
 CONTENDED_DELAY_SECONDS = 5.0
 INFRASTRUCTURE_DELAY_SECONDS = 15.0
+# A rejected API key or model name stays broken until an operator acts; do not hammer the provider.
+CONFIGURATION_DELAY_SECONDS = 300.0
 MAX_BACKOFF_SECONDS = 60.0
 # Consecutive infrastructure failures after which the process exits non-zero, so the
 # container supervisor restarts it with fresh connections instead of it idling forever.
@@ -129,11 +131,13 @@ class InvestigationWorker:
         retry_backoff_seconds: float = 0.0,
         contended_delay_seconds: float = 0.0,
         infrastructure_delay_seconds: float = 0.0,
+        configuration_delay_seconds: float = 0.0,
     ):
         self.heartbeat = heartbeat or (lambda: None)
         self.retry_backoff_seconds = retry_backoff_seconds
         self.contended_delay_seconds = contended_delay_seconds
         self.infrastructure_delay_seconds = infrastructure_delay_seconds
+        self.configuration_delay_seconds = configuration_delay_seconds
         self.shutdown = shutdown or ShutdownSignal()
         self.metrics = metrics or WorkerMetrics()
         self.database = database
@@ -178,7 +182,11 @@ class InvestigationWorker:
                         lock_connection.execute(text("SELECT 1")).scalar_one()
                     except SQLAlchemyError as exc:
                         raise LeaseLost("incident lock connection was lost") from exc
-                    if not self.database.lease_is_owned(event.id, self.worker_id):
+                    # Renewing doubles as the ownership check. Each node boundary restarts the
+                    # lease clock, so only one node (not the whole run) must fit inside it.
+                    if not self.database.renew_lease(
+                        event.id, self.worker_id, lease_seconds=self.lease_seconds
+                    ):
                         raise LeaseLost("event lease is no longer owned")
                     # Called between graph nodes, whose checkpoints are saved synchronously,
                     # so stopping here loses no work: the next claim resumes from the checkpoint.
@@ -217,42 +225,67 @@ class InvestigationWorker:
                 )
             except LeaseLost:
                 return self._finish("lease_lost", event, run_started)
+            except Exception as bookkeeping_exc:
+                return self._bookkeeping_failed(bookkeeping_exc, event, run_started)
             return self._finish("released", event, run_started)
         except LeaseLost:
             return self._finish("lease_lost", event, run_started)
         except Exception as exc:
             if is_infrastructure_error(exc):
                 return self._release_for_infrastructure(exc, event, run_started)
-            try:
-                status = self.database.fail_event(
-                    event.id,
-                    self.worker_id,
-                    str(exc),
-                    max_attempts=self.max_attempts,
-                    retry_delay_seconds=min(
-                        MAX_BACKOFF_SECONDS,
-                        self.retry_backoff_seconds * 2 ** max(event.attempts - 1, 0),
-                    ),
-                )
-                if status == "dead" and investigation is not None:
-                    self.database.mark_investigation_failed(investigation["id"])
-            except LeaseLost:
-                return self._finish("lease_lost", event, run_started)
-            logger.warning(
-                "investigation attempt failed",
-                exc_info=True,
-                extra={
-                    "incident_id": event.incident_id,
-                    "event_id": event.id,
-                    "attempt": event.attempts,
-                    "delivery_status": status,
-                    "error": type(exc).__name__,
-                    "error_message": str(exc)[:500],
-                },
+            return self._record_failure(exc, event, run_started)
+
+    def _record_failure(
+        self, exc: Exception, event: Any, run_started: float | None
+    ) -> WorkerResult:
+        """Spend the attempt; a delivery that goes dead fails its revision in that transaction."""
+        try:
+            status = self.database.fail_event(
+                event.id,
+                self.worker_id,
+                str(exc),
+                max_attempts=self.max_attempts,
+                retry_delay_seconds=min(
+                    MAX_BACKOFF_SECONDS,
+                    self.retry_backoff_seconds * 2 ** max(event.attempts - 1, 0),
+                ),
             )
-            return self._finish(
-                "dead" if status == "dead" else "failed", event, run_started, "failed"
-            )
+        except LeaseLost:
+            return self._finish("lease_lost", event, run_started)
+        except Exception as bookkeeping_exc:
+            return self._bookkeeping_failed(bookkeeping_exc, event, run_started)
+        logger.warning(
+            "investigation attempt failed",
+            exc_info=exc,
+            extra={
+                "incident_id": event.incident_id,
+                "event_id": event.id,
+                "attempt": event.attempts,
+                "delivery_status": status,
+                "error": type(exc).__name__,
+                "error_message": str(exc)[:500],
+            },
+        )
+        return self._finish("dead" if status == "dead" else "failed", event, run_started, "failed")
+
+    def _bookkeeping_failed(
+        self, exc: Exception, event: Any, run_started: float | None
+    ) -> WorkerResult:
+        """The database failed while recording an outcome.
+
+        A connection-class error is an infrastructure error like any other: report it so the
+        loop backs off and eventually exits, rather than crashing with a traceback. The lease
+        simply expires and the delivery is reclaimed with its attempt accounting intact.
+        Anything else is a bug and propagates.
+        """
+        if not is_infrastructure_error(exc):
+            raise exc
+        logger.error(
+            "could not record the delivery outcome; its lease will expire",
+            exc_info=exc,
+            extra={"incident_id": event.incident_id, "event_id": event.id},
+        )
+        return self._finish("infrastructure_error", event, run_started)
 
     def _release_for_infrastructure(
         self, exc: Exception, event: Any, run_started: float | None
@@ -273,12 +306,15 @@ class InvestigationWorker:
                 "error_message": str(exc)[:500],
             },
         )
+        delay = self.infrastructure_delay_seconds
+        if isinstance(exc, ProviderConfigurationError):
+            delay = max(delay, self.configuration_delay_seconds)
         try:
             self.database.release_event(
                 event.id,
                 self.worker_id,
-                f"infrastructure error: {type(exc).__name__}",
-                delay_seconds=self.infrastructure_delay_seconds,
+                f"infrastructure error: {type(exc).__name__}: {str(exc)[:200]}",
+                delay_seconds=delay,
             )
         except Exception:
             logger.error("could not release the delivery; its lease will expire", exc_info=True)
@@ -653,6 +689,7 @@ def main() -> None:
                 retry_backoff_seconds=RETRY_BACKOFF_SECONDS,
                 contended_delay_seconds=CONTENDED_DELAY_SECONDS,
                 infrastructure_delay_seconds=INFRASTRUCTURE_DELAY_SECONDS,
+                configuration_delay_seconds=CONFIGURATION_DELAY_SECONDS,
             )
             exit_code = run_loop(
                 worker, shutdown, poll_seconds=args.poll_seconds, once=args.once, emit=emit

@@ -185,7 +185,7 @@ def test_readiness_fails_when_migrations_are_missing(tmp_path):
 
 
 def test_second_investigation_while_one_is_pending_is_a_409(api):
-    """SEC-5: distinct Idempotency-Keys must not queue unbounded revisions."""
+    """Distinct Idempotency-Keys must not queue unbounded revisions."""
     client, _, artifact_id = api
     incident_id = create_incident(client, artifact_id)
     url = f"/v1/incidents/{incident_id}/investigations"
@@ -222,3 +222,41 @@ def test_missing_artifact_file_is_a_503_not_a_generic_500(api):
     )
     assert response.status_code == 503
     assert response.json() == {"detail": "artifact storage unavailable"}
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "bearer", "BEARER"])
+def test_authorization_scheme_is_case_insensitive(api, scheme):
+    """RFC 7235: the auth scheme is matched without regard to case."""
+    client, _, _ = api
+    response = client.get(
+        "/v1/incidents/00000000-0000-0000-0000-000000000000",
+        headers={"Authorization": f"{scheme} reviewer-token"},
+    )
+    assert response.status_code == 404  # authenticated; the incident does not exist
+    wrong = client.get(
+        "/v1/incidents/00000000-0000-0000-0000-000000000000",
+        headers={"Authorization": f"{scheme} wrong-token"},
+    )
+    assert wrong.status_code == 401
+
+
+def test_approval_key_leaves_room_for_the_ticket_prefix(api):
+    """The ticket key is 'ticket:<key>' in a varchar(200) column, so the longest key is 193."""
+    client, db, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    db.save_report(
+        incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+    )
+    body = {"report_revision": 1, "action": "create_internal_ticket"}
+    too_long = client.post(
+        f"/v1/incidents/{incident_id}/approve",
+        json=body,
+        headers={**auth("reviewer-token"), "Idempotency-Key": "k" * 194},
+    )
+    assert too_long.status_code == 422
+    longest = client.post(
+        f"/v1/incidents/{incident_id}/approve",
+        json=body,
+        headers={**auth("reviewer-token"), "Idempotency-Key": "k" * 193},
+    )
+    assert longest.status_code == 200 and longest.json()["created"] is True

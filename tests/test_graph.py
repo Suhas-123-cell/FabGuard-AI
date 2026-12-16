@@ -231,7 +231,7 @@ BAD_PROSE = [
 def test_verifier_applies_safety_phrases_to_every_model_authored_string(
     field: str, text: str
 ) -> None:
-    """SEC-2: observations and predictions used to get only the numeric check."""
+    """Observations and predictions used to get only the numeric check."""
     base = report()
     update: dict[str, object]
     if field == "observation":

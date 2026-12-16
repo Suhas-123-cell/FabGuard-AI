@@ -148,7 +148,7 @@ class OnceFlakyLLM:
 
 
 def test_provider_outage_resumes_from_the_postgres_checkpoint(live_api, replay_fixture):
-    """REL-1 against real PostgreSQL: the retry resumes at the planner, retrieval is not redone."""
+    """Against real PostgreSQL, the retry resumes at the planner, retrieval is not redone."""
     url, settings, db = live_api
     incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
     llm = OnceFlakyLLM()
@@ -207,7 +207,7 @@ def test_sigterm_grace_expiry_releases_at_a_node_boundary_and_another_worker_res
 
 
 def test_delivery_that_kills_every_worker_is_dead_lettered_on_postgres(live_api, replay_fixture):
-    """SEC-3 / REL-3 against real PostgreSQL (FOR UPDATE SKIP LOCKED path)."""
+    """On real PostgreSQL (SKIP LOCKED path), a worker-killing delivery is dead-lettered."""
     url, settings, db = live_api
     incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
     for expected in (1, 2, 3):
@@ -228,3 +228,61 @@ def test_delivery_that_kills_every_worker_is_dead_lettered_on_postgres(live_api,
             text("SELECT status FROM event_deliveries WHERE incident_id = :i"), {"i": incident_id}
         ).scalar_one()
     assert status == "dead"
+
+
+def test_concurrent_approval_requests_over_http_create_one_ticket(live_api, replay_fixture):
+    """Ten simultaneous approval requests, with shared and distinct keys, yield one ticket."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    url, settings, db = live_api
+    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
+    db.save_report(
+        incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+    )
+    barrier = Barrier(10)
+
+    def approve(index: int) -> httpx.Response:
+        barrier.wait(timeout=30)
+        key = "approval:shared001" if index < 5 else f"approval:distinct{index:03d}"
+        return httpx.post(
+            f"{url}/v1/incidents/{incident_id}/approve",
+            json={"report_revision": 1, "action": "create_internal_ticket"},
+            headers={
+                "Authorization": f"Bearer {settings.reviewer_token}",
+                "Idempotency-Key": key,
+            },
+            timeout=30,
+        )
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        responses = list(pool.map(approve, range(10)))
+
+    assert {r.status_code for r in responses} <= {200, 409}, [r.text for r in responses]
+    created = [r for r in responses if r.status_code == 200 and r.json()["created"]]
+    assert len(created) == 1
+    with db.engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM tickets")).scalar_one() == 1
+    assert len({r.json()["ticket"]["id"] for r in responses if r.status_code == 200}) == 1
+
+
+@pytest.mark.parametrize(("key_length", "status"), [(193, 200), (194, 422), (200, 422)])
+def test_long_approval_keys_are_a_client_error_not_a_database_outage(
+    live_api, replay_fixture, key_length, status
+):
+    """A 200-character key used to reach PostgreSQL and come back as 503."""
+    url, settings, db = live_api
+    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
+    db.save_report(
+        incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+    )
+    response = httpx.post(
+        f"{url}/v1/incidents/{incident_id}/approve",
+        json={"report_revision": 1, "action": "create_internal_ticket"},
+        headers={
+            "Authorization": f"Bearer {settings.reviewer_token}",
+            "Idempotency-Key": "k" * key_length,
+        },
+        timeout=30,
+    )
+    assert response.status_code == status, response.text

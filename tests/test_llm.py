@@ -174,7 +174,7 @@ def test_transport_returns_a_normal_response(monkeypatch):
 
 
 def test_slow_trickling_provider_is_cut_off_by_a_total_deadline(monkeypatch):
-    """REL-9: urlopen's timeout is per socket read, so a drip-feed used to run unbounded."""
+    """urlopen's timeout is per socket read, so a drip-feed used to run unbounded."""
     from fabguard.llm import TransientLLMError
 
     now = [0.0]
@@ -210,3 +210,41 @@ def test_non_json_and_oversized_bodies_are_invalid_output_not_transient(monkeypa
     huge = [b"x" * llm._READ_CHUNK_BYTES] * (llm._MAX_RESPONSE_BYTES // llm._READ_CHUNK_BYTES + 2)
     with pytest.raises(InvalidStructuredOutput, match="too large"):
         _call(monkeypatch, _FakeResponse(huge))
+
+
+def _http_error(code: int):
+    import io
+    import urllib.error
+
+    return urllib.error.HTTPError("http://provider/v1", code, "error", {}, io.BytesIO(b"{}"))
+
+
+def _raising_urlopen(error):
+    def urlopen(*args, **kwargs):
+        raise error
+
+    return urlopen
+
+
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_rejected_credentials_or_model_are_a_configuration_error(monkeypatch, code):
+    """A bad key or model name is the same for every incident, so it is not a domain failure."""
+    from fabguard import llm
+    from fabguard.llm import ProviderConfigurationError, TransientLLMError
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", _raising_urlopen(_http_error(code)))
+    with pytest.raises(ProviderConfigurationError) as caught:
+        llm._default_transport("http://provider/v1", {}, b"{}", 5.0)
+    assert not isinstance(caught.value, TransientLLMError)
+    assert str(code) in str(caught.value)
+
+
+@pytest.mark.parametrize("code", [400, 422])
+def test_a_rejected_request_stays_a_plain_llm_error(monkeypatch, code):
+    from fabguard import llm
+    from fabguard.llm import LLMError, ProviderConfigurationError
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", _raising_urlopen(_http_error(code)))
+    with pytest.raises(LLMError) as caught:
+        llm._default_transport("http://provider/v1", {}, b"{}", 5.0)
+    assert not isinstance(caught.value, ProviderConfigurationError)

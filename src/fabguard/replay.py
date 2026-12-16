@@ -147,7 +147,12 @@ def replay_recording(
         "model_family": bundle["model_family"],
         "feature_policy": policy,
         "preprocessing_version": "fabguard-features-v1",
-        "evaluation_scope": "UORED v5 primary 15-bearing LOBO; window-level detector",
+        # Bundles from fabguard-train carry no scope and keep the headline evaluation. A bundle
+        # that is not that model (a test or smoke fixture) declares its own.
+        "evaluation_scope": str(
+            bundle.get("evaluation_scope")
+            or "UORED v5 primary 15-bearing LOBO; window-level detector"
+        ),
         "sample_rate_hz": sample_rate,
         "quality": {
             "vibration": vibration_quality.to_dict(),

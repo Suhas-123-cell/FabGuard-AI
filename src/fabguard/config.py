@@ -90,6 +90,9 @@ class RuntimeSettings(BaseSettings):
     audio_enabled: bool = True
     graph_version: str = "fabguard-graph-v1"
     prompt_version: str = "fabguard-report-v1"
+    # The API refuses to start with the published placeholder tokens (insecure-local-*,
+    # example-*) unless this is true. Compose and the local Kubernetes overlay set it.
+    allow_insecure_defaults: bool = False
     producer_token: str | None = None
     analyst_token: str | None = None
     reviewer_token: str | None = None

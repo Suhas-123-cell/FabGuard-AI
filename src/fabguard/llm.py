@@ -35,6 +35,15 @@ class TransientLLMError(LLMError):
         self.retry_after = retry_after
 
 
+class ProviderConfigurationError(LLMError):
+    """The provider rejected our credentials or model (HTTP 401, 403, 404).
+
+    Retrying will not help and the incident is not at fault: every incident fails the same way
+    until an operator fixes the key or model name. It is not a domain failure, so it must never
+    become a saved "insufficient evidence" report.
+    """
+
+
 class InvalidStructuredOutput(LLMError):
     """Provider returned content that does not satisfy the requested schema."""
 
@@ -440,6 +449,10 @@ def _default_transport(
             raise TransientLLMError(
                 f"provider returned HTTP {exc.code}", retry_after=retry_after
             ) from exc
+        if exc.code in {401, 403, 404}:
+            raise ProviderConfigurationError(
+                f"provider returned HTTP {exc.code}: check FABGUARD_LLM_API_KEY and the model name"
+            ) from exc
         raise LLMError(f"provider returned HTTP {exc.code}") from exc
     except (OSError, http.client.HTTPException) as exc:
         # URLError, TimeoutError, ConnectionResetError, IncompleteRead and friends: all
@@ -457,6 +470,7 @@ __all__ = [
     "LLMError",
     "LocalTemplateLLM",
     "OpenAICompatibleLLM",
+    "ProviderConfigurationError",
     "ScriptedLLM",
     "StructuredLLM",
     "TransientLLMError",

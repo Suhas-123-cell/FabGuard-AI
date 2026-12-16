@@ -33,7 +33,7 @@ def fresh_database():
 
 
 def test_concurrent_init_runs_all_succeed_on_a_fresh_database(fresh_database):
-    """SEC-4: six simultaneous inits (one per replica or task) used to fail five of six."""
+    """Six simultaneous inits (one per replica or task) used to fail five of six."""
     settings = RuntimeSettings(
         _env_file=None,
         database_url=fresh_database.replace("postgresql://", "postgresql+psycopg://"),

@@ -128,7 +128,7 @@ def _incident_view(monkeypatch, tmp_path, *, allow: bool):
 def test_ui_without_opt_in_has_no_approve_button_and_never_uses_the_reviewer_token(
     monkeypatch, tmp_path
 ):
-    """SEC-1: an unauthenticated UI must not be able to approve tickets."""
+    """An unauthenticated UI must not be able to approve tickets."""
     app, calls = _incident_view(monkeypatch, tmp_path, allow=False)
     assert [b for b in app.button if b.label == "Approve concrete ticket draft"] == []
     assert any("Approval is disabled" in item.value for item in app.info)

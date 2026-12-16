@@ -238,7 +238,7 @@ def test_postgres_vectors_from_another_embedder_are_ignored(postgres_runtime) ->
 
 
 def test_embedder_mismatch_fails_loudly_instead_of_degrading_to_full_text(caplog):
-    """REL-7: a worker configured for bge on a hash-built index used to lose vector search."""
+    """A worker configured for bge on a hash-built index used to lose vector search."""
     from fabguard.retrieval import EmbedderMismatch, check_embedder_counts
 
     check_embedder_counts({"hash": 58}, "hash")
