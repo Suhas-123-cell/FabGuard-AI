@@ -6,7 +6,7 @@ FabGuard replays recorded bearing signals, detects abnormal conditions, and prod
 
 **Release scope:** one dataset, small feature-based models, a Streamlit demo, and a persistent multi-role investigation graph. The release is local. Its central results are bearing-separated detection performance and a measured comparison between fixed and adaptive investigation.
 
-This replaces the earlier platform roadmap. It is a private build specification. Publish a short README based on the implementation and actual results; do not publish this document as proof of completed work.
+This replaces the earlier platform roadmap. It is the build specification the project was implemented from, kept as written (it says what was planned, in the future tense). The [README](../README.md) reports what was built and measured; this document is not evidence that anything was completed.
 
 ## 1. Data audit comes first
 
@@ -186,15 +186,9 @@ The public README should fit roughly one page: what runs, reproduction steps, a 
 
 ## 8. Bounded implementation plan
 
-The commitment is the local release. There is no cloud rollout or deferred feature catalog. New infrastructure would compete directly with data and investigation evaluation.
+The commitment was the local release, with no cloud rollout or deferred feature catalog, because new infrastructure would compete directly with data and investigation evaluation.
 
-> **Superseded in part (2026-12-17).** The paragraph above is the plan as first written and is
-> kept as written. After the local release was built, an operations layer was added on top of it:
-> a container image, Docker Compose, CI and release workflows, Prometheus and Grafana, Kubernetes
-> manifests and AWS infrastructure as code (Terraform). It is described, with how far each part was
-> checked, in [DEVOPS.md](DEVOPS.md). The AWS code has never been applied to an AWS account, so
-> there is still no cloud deployment. Nothing in that layer changes the detector, the investigation
-> graph or any evaluation result.
+**As built (2026-12-17).** The local release was completed first. An operations layer was then added on top of it: a container image, Docker Compose, CI and release workflows, Prometheus and Grafana, Kubernetes manifests and AWS infrastructure as code (Terraform). [DEVOPS.md](DEVOPS.md) describes it and how far each part was checked. The AWS code has never been applied to an AWS account, so there is still no cloud deployment. Nothing in that layer changes the detector, the investigation graph or any evaluation result.
 
 | Milestone | Effort estimate | Completion evidence |
 |---|---:|---|
@@ -259,4 +253,6 @@ deploy/terraform/                         # AWS: ECS Fargate, RDS, EFS, ALB (nev
 docs/DEVOPS.md                            # what each operations layer was checked against
 ```
 
-**First action:** audit raw load, manufacturer, identity, vibration, and audio fields together. Produce the primary-cohort manifest before training or building the dashboard. The raw-file audit and all model/runtime results remain to be performed; literature verification supports this design but does not replace those checks.
+**First action:** audit raw load, manufacturer, identity, vibration, and audio fields together. Produce the primary-cohort manifest before training or building the dashboard. Literature verification supports this design but does not replace those checks.
+
+**Status as built:** the raw-file audit, the primary-cohort manifest, the model evaluation and the runtime results exist and are reported in the [README](../README.md) (Results) and under `reports/`. This specification was not updated with them.

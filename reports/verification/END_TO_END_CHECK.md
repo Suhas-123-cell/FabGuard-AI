@@ -1,4 +1,12 @@
-# End-to-end verification
+# End-to-end verification (historical, 2026-09-26)
+
+> **Historical record, not current.** Written on 2026-09-26 (commits 83e0017 and 1a7fe59) on a
+> local machine, before the operations layer and the later application changes. Its numbers are
+> from that date and are not today's: the test suite is larger (see the Last verified table in
+> [docs/DEVOPS.md](../../docs/DEVOPS.md#last-verified), which supersedes this page for the
+> current state), and the training run quoted in the README and
+> [TRAINING_RUN.md](../model-evaluation/TRAINING_RUN.md) is a different, later run (19 minutes
+> 9 seconds on a Colab CPU) from the 3 minutes 30 seconds measured here.
 
 Verified locally on 2026-09-26 against the pinned UORED-VAFCLS v5 dataset and the local PostgreSQL
 runtime. The Groq adapter was not exercised because no provider API key was configured; its results

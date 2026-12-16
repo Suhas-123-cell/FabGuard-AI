@@ -126,8 +126,10 @@ the verifier then rejected it. Latency is the whole investigation per run.
 |---|---|---:|---:|---:|---:|---:|---:|
 | qwen2.5:7b, local Ollama on an Apple Silicon Mac | fixed | 9/10 | 90% | 100% | 40% | 3 | 23.9 s / 29.4 s |
 | qwen2.5:7b, local Ollama on an Apple Silicon Mac | adaptive | 4/10 | 40% | 23.8% | 100% | 0 | 13.8 s / 41.1 s |
-| openai/gpt-oss-20b on Groq | fixed | TODO | TODO | TODO | TODO | TODO | TODO |
-| openai/gpt-oss-20b on Groq | adaptive | TODO | TODO | TODO | TODO | TODO | TODO |
+
+The Groq model (`openai/gpt-oss-20b`) is the default hosted provider in the code but was not
+evaluated: no result for it exists in this repository, and the table has no row for it. The
+commands below produce one.
 
 With qwen2.5:7b the fixed path is usable and the adaptive path is not: most planner outputs failed
 the schema and the verifier rejected the rest, so every adaptive run failed closed, which passes only the four cases where abstaining is
@@ -278,7 +280,9 @@ report.
 
 Runtime setup with Docker. This starts with no configuration; the database password and the three
 role tokens default to public placeholder values that are for a laptop only (set your own in the
-environment or `.env` for anything else):
+environment or `.env` for anything else). The API refuses to start with a placeholder token
+(`insecure-local-*` or `example-*`) unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, which the
+Compose defaults rely on and a real deployment must never set:
 
 ```bash
 make up                                 # mkdir -p runs data; docker compose up -d --build
@@ -329,7 +333,7 @@ default tokens from `compose.yaml`; replace them if you set your own.
 API=http://127.0.0.1:8000
 docker compose exec -T ui python - < scripts/smoke_seed_event.py | jq .event > /tmp/event.json
 
-# 1. Producer: ingest the alarm. Every write needs an Idempotency-Key of 8 or more characters.
+# 1. Producer: ingest the alarm. Every write needs an Idempotency-Key of 8 to 200 characters (193 for an approval).
 curl -sS -X POST $API/v1/events \
   -H "Authorization: Bearer insecure-local-producer-token" \
   -H "Idempotency-Key: demo-event-0001" -H "Content-Type: application/json" \
@@ -360,16 +364,20 @@ there is marked **run**, **validated** (static checks only) or **unrun**. The AW
 
 - **Image and Compose:** one digest-pinned image (uid 10001, read-only root) for every process.
   `make up`, `make up-observability`, and `make smoke` (67 checks through a live stack; it uses a
-  synthetic evidence artifact, so it does not test the detector).
+  synthetic evidence artifact, so it does not test the detector). The Trivy gate fails only on
+  findings that have a fix; the image still carries 2 CRITICAL and 75 HIGH Debian findings with no
+  fix yet (counts in [docs/DEVOPS.md](docs/DEVOPS.md#container-image)).
 - **Probes, metrics, logs:** `/livez`, `/readyz`, `/metrics` on the API; `/livez` and `/metrics` on
   the worker (port 9100); `FABGUARD_LOG_FORMAT=json` and an `X-Request-ID` on every response.
 - **Observability:** 11 Prometheus alerts (unit-tested with promtool), Alertmanager and a Grafana
   dashboard in `deploy/observability/`. Alertmanager only groups and shows alerts at
   `127.0.0.1:9093`; its one receiver has no integration, so nothing is notified.
-- **CI and release:** `ci.yml` (lint, secret scan, tests with PostgreSQL, audit, image, Trivy, smoke
-  test), `codeql.yml`, `release.yml` (GHCR image, SBOM, provenance). `make lint`, `make test-pg`,
-  `make audit` and `make scan` run the same commands locally.
-- **Kubernetes:** a local overlay run on kind; a production overlay that renders and passes
+- **CI and release:** `ci.yml` (lint, secret scan, tests with PostgreSQL, audit, amd64 image, Trivy,
+  smoke test), `codeql.yml`, `k8s.yml`, `terraform.yml` and `release.yml` (GHCR image, SBOM,
+  provenance). All but `release.yml` ran green on `main` commit `e6a8fba` (CI run 49892405213,
+  [run table](docs/DEVOPS.md#last-verified)). `make lint`, `make test-pg`, `make audit` and
+  `make scan` run the same commands locally.
+- **Kubernetes:** a local overlay run on kind (on a laptop, and by `k8s.yml` on a GitHub runner); a production overlay that renders and passes
   kubeconform but was never applied (`deploy/k8s/README.md`, `make k8s-validate`).
   `deploy/k8s/hack/deploy.sh` runs the migration Job before it rolls the Deployments.
 - **AWS:** Terraform for ECS on Fargate, RDS PostgreSQL 16 + pgvector, EFS, ALB, Secrets Manager,
@@ -378,8 +386,8 @@ there is marked **run**, **validated** (static checks only) or **unrun**. The AW
   password is generated and does not rotate by itself. Written and statically validated
   (`make tf-validate`, Checkov; an offline plan of 128 resources on an earlier tree); **never applied to an AWS
   account**. Its roughly $107 per month figure (UI not published) is an unchecked estimate.
-- **Not yet run:** the new GitHub workflows have never run (the badges show "no status" until they
-  do), no release exists, and there are no production traffic or SLO measurements.
+- **Not yet run:** `release.yml` and `deploy-aws.yml` have never run, so no release, SBOM or
+  attestation exists, and there are no production traffic or SLO measurements.
 
 ## Reference retrieval
 
