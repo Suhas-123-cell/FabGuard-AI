@@ -457,6 +457,28 @@ def test_json_logs_carry_request_id_and_route(stack, log_stream):
     assert access[0]["level"] == "INFO" and access[0]["timestamp"].endswith("+00:00")
 
 
+def test_access_log_attributes_authenticated_requests_without_the_token(stack, log_stream):
+    client, *_ = stack
+    configure_logging("json", "INFO", stream=log_stream)
+    client.get("/v1/incidents/x", headers=bearer("analyst"))
+    client.get("/v1/incidents/x", headers={"Authorization": "Bearer not-a-valid-token-0000"})
+    client.get("/v1/incidents/x")
+    lines = [json.loads(line) for line in log_stream.getvalue().splitlines()]
+    ok, bad_token, no_token = [line for line in lines if line["logger"] == "fabguard.access"]
+    assert ok["role"] == "analyst" and ok["subject"] == "analyst"
+    assert ok["client"] == "testclient"
+    assert bad_token["status"] == 401 and "role" not in bad_token
+    assert bad_token["client"] == "testclient" and no_token["status"] == 401
+    assert TOKENS["analyst"] not in log_stream.getvalue()
+    assert "not-a-valid-token-0000" not in log_stream.getvalue()
+
+
+def test_interactive_docs_are_not_served_by_the_runtime_api(stack):
+    client, *_ = stack
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
+
+
 def test_text_logs_are_single_line_with_request_id(stack, log_stream):
     client, *_ = stack
     configure_logging("text", "INFO", stream=log_stream)

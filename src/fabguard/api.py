@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .config import RuntimeSettings
 from .observability import (
+    CALLER_SCOPE_KEY,
     ApiMetrics,
     BoundedCall,
     DeadlineExceeded,
@@ -81,14 +82,19 @@ def create_app(
     readiness_timeout_seconds: float = 3.0,
 ) -> FastAPI:
     """Build an app with explicit dependencies; secrets never have defaults."""
-    app = FastAPI(title="FabGuard API", version="1.0")
+    # No /docs, /redoc or /openapi.json: they are unauthenticated and share the API's port.
+    app = FastAPI(
+        title="FabGuard API", version="1.0", docs_url=None, redoc_url=None, openapi_url=None
+    )
     app.state.database = database
     metrics = ApiMetrics(database)
     app.state.metrics = metrics
     app.add_middleware(RequestContextMiddleware, metrics=metrics)
     readiness_probe = BoundedCall(readiness_timeout_seconds)
 
-    def get_principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
+    def get_principal(
+        request: Request, authorization: Annotated[str | None, Header()] = None
+    ) -> Principal:
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer token")
         supplied = authorization[7:]
@@ -102,6 +108,11 @@ def create_app(
         )
         if match is None:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid bearer token")
+        # For the access log: who called, never the credential.
+        request.scope[CALLER_SCOPE_KEY] = {
+            "subject": match.subject,
+            "role": ",".join(sorted(match.roles)),
+        }
         return match
 
     def require(*roles: str):

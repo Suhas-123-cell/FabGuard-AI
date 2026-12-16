@@ -187,8 +187,12 @@ INVESTIGATION_OUTCOMES = (
     "infrastructure_error",
 )
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+# Requests whose path matches no route (404 for an unknown path) share one label value, so
+# a scanner cannot create new series.
 UNMATCHED_ROUTE = "unmatched"
 METRICS_PATH = "/metrics"
+# The API stores the authenticated caller here (never the token) so the access log can say who.
+CALLER_SCOPE_KEY = "fabguard.caller"
 
 
 class DeadlineExceeded(TimeoutError):
@@ -494,13 +498,20 @@ class RequestContextMiddleware:
         method = scope["method"] if scope["method"] in _HTTP_METHODS else "OTHER"
         self.metrics.http_requests.labels(method, template, str(status_code)).inc()
         self.metrics.http_duration.labels(method, template).observe(elapsed)
+        fields: dict[str, Any] = {
+            "method": method,
+            "route": template,
+            "status": status_code,
+            "duration_ms": round(elapsed * 1000, 2),
+        }
+        # The peer address. Behind a proxy, uvicorn replaces it with X-Forwarded-For only for
+        # peers listed in --forwarded-allow-ips (FORWARDED_ALLOW_IPS), so it cannot be spoofed.
+        client = scope.get("client")
+        if client:
+            fields["client"] = client[0]
+        fields.update(scope.get(CALLER_SCOPE_KEY) or {})
         access_logger.log(
             logging.DEBUG if template in _QUIET_PATHS else logging.INFO,
             "request completed",
-            extra={
-                "method": method,
-                "route": template,
-                "status": status_code,
-                "duration_ms": round(elapsed * 1000, 2),
-            },
+            extra=fields,
         )

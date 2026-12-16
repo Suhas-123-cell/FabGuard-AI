@@ -571,12 +571,16 @@ def main() -> None:
     if settings.llm_timeout_seconds * 4 > settings.run_deadline_seconds - 10:
         raise RuntimeError("LLM timeout/retry budget exceeds the investigation deadline")
     database = Database(settings.database_url, artifact_root=settings.artifact_root)
+    shutdown = ShutdownSignal(settings.worker_shutdown_grace_seconds)
     llm = (
         OpenAICompatibleLLM(
             api_key=settings.llm_api_key or "",
             model=settings.llm_model,
             base_url=settings.llm_base_url,
             timeout_seconds=settings.llm_timeout_seconds,
+            # After SIGTERM a failed call is not retried, so one graph node costs at most one
+            # timeout: the worst case stop time is grace + one LLM timeout.
+            should_stop=lambda: shutdown.requested,
         )
         if settings.llm_provider in {"groq", "openai_compatible"}
         else LocalTemplateLLM()
@@ -612,7 +616,6 @@ def main() -> None:
             "worker http listening (/metrics, /livez)",
             extra={"port": settings.worker_metrics_port},
         )
-    shutdown = ShutdownSignal(settings.worker_shutdown_grace_seconds)
     restore_signals = install_signal_handlers(shutdown)
 
     def emit(result: WorkerResult) -> None:

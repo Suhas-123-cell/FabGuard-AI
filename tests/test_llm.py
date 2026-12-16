@@ -87,6 +87,57 @@ def test_retry_honours_retry_after_within_the_cap() -> None:
     assert waits == [5.0]
 
 
+def test_transient_failure_is_not_retried_once_shutdown_is_requested() -> None:
+    """A retry could hold the worker for another full timeout after SIGTERM."""
+    calls = 0
+    waits: list[float] = []
+    stopping = False
+
+    def transport(url: str, headers: dict[str, str], body: bytes, timeout: float):
+        nonlocal calls, stopping
+        calls += 1
+        stopping = True  # SIGTERM lands while the first attempt is blocked
+        raise TransientLLMError("timed out")
+
+    client = OpenAICompatibleLLM(
+        api_key="not-a-real-key",
+        transport=transport,
+        sleep=waits.append,
+        should_stop=lambda: stopping,
+    )
+    with pytest.raises(TransientLLMError):
+        client.complete(instruction="Answer.", payload={}, response_model=Answer)
+
+    assert calls == 1
+    assert waits == []
+    assert client.usage.provider_attempts == 1
+
+
+def test_retry_is_abandoned_when_shutdown_arrives_during_the_backoff() -> None:
+    calls = 0
+    stopping = False
+
+    def transport(url: str, headers: dict[str, str], body: bytes, timeout: float):
+        nonlocal calls
+        calls += 1
+        raise TransientLLMError("rate limited", retry_after=2.0)
+
+    def sleep(_: float) -> None:
+        nonlocal stopping
+        stopping = True
+
+    client = OpenAICompatibleLLM(
+        api_key="not-a-real-key",
+        transport=transport,
+        sleep=sleep,
+        should_stop=lambda: stopping,
+    )
+    with pytest.raises(TransientLLMError):
+        client.complete(instruction="Answer.", payload={}, response_model=Answer)
+
+    assert calls == 1
+
+
 class _FakeResponse:
     """A urlopen() result whose reads are scripted."""
 

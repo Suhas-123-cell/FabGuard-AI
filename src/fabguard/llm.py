@@ -288,6 +288,8 @@ class OpenAICompatibleLLM:
     max_backoff_seconds: float = 5.0
     transport: Transport | None = None
     sleep: Callable[[float], None] = time.sleep
+    # Polled before a retry: the worker sets it so a SIGTERM never buys another full timeout.
+    should_stop: Callable[[], bool] = lambda: False  # noqa: E731
     usage: Usage = field(default_factory=Usage)
 
     @classmethod
@@ -368,11 +370,13 @@ class OpenAICompatibleLLM:
                 )
                 break
             except TransientLLMError as exc:
-                if attempt >= self.max_transient_retries:
+                if attempt >= self.max_transient_retries or self.should_stop():
                     raise
                 # Honour Retry-After, capped so the retry stays inside the run deadline.
                 wait = exc.retry_after if exc.retry_after is not None else 2.0**attempt
                 self.sleep(min(max(wait, 0.0), self.max_backoff_seconds))
+                if self.should_stop():
+                    raise
         assert response is not None
         usage = response.get("usage")
         if isinstance(usage, Mapping):
