@@ -28,15 +28,19 @@ route:
       repeat_interval: 1m
 
 # One database outage shows up as several alerts: the API's own database alerts, then the worker's
-# errors, its exit after five of them in a row, its stalled poll loop, the 5xx rate and the queue
-# that stops draining. While an alert that names the cause is firing, the symptoms are not sent, so
-# the first notification an operator reads is the cause. They still show in Prometheus and in the
-# Alertmanager UI (marked inhibited), and they are sent as usual when the cause is something else:
-# a provider outage, for example, raises FabGuardInfrastructureErrors with no database alert.
+# errors, its exit after five of them in a row (so the worker target goes down or flaps), its
+# stalled poll loop, the 5xx rate and the queue that stops draining. While an alert that names the
+# cause is firing, the symptoms are not sent. An inhibit rule can only hold back an alert that
+# fires after its source, so the order matters: FabGuardDatabaseUnreachableFromApi waits 1 minute
+# and the earliest symptom, FabGuardWorkerDown, waits 2, which makes the cause the first
+# notification an operator reads. The symptoms still show in Prometheus and in the Alertmanager UI
+# (marked inhibited), and they are sent as usual when the cause is something else: a provider
+# outage, for example, raises FabGuardInfrastructureErrors with no database alert, and a worker
+# that dies by itself raises FabGuardWorkerDown.
 inhibit_rules:
   - source_matchers: ['alertname=~"FabGuardDatabaseUnreachableFromApi|FabGuardReadinessFailing"']
     target_matchers:
-      - 'alertname=~"FabGuardInfrastructureErrors|FabGuardRestartLoop|FabGuardWorkerStalled|FabGuardHighServerErrorRate|FabGuardDeliveriesNotDraining"'
+      - 'alertname=~"FabGuardWorkerDown|FabGuardInfrastructureErrors|FabGuardRestartLoop|FabGuardWorkerStalled|FabGuardHighServerErrorRate|FabGuardDeliveriesNotDraining"'
   # Both say the API cannot query the database; the one that does not depend on /readyz traffic wins.
   - source_matchers: ['alertname="FabGuardDatabaseUnreachableFromApi"']
     target_matchers: ['alertname="FabGuardReadinessFailing"']

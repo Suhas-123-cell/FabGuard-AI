@@ -147,14 +147,17 @@ tests:
       - series: 'up{job="fabguard-api"}'
         values: "1x20"
       # The gauge disappears after minute 2, as it does when the database does not answer. promtool
-      # has no staleness markers, so the 5 minute lookback delays the alert to about minute 10.
+      # has no staleness markers, so the 5 minute lookback delays the alert to about minute 8.
       - series: 'fabguard_deliveries_pending{job="fabguard-api"}'
         values: "0 0 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
     alert_rule_test:
       - eval_time: 2m
         alertname: FabGuardDatabaseUnreachableFromApi
         exp_alerts: []
-      - eval_time: 15m
+      - eval_time: 6m
+        alertname: FabGuardDatabaseUnreachableFromApi
+        exp_alerts: []
+      - eval_time: 9m
         alertname: FabGuardDatabaseUnreachableFromApi
         exp_alerts:
           - exp_labels: {severity: critical, job: fabguard-api}
@@ -218,7 +221,7 @@ tests:
           - exp_labels: {severity: critical, job: fabguard-worker, instance: "worker:9100"}
             exp_annotations:
               summary: "The FabGuard worker target is not answering scrapes"
-              runbook: "No worker means no investigations are run and deliveries pile up. Check the worker container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another worker reclaims the delivery. This alert also covers a crash loop (the container exits and is restarted, so most scrapes fail): `docker compose ps worker` shows `Restarting`, and FabGuardRestartLoop names the loop when the process lives long enough to be scraped."
+              runbook: "No worker means no investigations are run and deliveries pile up. First rule out the database: the worker exits after five database errors in a row and is restarted, so during a database outage it is down or in a crash loop, and the thing to fix is the database (FabGuardDatabaseUnreachableFromApi fires first and Alertmanager holds this alert back while it does). Otherwise check the worker container or pod and its logs. A SIGKILLed worker is safe: its lease expires and another worker reclaims the delivery. In a crash loop `docker compose ps worker` shows `Restarting` and FabGuardRestartLoop fires as well."
 
   - interval: 1m
     name: worker stalled fires when the poll timestamp stops advancing, not while it advances
@@ -381,5 +384,32 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, job: fabguard-worker, instance: "worker:9100"}
             exp_annotations:
-              summary: "The API or the worker restarted 3 or more times in 15 minutes"
-              runbook: "The process start time changed repeatedly: a crash loop, OOM kills or failing liveness probes. `kubectl -n fabguard describe pod` (Last State, Reason, Exit Code) or `docker compose ps` (`Restarting`) and `logs --previous`. A worker that exits after five infrastructure errors in a row (database or LLM provider unreachable) looks like this too. A loop that dies before it can be scraped shows only as FabGuardApiDown or FabGuardWorkerDown."
+              summary: "The API or the worker restarted, or dropped off scrapes and came back, at least 3 times in 15 minutes"
+              runbook: "Either the process start time changed 3 times, or the target went down and came back 3 times (6 changes of `up`), which is what a loop looks like when the process dies before it is scraped. A crash loop, OOM kills or failing liveness probes. `kubectl -n fabguard describe pod` (Last State, Reason, Exit Code) or `docker compose ps` (`Restarting`) and `logs --previous`. A worker that exits after five infrastructure errors in a row (database or LLM provider unreachable) looks like this too. Both counts come from scrapes 15 seconds apart, so they are a floor, not the number of restarts: the container runtime's own restart count is the exact figure."
+
+  # A worker that dies seconds after it starts is never scraped while it is up for long, so its
+  # start time is rarely seen changing. What Prometheus does see is the target flapping.
+  - interval: 1m
+    name: a crash loop too fast to scrape alerts through the flapping target, one blip does not
+    input_series:
+      # down and back three times; the start time was scraped once and never seen to change
+      - series: 'up{job="fabguard-worker", instance="worker:9100"}'
+        values: "1 0 1 0 1 0 1 1 1 1 1 1"
+      - series: 'process_start_time_seconds{job="fabguard-worker", instance="worker:9100"}'
+        values: "1000 _ 1000 _ 1000 _ 1000 1000 1000 1000 1000 1000"
+      # one scrape missed
+      - series: 'up{job="fabguard-api", instance="api:8000"}'
+        values: "1 1 1 0 1 1 1 1 1 1 1 1"
+      - series: 'process_start_time_seconds{job="fabguard-api", instance="api:8000"}'
+        values: "1000x11"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: FabGuardRestartLoop
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: FabGuardRestartLoop
+        exp_alerts:
+          - exp_labels: {severity: warning, job: fabguard-worker, instance: "worker:9100"}
+            exp_annotations:
+              summary: "The API or the worker restarted, or dropped off scrapes and came back, at least 3 times in 15 minutes"
+              runbook: "Either the process start time changed 3 times, or the target went down and came back 3 times (6 changes of `up`), which is what a loop looks like when the process dies before it is scraped. A crash loop, OOM kills or failing liveness probes. `kubectl -n fabguard describe pod` (Last State, Reason, Exit Code) or `docker compose ps` (`Restarting`) and `logs --previous`. A worker that exits after five infrastructure errors in a row (database or LLM provider unreachable) looks like this too. Both counts come from scrapes 15 seconds apart, so they are a floor, not the number of restarts: the container runtime's own restart count is the exact figure."

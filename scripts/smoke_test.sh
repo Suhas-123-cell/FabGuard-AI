@@ -20,8 +20,10 @@
 #   7. with SMOKE_CHAOS=1 (needs the observability stack), injects a fault: stops PostgreSQL and checks
 #      that /readyz turns 503 while /livez stays 200, that the dashboard's database panels go red,
 #      that FabGuardDatabaseUnreachableFromApi goes pending, then firing, then reaches Alertmanager
-#      and the webhook receiver, and finally that restarting PostgreSQL restores readiness and
-#      resolves the alert. The alert's `for:` window is 3 minutes, so this adds about 6 minutes;
+#      and the webhook receiver before any worker-down notification, that a worker-down alert
+#      handed to Alertmanager while the cause is firing is marked inhibited and not delivered, and
+#      finally that restarting PostgreSQL restores readiness and resolves the alert. The alert's
+#      `for:` window is 1 minute, so this adds about 3 minutes;
 #   8. always dumps container logs on failure and always tears the project down (volumes included).
 #
 # What is NOT covered, and why: there is no trained model or UORED dataset in CI or in a fresh
@@ -535,6 +537,44 @@ alertmanager_has_alert() {
     | jq -e --arg name "$1" '[.[] | select(.labels.alertname == $name)] | length > 0'
 }
 
+# alertmanager_inhibits INSTANCE: Alertmanager holds an alert with that instance label, and says
+# another alert is the reason (status.inhibitedBy lists the fingerprint of the inhibiting alert).
+alertmanager_inhibits() {
+  curl -fsS --max-time 10 "$ALERTMANAGER/api/v2/alerts?inhibited=true" \
+    | jq -e --arg instance "$1" \
+      '[.[] | select(.labels.instance == $instance and .status.state == "suppressed"
+        and (.status.inhibitedBy | length > 0))] | length > 0'
+}
+
+# sink_received_instance INSTANCE: the webhook receiver was sent an alert with that instance label.
+sink_received_instance() {
+  compose exec -T alert-sink python -c \
+    "import sys, urllib.request; sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:5001/received', timeout=5).read().decode())" \
+    | jq -e --arg instance "$1" '[.[].alerts[] | select(.labels.instance == $instance)] | length > 0'
+}
+
+# While the cause alert is firing, hand Alertmanager the symptom a database outage produces (the
+# worker target down) and check that the inhibit rule holds it back. The real FabGuardWorkerDown
+# may or may not have fired by now, depending on how fast the worker's crash loop was scraped, so
+# the symptom is posted directly; the inhibit rule and the firing cause are the real ones.
+check_symptom_is_inhibited() {
+  local cause="$1" instance="smoke-synthetic-worker" body
+  body="$(jq -n --arg instance "$instance" '[{labels: {alertname: "FabGuardWorkerDown",
+    severity: "critical", job: "fabguard-worker", instance: $instance},
+    annotations: {summary: "scripts/smoke_test.sh checking that a symptom is inhibited"},
+    startsAt: (now | todate), endsAt: (now + 60 | todate)}]')"
+  curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' -d "$body" \
+    "$ALERTMANAGER/api/v2/alerts" >/dev/null || die "Alertmanager rejected the synthetic symptom"
+  wait_for "Alertmanager marks a worker-down alert inhibited while $cause is firing" \
+    alertmanager_inhibits "$instance"
+  # group_wait is 10 s: an alert that was going to be sent would have been by now.
+  sleep 20
+  if sink_received_instance "$instance" >/dev/null 2>&1; then
+    die "the inhibited worker-down alert was delivered to the webhook receiver"
+  fi
+  pass "the inhibited worker-down alert was not delivered (20 s after it was posted)"
+}
+
 # The leg after Prometheus: hand Alertmanager an alert directly and see the webhook receiver get it.
 # (The leg before it, a real rule firing, is what SMOKE_CHAOS=1 observes.)
 check_alert_delivery() {
@@ -742,6 +782,11 @@ check_chaos() {
   wait_for "$alert is firing in Prometheus" alert_state_is "$alert" firing
   wait_for "Alertmanager lists $alert" alertmanager_has_alert "$alert"
   wait_for "the webhook receiver was notified of $alert" sink_received "$alert" firing
+  if sink_received FabGuardWorkerDown firing >/dev/null 2>&1; then
+    die "the receiver was told about FabGuardWorkerDown (a symptom) before or with $alert (the cause)"
+  fi
+  pass "the first notification of the outage was the cause: no FabGuardWorkerDown was sent"
+  check_symptom_is_inhibited "$alert"
 
   compose start postgres >/dev/null
   pass "PostgreSQL started again"
