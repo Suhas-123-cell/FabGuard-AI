@@ -84,6 +84,9 @@ def test_auth_and_event_idempotency(api):
     assert duplicate.status_code == 200
     assert duplicate.json()["created"] is False
     assert duplicate.json()["incident"]["id"] == incident_id
+    # A client retrying after a timeout parses both responses the same way.
+    first = client.get(f"/v1/incidents/{incident_id}", headers=auth("analyst-token")).json()
+    assert set(duplicate.json()["incident"]) == set(first)
     assert (
         client.get(f"/v1/incidents/{incident_id}", headers=auth("producer-token")).status_code
         == 403
@@ -381,3 +384,117 @@ def test_approving_a_revision_that_does_not_exist_is_a_404_not_a_stale_conflict(
     )
     assert response.status_code == 404
     assert "stale" not in response.text
+
+
+def _event(client: TestClient, artifact_id: str, key: str):
+    body = {
+        "evidence_artifact_id": artifact_id,
+        "prediction": {
+            "score": 0.9,
+            "threshold": 0.5,
+            "decision": "abnormal",
+            "evaluation_scope": "held-out bearing",
+        },
+        "evidence_version": "ev1",
+        "model_version": "m1",
+        "graph_version": "g1",
+        "prompt_version": "p1",
+    }
+    return client.post(
+        "/v1/events", json=body, headers={**auth("producer-token"), "Idempotency-Key": key}
+    )
+
+
+def test_an_analyst_cannot_pre_claim_the_key_the_server_derives_for_a_producer(api):
+    """The server stores event:<sha256(delivery key)> as the first revision's request key."""
+    client, _, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    victim_key = "evt-key-9999"
+    derived = "event:" + hashlib.sha256(victim_key.encode()).hexdigest()
+    claim = client.post(
+        f"/v1/incidents/{incident_id}/investigations",
+        headers={**auth("analyst-token"), "Idempotency-Key": derived},
+    )
+    assert claim.status_code == 422 and "reserved" in claim.json()["detail"]
+    # The producer's first call, and its retry, still work.
+    assert _event(client, artifact_id, victim_key).status_code == 201
+    assert _event(client, artifact_id, victim_key).status_code == 200
+
+
+def test_a_producer_cannot_pre_claim_the_key_the_server_derives_for_an_analyst(api):
+    client, db, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    db.save_report(
+        incident_id, revision=1, status="insufficient_evidence", content={}, ticket_draft=None
+    )
+    victim_key = "analyst:retry-0001"
+    derived = "investigation:" + hashlib.sha256(victim_key.encode()).hexdigest()
+    claim = _event(client, artifact_id, derived)
+    assert claim.status_code == 422 and "reserved" in claim.json()["detail"]
+    response = client.post(
+        f"/v1/incidents/{incident_id}/investigations",
+        headers={**auth("analyst-token"), "Idempotency-Key": victim_key},
+    )
+    assert response.status_code == 202 and response.json()["created"] is True
+
+
+def test_reusing_an_approval_key_for_another_incident_is_a_409(api):
+    client, db, artifact_id = api
+    first = create_incident(client, artifact_id)
+    second = _event(client, artifact_id, "event:api-0002").json()["incident"]["id"]
+    for incident_id in (first, second):
+        db.save_report(
+            incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+        )
+    body = {"report_revision": 1, "action": "create_internal_ticket"}
+    headers = {**auth("reviewer-token"), "Idempotency-Key": "approval:shared-key"}
+    assert (
+        client.post(f"/v1/incidents/{first}/approve", json=body, headers=headers).status_code == 200
+    )
+    response = client.post(f"/v1/incidents/{second}/approve", json=body, headers=headers)
+    assert response.status_code == 409
+    assert "another approval" in response.json()["detail"]
+
+
+def test_incidents_can_be_listed_by_state_for_analysts_and_reviewers(api):
+    client, db, artifact_id = api
+    waiting = create_incident(client, artifact_id)
+    reviewed = _event(client, artifact_id, "event:api-0002").json()["incident"]["id"]
+    for incident_id in (waiting, reviewed):
+        db.save_report(
+            incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+        )
+    pending = _event(client, artifact_id, "event:api-0003").json()["incident"]["id"]
+    approved = client.post(
+        f"/v1/incidents/{reviewed}/approve",
+        json={"report_revision": 1, "action": "create_internal_ticket"},
+        headers={**auth("reviewer-token"), "Idempotency-Key": "approval:list-0001"},
+    )
+    assert approved.status_code == 200
+
+    assert client.get("/v1/incidents").status_code == 401
+    assert client.get("/v1/incidents", headers=auth("producer-token")).status_code == 403
+    for token in ("analyst-token", "reviewer-token"):
+        response = client.get("/v1/incidents?state=review", headers=auth(token))
+        assert response.status_code == 200
+        rows = {row["id"]: row for row in response.json()["incidents"]}
+        assert set(rows) == {waiting, reviewed}
+        # State stays review after an approval, so the ticket count tells the two apart.
+        assert rows[waiting]["ticket_count"] == 0 and rows[reviewed]["ticket_count"] == 1
+        assert {"state", "prediction", "created_at", "model_version"} <= set(rows[waiting])
+    everything = client.get("/v1/incidents", headers=auth("analyst-token")).json()["incidents"]
+    assert {row["id"] for row in everything} == {waiting, reviewed, pending}
+    assert everything[0]["id"] == pending  # newest first
+
+
+def test_incident_list_is_paged_and_validates_its_parameters(api):
+    client, _, artifact_id = api
+    for index in range(3):
+        assert _event(client, artifact_id, f"event:page-{index:04d}").status_code == 201
+    headers = auth("analyst-token")
+    first = client.get("/v1/incidents?limit=2", headers=headers).json()["incidents"]
+    rest = client.get("/v1/incidents?limit=2&offset=2", headers=headers).json()["incidents"]
+    assert len(first) == 2 and len(rest) == 1
+    assert not {row["id"] for row in first} & {row["id"] for row in rest}
+    for query in ("limit=0", "limit=101", "offset=-1", "state=done"):
+        assert client.get(f"/v1/incidents?{query}", headers=headers).status_code == 422

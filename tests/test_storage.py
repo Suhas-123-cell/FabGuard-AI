@@ -546,3 +546,181 @@ def test_approval_race_on_the_same_revision_with_another_key_is_a_conflict(db: D
     with pytest.raises(Conflict):
         _approve(db, incident["id"], reviewer="op-1", key="approval:race3b")
     assert len(db.get_incident(incident["id"])["tickets"]) == 1
+
+
+# --- keys the server derives are not available to callers ------------------------------------
+
+
+def _derived(prefix: str, key: str) -> str:
+    return f"{prefix}:{hashlib.sha256(key.encode()).hexdigest()}"
+
+
+def test_callers_cannot_claim_a_key_the_server_derives_for_another_role(db: Database):
+    """Delivery keys, request keys and the keys derived from them share unique columns.
+
+    A caller who passed the derived value as its own key would make the other role's first
+    request fail forever, so those prefixes are refused as caller input.
+    """
+    incident, _ = ingest(db, artifact(db), key="event:00000001")
+    db.save_report(
+        incident["id"], revision=1, status="insufficient_evidence", content={}, ticket_draft=None
+    )
+    with pytest.raises(ValueError, match="reserved"):
+        db.request_investigation(incident["id"], request_key=_derived("event", "evt-key-9999"))
+    with pytest.raises(ValueError, match="reserved"):
+        ingest(db, artifact(db), key=_derived("investigation", "retry:00000001"))
+    # Every other key, including an ``event:`` delivery key, is still the caller's to choose.
+    ingest(db, artifact(db), key="event:evt-key-9999")
+    db.request_investigation(incident["id"], request_key="investigation:00000001")
+
+
+def test_a_key_that_already_collides_with_a_derived_key_is_a_conflict_not_a_server_error(
+    db: Database,
+):
+    """Rows written before the reservation may hold such a key: report 409, never a bare error."""
+    first, _ = ingest(db, artifact(db), key="event:00000001")
+    from fabguard.storage import investigation_revisions
+
+    with db.engine.begin() as conn:
+        conn.execute(
+            investigation_revisions.insert().values(
+                id="00000000-0000-4000-8000-000000000001",
+                incident_id=first["id"],
+                revision=2,
+                request_key=_derived("event", "evt-key-9999"),
+                thread_id=first["id"],
+                checkpoint_namespace="revision:2",
+                status="completed",
+                graph_version="g1",
+                prompt_version="p1",
+                model_version="m1",
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+        )
+    with pytest.raises(Conflict, match="delivery key"):
+        ingest(db, artifact(db), key="evt-key-9999")
+
+    db.save_report(first["id"], revision=1, status="ready", content={}, ticket_draft={"t": 1})
+    db.save_report(first["id"], revision=2, status="ready", content={}, ticket_draft={"t": 1})
+    now = utcnow()
+    with db.engine.begin() as conn:
+        conn.execute(
+            event_deliveries.insert().values(
+                id="00000000-0000-4000-8000-000000000002",
+                delivery_key=_derived("investigation", "retry:00000001"),
+                incident_id=first["id"],
+                investigation_revision=2,
+                payload_hash="x",
+                status="completed",
+                attempts=0,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    with pytest.raises(Conflict, match="request key"):
+        db.request_investigation(first["id"], request_key="retry:00000001")
+
+
+def test_a_duplicate_event_returns_the_same_incident_shape_as_the_first_call(db: Database):
+    artifact_id = artifact(db)
+    first, created = ingest(db, artifact_id)
+    again, duplicate_created = ingest(db, artifact_id)
+    assert created is True and duplicate_created is False
+    assert set(again) == set(first)
+    assert {"reports", "investigations", "tickets"} <= set(again)
+
+
+# --- checks that used to have no test ---------------------------------------------------------
+
+
+def test_only_the_lease_owner_can_finish_an_event(db: Database):
+    from fabguard.storage import LeaseLost
+
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a", lease_seconds=60)
+    assert event is not None
+    with pytest.raises(LeaseLost):
+        db.finish_event(event.id, "worker-b")
+    with db.engine.connect() as conn:
+        assert conn.execute(select(event_deliveries.c.status)).scalar_one() == "leased"
+    db.finish_event(event.id, "worker-a")
+    with db.engine.connect() as conn:
+        assert conn.execute(select(event_deliveries.c.status)).scalar_one() == "completed"
+
+
+def test_an_approval_key_cannot_be_reused_for_another_revision_or_incident(db: Database):
+    first = _approvable(db)
+    _approve(db, first["id"], reviewer="op-1", key="approval:reuse-0001")
+
+    other, _ = ingest(db, artifact(db), key="event:00000002")
+    db.save_report(
+        other["id"], revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
+    )
+    with pytest.raises(Conflict, match="already used for another approval"):
+        _approve(db, other["id"], reviewer="op-1", key="approval:reuse-0001")
+
+    db.request_investigation(first["id"], request_key="retry:00000001")
+    db.save_report(
+        first["id"], revision=2, status="ready", content={"n": 2}, ticket_draft={"title": "Again"}
+    )
+    with pytest.raises(Conflict, match="already used for another approval"):
+        db.approve_ticket(
+            first["id"],
+            report_revision=2,
+            reviewer_id="op-1",
+            action="create_internal_ticket",
+            idempotency_key="approval:reuse-0001",
+        )
+    assert len(db.get_incident(first["id"])["tickets"]) == 1
+    assert db.get_incident(other["id"])["tickets"] == []
+
+
+def test_a_report_for_an_older_revision_does_not_move_the_incident_state(db: Database):
+    from fabguard.storage import investigation_revisions
+
+    incident, _ = ingest(db, artifact(db))
+    # Revision 2 exists while revision 1 is still open. The in-flight guard prevents that through
+    # the API, so the row is inserted directly to exercise the rule on its own.
+    now = utcnow()
+    with db.engine.begin() as conn:
+        conn.execute(
+            investigation_revisions.insert().values(
+                id="00000000-0000-4000-8000-000000000003",
+                incident_id=incident["id"],
+                revision=2,
+                request_key="retry:00000001",
+                thread_id=incident["id"],
+                checkpoint_namespace="revision:2",
+                status="pending",
+                graph_version="g1",
+                prompt_version="p1",
+                model_version="m1",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    db.save_report(incident["id"], revision=1, status="ready", content={}, ticket_draft={"t": 1})
+    assert db.get_incident(incident["id"])["state"] == "pending"
+    db.save_report(
+        incident["id"], revision=2, status="ready", content={"n": 2}, ticket_draft={"t": 2}
+    )
+    assert db.get_incident(incident["id"])["state"] == "review"
+
+
+def test_a_dead_lettered_revision_cannot_be_revived_by_a_late_report(db: Database):
+    from fabguard.storage import LeaseLost
+
+    incident, _ = ingest(db, artifact(db))
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None
+    db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+    assert db.fail_event(event.id, "worker-a", "boom", max_attempts=1) == "dead"
+
+    with pytest.raises(LeaseLost):
+        db.save_report(
+            incident["id"], revision=1, status="ready", content={}, ticket_draft={"t": 1}
+        )
+    assert db.get_investigation_revision(incident["id"], 1)["status"] == "failed"
+    after = db.get_incident(incident["id"])
+    assert after["state"] == "failed" and after["reports"] == []

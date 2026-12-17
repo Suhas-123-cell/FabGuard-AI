@@ -338,3 +338,28 @@ def test_infrastructure_releases_are_capped_on_postgres(postgres_runtime):
     row = _delivery(db)
     assert row["status"] == "dead" and row["infrastructure_releases"] == 2
     assert db.get_incident(incident["id"])["state"] == "failed"
+
+
+def test_incident_list_filters_by_state_and_counts_tickets_on_postgres(postgres_runtime):
+    _, db = postgres_runtime
+    artifact_id = register(db)
+    waiting, _ = ingest(db, artifact_id, "event:00000001")
+    approved, _ = ingest(db, artifact_id, "event:00000002")
+    ingest(db, artifact_id, "event:00000003")
+    for incident in (waiting, approved):
+        db.save_report(
+            incident["id"], revision=1, status="ready", content={}, ticket_draft={"title": "x"}
+        )
+    db.approve_ticket(
+        approved["id"],
+        report_revision=1,
+        reviewer_id="op-1",
+        action="create_internal_ticket",
+        idempotency_key="approval:list-0001",
+    )
+
+    rows = {row["id"]: row for row in db.list_incidents(state="review")}
+    assert set(rows) == {waiting["id"], approved["id"]}
+    assert rows[waiting["id"]]["ticket_count"] == 0 and rows[approved["id"]]["ticket_count"] == 1
+    assert len(db.list_incidents()) == 3
+    assert len(db.list_incidents(limit=2, offset=2)) == 1

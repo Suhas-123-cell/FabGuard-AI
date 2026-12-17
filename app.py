@@ -43,6 +43,20 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+INCIDENT_STATES = ("review", "pending", "investigating", "failed")
+
+
+def incident_label(row: dict) -> str:
+    """One picker line. State stays review after an approval, so the ticket count shows it."""
+    if row.get("ticket_count"):
+        outcome = f"ticketed ({row['ticket_count']})"
+    elif row["state"] == "review":
+        outcome = "awaiting approval"
+    else:
+        outcome = row["state"]
+    return f"{row['id']} · {row['created_at']} · {outcome}"
+
+
 view = st.sidebar.radio("View", ("Replay", "Incident", "Results"))
 
 if view == "Replay":
@@ -149,6 +163,7 @@ if view == "Replay":
                     )
                     incident = submission["incident"]
                     st.session_state["incident"] = incident
+                    st.session_state["incident_id"] = incident["id"]
                     st.success(f"Submitted incident {incident['id']} for the worker.")
                 except SQLAlchemyError:
                     st.error(
@@ -160,9 +175,46 @@ if view == "Replay":
 elif view == "Incident":
     st.subheader("Incident")
     st.write("This view reads durable state through FastAPI. It never starts work on a page rerun.")
-    incident_id = st.text_input(
-        "Incident UUID", value=st.session_state.get("incident", {}).get("id", "")
+    st.write(
+        "Find incidents with the API's list (an incident awaiting approval is in state review "
+        "with no ticket yet), or paste an ID."
     )
+    state_column, list_column = st.columns([2, 1])
+    state_filter = state_column.selectbox("Incident state", INCIDENT_STATES)
+    if list_column.button("List incidents", disabled=not API_TOKEN):
+        try:
+            listing = httpx.get(
+                f"{API_URL.rstrip('/')}/v1/incidents",
+                headers=api_headers(),
+                params={"state": state_filter, "limit": 50},
+                timeout=10,
+            )
+            listing.raise_for_status()
+            st.session_state["incident_choices"] = {
+                row["id"]: row for row in listing.json()["incidents"]
+            }
+        except (httpx.HTTPError, KeyError, ValueError) as error:
+            st.session_state.pop("incident_choices", None)
+            st.error(f"API request failed: {error}")
+    choices = st.session_state.get("incident_choices")
+    if choices is not None and not choices:
+        st.info(f"No incidents in state {state_filter}.")
+    elif choices:
+
+        def use_chosen_incident() -> None:
+            st.session_state["incident_id"] = st.session_state["incident_choice"]
+
+        st.selectbox(
+            "Incidents found",
+            list(choices),
+            format_func=lambda key: incident_label(choices[key]),
+            index=None,
+            placeholder="Pick one to fill in the ID",
+            key="incident_choice",
+            on_change=use_chosen_incident,
+        )
+    st.session_state.setdefault("incident_id", st.session_state.get("incident", {}).get("id", ""))
+    incident_id = st.text_input("Incident UUID", key="incident_id")
     if st.button("Load / refresh incident", disabled=not incident_id or not API_TOKEN):
         try:
             response = httpx.get(

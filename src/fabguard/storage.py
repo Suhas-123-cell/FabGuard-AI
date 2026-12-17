@@ -237,9 +237,34 @@ _TICKET_KEY_PREFIX = "ticket:"
 MAX_APPROVAL_KEY_LENGTH = 200 - len(_TICKET_KEY_PREFIX)
 
 
-def validate_key(value: str, *, name: str = "key", max_length: int = 200) -> str:
+# The server derives two keys from caller input and stores them in columns the callers' own keys
+# also fill: the first revision's request_key is ``event:<sha256 of the delivery key>`` and an
+# investigation's delivery_key is ``investigation:<sha256 of the request key>``. A caller who sent
+# one of those values as its own key would make the other role's first request hit the unique
+# constraint on every retry, so each role may not use the prefix of the key derived into its column.
+DERIVED_REQUEST_KEY_PREFIX = "event:"
+DERIVED_DELIVERY_KEY_PREFIX = "investigation:"
+
+
+INCIDENT_STATES = ("pending", "investigating", "review", "failed")
+MAX_LIST_LIMIT = 100
+
+
+def _derive_key(prefix: str, source: str) -> str:
+    return f"{prefix}{hashlib.sha256(source.encode()).hexdigest()}"
+
+
+def validate_key(
+    value: str,
+    *,
+    name: str = "key",
+    max_length: int = 200,
+    reserved_prefix: str | None = None,
+) -> str:
     if len(value) > max_length or not _KEY_RE.fullmatch(value):
         raise ValueError(f"invalid {name}")
+    if reserved_prefix is not None and value.startswith(reserved_prefix):
+        raise ValueError(f"invalid {name}: the {reserved_prefix} prefix is reserved")
     return value
 
 
@@ -344,7 +369,7 @@ class Database:
         graph_version: str,
         prompt_version: str,
     ) -> tuple[dict[str, Any], bool]:
-        validate_key(delivery_key, name="delivery key")
+        validate_key(delivery_key, name="delivery key", reserved_prefix=DERIVED_DELIVERY_KEY_PREFIX)
         validate_artifact_id(evidence_artifact_id)
         now = utcnow()
         payload = {
@@ -369,7 +394,7 @@ class Database:
                         **payload,
                     )
                 )
-                initial_key = f"event:{hashlib.sha256(delivery_key.encode()).hexdigest()}"
+                initial_key = _derive_key(DERIVED_REQUEST_KEY_PREFIX, delivery_key)
                 conn.execute(
                     insert(investigation_revisions).values(
                         id=str(uuid.uuid4()),
@@ -415,10 +440,12 @@ class Database:
                     ).first()
                 )
             if existing is None or event is None:
-                raise
+                # Not a replay of this key: a value derived from it is already stored elsewhere.
+                raise Conflict("delivery key conflicts with an existing record") from exc
             if event["payload_hash"] != payload_hash:
                 raise Conflict("delivery key was already used with a different payload") from exc
-            return existing, False
+            # The same shape as the first call, so a client retrying after a timeout parses both.
+            return self.get_incident(existing["id"]), False
 
     def get_incident(self, incident_id: str) -> dict[str, Any]:
         incident_id = _uuid(incident_id)
@@ -454,11 +481,47 @@ class Database:
             ]
         return incident
 
+    def list_incidents(
+        self, *, state: str | None = None, limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Newest first. ``ticket_count`` tells a reviewed incident from one still waiting.
+
+        ``incidents.state`` stays ``review`` after an approval, so the tickets are the record of
+        the outcome and a count is the cheap way to show it in a list.
+        """
+        if state is not None and state not in INCIDENT_STATES:
+            raise ValueError("invalid incident state")
+        if not 1 <= limit <= MAX_LIST_LIMIT or offset < 0:
+            raise ValueError("invalid page")
+        ticket_count = (
+            select(func.count())
+            .where(tickets.c.incident_id == incidents.c.id)
+            .correlate(incidents)
+            .scalar_subquery()
+        )
+        query = select(
+            incidents.c.id,
+            incidents.c.state,
+            incidents.c.prediction,
+            incidents.c.evidence_version,
+            incidents.c.model_version,
+            incidents.c.graph_version,
+            incidents.c.prompt_version,
+            incidents.c.created_at,
+            incidents.c.updated_at,
+            ticket_count.label("ticket_count"),
+        )
+        if state is not None:
+            query = query.where(incidents.c.state == state)
+        query = query.order_by(incidents.c.created_at.desc(), incidents.c.id).limit(limit)
+        with self.engine.connect() as conn:
+            return [_row(row) for row in conn.execute(query.offset(offset))]
+
     def request_investigation(
         self, incident_id: str, *, request_key: str
     ) -> tuple[dict[str, Any], bool]:
         incident_id = _uuid(incident_id)
-        validate_key(request_key, name="request key")
+        validate_key(request_key, name="request key", reserved_prefix=DERIVED_REQUEST_KEY_PREFIX)
         now = utcnow()
         try:
             with self.engine.begin() as conn:
@@ -514,7 +577,7 @@ class Database:
                     updated_at=now,
                 )
                 conn.execute(insert(investigation_revisions).values(**values))
-                event_key = f"investigation:{hashlib.sha256(request_key.encode()).hexdigest()}"
+                event_key = _derive_key(DERIVED_DELIVERY_KEY_PREFIX, request_key)
                 conn.execute(
                     insert(event_deliveries).values(
                         id=str(uuid.uuid4()),
@@ -546,7 +609,8 @@ class Database:
                     ).first()
                 )
             if existing is None:
-                raise
+                # Not a replay of this key: a value derived from it is already stored elsewhere.
+                raise Conflict("request key conflicts with an existing record") from exc
             if existing["incident_id"] != incident_id:
                 raise Conflict("request key belongs to another incident") from exc
             return existing, False
@@ -651,6 +715,11 @@ class Database:
                 )
                 if inv is None:
                     raise NotFound("investigation revision not found")
+                if inv["status"] == "failed":
+                    # Dead-lettered while this writer was still running. The worker's ownership
+                    # check just before this call is not atomic with it, so refuse here too:
+                    # a late report must not turn a failed revision back into a completed one.
+                    raise LeaseLost("investigation revision was already failed")
                 conn.execute(insert(reports).values(**values))
                 conn.execute(
                     update(investigation_revisions)

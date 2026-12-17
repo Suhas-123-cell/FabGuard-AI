@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Literal, TypeVar
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
@@ -27,6 +27,7 @@ from .observability import (
     configure_logging,
 )
 from .storage import (
+    MAX_LIST_LIMIT,
     ArtifactUnavailable,
     Conflict,
     Database,
@@ -333,6 +334,16 @@ def create_app(
         if not created:
             response.status_code = status.HTTP_200_OK
         return {"created": created, "incident": incident}
+
+    @app.get("/v1/incidents")
+    def list_incidents(
+        _: Annotated[Principal, Depends(require("analyst", "reviewer"))],
+        state: Literal["pending", "investigating", "review", "failed"] | None = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_LIST_LIMIT)] = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        """Find incidents without knowing an ID, for example the ones waiting for review."""
+        return {"incidents": database.list_incidents(state=state, limit=limit, offset=offset)}
 
     @app.get("/v1/incidents/{incident_id}")
     def get_incident(

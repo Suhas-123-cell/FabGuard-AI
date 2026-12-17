@@ -138,3 +138,54 @@ def test_ui_without_opt_in_has_no_approve_button_and_never_uses_the_reviewer_tok
 def test_ui_offers_approval_only_when_explicitly_enabled(monkeypatch, tmp_path):
     app, _ = _incident_view(monkeypatch, tmp_path, allow=True)
     assert [b for b in app.button if b.label == "Approve concrete ticket draft"]
+
+
+def test_incident_view_lists_incidents_awaiting_review_and_loads_the_chosen_one(
+    monkeypatch, tmp_path
+):
+    import httpx
+
+    incident = _incident_with_ticket_draft()
+    listing = {
+        "incidents": [
+            {
+                "id": incident["id"],
+                "state": "review",
+                "ticket_count": 0,
+                "created_at": "2026-01-02",
+            },
+            {
+                "id": "0b3c1d2e-0000-4000-8000-000000000001",
+                "state": "review",
+                "ticket_count": 1,
+                "created_at": "2026-01-01",
+            },
+        ]
+    }
+    requests = []
+    monkeypatch.setenv("FABGUARD_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("FABGUARD_MODEL", str(tmp_path / "missing.joblib"))
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-fixture-012345")
+    monkeypatch.delenv("FABGUARD_UI_ALLOW_APPROVE", raising=False)
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        requests.append((url, params))
+        request = httpx.Request("GET", url)
+        if url.endswith("/v1/incidents"):
+            return httpx.Response(200, json=listing, request=request)
+        return httpx.Response(200, json=incident, request=request)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("Incident").run()
+    assert not app.exception
+    assert requests == []  # nothing is fetched until someone asks
+    click(app, "List incidents")
+    assert requests[-1][1] == {"state": "review", "limit": 50}
+    picker = next(box for box in app.selectbox if box.label == "Incidents found")
+    assert len(picker.options) == 2 and "awaiting approval" in picker.options[0]
+    assert "ticketed" in picker.options[1]
+    picker.select_index(0).run()
+    assert app.text_input[0].value == incident["id"]
+    click(app, "Load / refresh incident")
+    assert app.session_state["incident"]["id"] == incident["id"]

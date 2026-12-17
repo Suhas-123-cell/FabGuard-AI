@@ -86,3 +86,30 @@ def test_runtime_api_accepts_real_tokens_without_the_flag(tmp_path, monkeypatch)
 
     _runtime_env(monkeypatch, tmp_path)
     assert create_runtime_app().state.database is not None
+
+
+@pytest.mark.parametrize(
+    ("analyst", "message"),
+    [
+        ("producer-0123456789", "must be distinct"),
+        ("short-token", "tokens are required"),
+        ("", "tokens are required"),
+    ],
+)
+def test_runtime_api_refuses_duplicate_or_short_role_tokens(
+    tmp_path, monkeypatch, analyst, message
+):
+    from fabguard.api import create_runtime_app
+
+    _runtime_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", analyst)
+    with pytest.raises(RuntimeError, match=message):
+        create_runtime_app()
+
+
+def test_runtime_api_accepts_a_token_of_exactly_sixteen_characters(tmp_path, monkeypatch):
+    from fabguard.api import create_runtime_app
+
+    _runtime_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "a" * 16)
+    assert create_runtime_app().state.database is not None
