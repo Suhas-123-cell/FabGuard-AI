@@ -190,11 +190,16 @@ checked; two minutes is far shorter than the 72 hours that worked on IMS, so exp
 room noise or temperature drifts; and a microphone hears the room as well as the machine. Alarms
 can be submitted for an investigation with `--modality vibration --submit`, because investigations
 read vibration evidence: feed it a vibration sensor (an accelerometer through an audio interface,
-or a contact microphone), not a room microphone.
+or a contact microphone), not a room microphone. Submission runs in the background so an API
+outage does not pause the stream: the alarm line says `"submission": "queued"` and the outcome
+follows as its own `submission` line.
 
 ## Reproduce
 
-Python 3.12 is the tested runtime. Raw data, run directories, WAV listening copies, and trained
+Python 3.12 is the tested runtime: the test suite, CI and the container image use it. The recorded
+training run behind the headline number used Python 3.13 on Colab
+([TRAINING_RUN.md](reports/model-evaluation/TRAINING_RUN.md)); `pyproject.toml` allows both, and
+the run was not repeated on 3.12. Raw data, run directories, WAV listening copies, and trained
 models are intentionally ignored by Git.
 
 Set up as in the Quickstart (`uv sync --extra dev --python 3.12`), then:
@@ -230,9 +235,10 @@ worker, not turned into a report.
 `make up` needs no configuration: the database password and the three role tokens default to public
 placeholder values for a laptop only, and the API refuses to start with them unless
 `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, which Compose sets and a real deployment must never set.
-The UI has no login; by default it shows no Approve button, and a reviewer approves through the API
-as below. How Compose is built (the services, the three database roles, ports, the Linux uid
-setting, the model needed only by the Replay page, `FABGUARD_UI_ALLOW_APPROVE`) is in
+The UI has no login; by default it shows no Approve button and does not hold the reviewer token,
+and a reviewer approves through the API as below (`make up-ui-approve` adds the button for a local
+demo). How Compose is built (the services, the three database roles, ports, the Linux uid
+setting, the model needed only by the Replay page, the opt-in `compose.ui-approve.yaml`) is in
 [docs/DEVOPS.md](docs/DEVOPS.md#docker-compose). To feed the stack from a live stream:
 
 ```bash
@@ -259,7 +265,8 @@ line (`configuration error: FABGUARD_LLM_API_KEY is required ...`) and exit code
 `fabguard-replay <opaque-recording-id>` creates an on-disk evidence artifact. Add `--submit` after
 setting `FABGUARD_API_URL` and the producer token in the environment to ingest it idempotently.
 Database credentials and bearer tokens are never accepted on the command line. The UI reads
-incidents through the API and approves only when `FABGUARD_UI_ALLOW_APPROVE=true`; rerenders do not
+incidents through the API and approves only when `FABGUARD_UI_ALLOW_APPROVE=true` and it has been
+given the reviewer token (under Compose, only with `compose.ui-approve.yaml`); rerenders do not
 launch investigations.
 
 ### See alarm to ticket without the dataset

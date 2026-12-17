@@ -6,7 +6,7 @@ FabGuard replays recorded bearing signals, detects abnormal conditions, and prod
 
 **Release scope:** one dataset, small feature-based models, a Streamlit demo, and a persistent multi-role investigation graph. The release is local. Its central results are bearing-separated detection performance and a measured comparison between fixed and adaptive investigation.
 
-This replaces the earlier platform roadmap. It is the build specification the project was implemented from, kept as written (it says what was planned, in the future tense). The [README](../README.md) reports what was built and measured; this document is not evidence that anything was completed.
+This replaces the earlier platform roadmap. It is the build specification the project was implemented from, kept as written (it says what was planned, in the future tense) apart from the dated "as built" notes; scheduling notes that concerned only the author were removed on 2026-12-17. The [README](../README.md) reports what was built and measured; this document is not evidence that anything was completed.
 
 ## 1. Data audit comes first
 
@@ -182,7 +182,7 @@ Track experiments in run directories containing `config.json`, data/split hashes
 
 Benchmark the chosen native CPU pipeline at batch size one, declaring processor, runtime, threads, warm-up, and repetitions. Report P50/P95 model-only and preprocessing-plus-model latency and memory. Include the one-second window in alert-delay discussions. Laptop measurements are not physical edge-device benchmarks.
 
-The public README should fit roughly one page: what runs, reproduction steps, a results table, main limitations, and a demo link. Describe actual decisions and failures in the author's own words after implementation. Avoid employer-specific framing, unearned platform claims, and promised interview outcomes.
+The public README covers what runs, reproduction steps, a results table, main limitations, and a demo link, and makes no claim the results do not support.
 
 ## 8. Bounded implementation plan
 
@@ -201,13 +201,13 @@ The commitment was the local release, with no cloud rollout or deferred feature 
 | **Subtotal** | **58–88 h** | |
 | **With 25% contingency** | **73–110 h** | Rounded upward |
 
-The earlier conversation assumed 3–4 hours per day. At five days/week, that is 15–20 hours/week: allow approximately **4–8 weeks**, not a promised six-week full platform. Availability is an assumption, not a confirmed commitment. Re-estimate after the first two milestones. Six weeks at 15 hours/week permits 90 hours; freeze scope and use the fixed variant if adaptive retrieval fails its adoption rule. Do not drop the audit, grouped evaluation, ablation, or recovery checks to make the demo look finished.
+At 15–20 hours a week that is approximately **4–8 weeks**. Re-estimate after the first two milestones; freeze scope and use the fixed variant if adaptive retrieval fails its adoption rule. Do not drop the audit, grouped evaluation, ablation, or recovery checks to make the demo look finished.
 
 Stop criteria: unusable audio means vibration-only; weak results remain visible; no adaptive benefit means the fixed variant is the default. A documented failed hypothesis is a valid result.
 
 ## 9. Repository and first action
 
-Use a separate FabGuard repository when coding begins. This revision changes the specification only.
+The layout the plan called for:
 
 ```text
 fabguard-ai/

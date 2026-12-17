@@ -140,8 +140,8 @@ backstop.
   API's privileges, so the previous worker and UI pods (still logging in as it) fail until
   `deploy.sh` rolls them a minute later (that upgrade path was not run). What was run on this
   revision: the SQL against PostgreSQL 16 in Docker and the Compose smoke test (see
-  `docs/DEVOPS.md`); and `k8s.yml` on a GitHub runner at commit `ff78233` (run 49929249059), which
-  ran the `deploy.sh` ordering on kind (`fabguard-init`, then `fabguard-roles`, then the Deployments)
+  `docs/DEVOPS.md`); and `k8s.yml` on a GitHub runner (the latest run is under "Last verified" in
+  `docs/DEVOPS.md`), which ran the `deploy.sh` ordering on kind (`fabguard-init`, then `fabguard-roles`, then the Deployments)
   and passed its step that checks each Deployment's role (not a superuser, drop, alter and delete
   refused, approvals and tickets insert-only and API-only). It has not been run by hand on a laptop
   kind cluster since the three-role change. The production overlay needs the same four logins in its
@@ -207,7 +207,7 @@ Deployments, deletes the previous `fabguard-init` Job, creates it again with the
 for it to complete, does the same for `fabguard-roles` (which needs the tables), and only then applies
 the Deployments and waits for each rollout. If either Job fails the Deployments are not touched
 (checked with a nonexistent image and the single migration Job: the Job never completed, the script
-stopped, the Deployments stayed on the previous image; the two-Job loop's success path ran on kind in CI on `ff78233`, its failure path was not run with two Jobs). `IMAGE=<repo>:<tag>` replaces the
+stopped, the Deployments stayed on the previous image; the two-Job loop's success path ran on kind in CI (`k8s.yml`), its failure path was not run with two Jobs). `IMAGE=<repo>:<tag>` replaces the
 image of every FabGuard container in the render, which is how CI exercises the upgrade path.
 The old pods keep serving against the migrated schema until they are replaced, so a migration must
 stay backward compatible with the previous release (none of the six current ones drops or renames
@@ -236,7 +236,7 @@ deploy/k8s/hack/monitoring.sh
 kubectl -n monitoring port-forward svc/prometheus 9090:9090    # Status > Targets, Alerts
 ```
 
-Observed on kind on an earlier tree (Kubernetes 1.34, the pinned `prom/prometheus:v3.17.0`, when the
+Observed on kind on an earlier revision (Kubernetes 1.34, the pinned `prom/prometheus:v3.17.0`, when the
 rules file had 11 rules): the api and worker targets `up` with the
 right job labels, all 11 alerting rules loaded healthy and inactive, `up{job="fabguard-api"}` and
 `up{job="fabguard-worker"}` equal to 1; scaling the PostgreSQL StatefulSet to 0 turned
