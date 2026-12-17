@@ -160,6 +160,11 @@ off.
   Validated with 1.17.3.
 - The AWS CLI, and Docker only if you build locally.
 - A public IP to allow: `curl https://checkip.amazonaws.com`.
+- Know whether the account already has a GitHub OIDC provider
+  (`aws iam list-open-id-connect-providers`, look for `token.actions.githubusercontent.com`). An
+  account holds one per URL, and this configuration creates it by default, so if one exists set
+  `create_github_oidc_provider = false` and `existing_github_oidc_provider_arn` to its ARN in
+  `terraform.tfvars`. Otherwise the first apply stops with `EntityAlreadyExists`.
 
 ## Apply, step by step
 
@@ -189,7 +194,8 @@ terraform apply tfplan
 
 `enable_services` defaults to `false` (and `terraform.tfvars.example` sets it explicitly): the image
 does not exist in ECR yet, `image_tag` defaults to the placeholder `bootstrap`, and the database has
-no schema, so every service is created with zero tasks. `allowed_cidrs` has no default and rejects anything wider than a /8
+no schema, so every service is created with zero tasks. Terraform refuses `enable_services = true`
+while `image_tag` is still `bootstrap`. `allowed_cidrs` has no default and rejects anything wider than a /8
 (IPv4) or a /32 (IPv6), which includes `0.0.0.0/0`, `::/0` and two `/1` halves; a `/8` is still 16
 million addresses, so list the narrowest ranges that cover the people who need access.
 
@@ -201,12 +207,26 @@ the workflow stops with a message that says so rather than rolling back a health
 
 Then create the GitHub Environment the role trusts: Settings, Environments, New environment, named
 like `environment` in your tfvars (`dev`). Add yourself as a required reviewer and limit deployment
-branches and tags to `main` and `v*`. The role trusts the OIDC subject
-`repo:<owner>/<repo>:environment:dev` and nothing else, so a workflow run that has not passed that
-environment's rules cannot get AWS credentials, and pushing a tag is not enough to deploy. The rules
-themselves live in GitHub, not in Terraform: if you skip them, the environment is only a name and
-anyone who can run workflows on this repository can deploy. The workflow also refuses a commit that
-is not on `main` or that has no successful CI run.
+branches to `main`. The role's trust policy requires two things of the job's token: the subject
+`repo:<owner>/<repo>:environment:dev`, and a `job_workflow_ref` of
+`<owner>/<repo>/.github/workflows/deploy-aws.yml@refs/heads/main` (`github_deploy_workflow` and
+`github_deploy_refs` in `modules/iam`). So only the deploy workflow as it is on `main` can get AWS
+credentials: another workflow file, or a copy of this one on a branch or tag, cannot, even before
+the Environment has any rules. What that leaves open is `main` itself. Anyone who can push to
+`main` can change the workflow and then deploy, so protect `main` (required reviews) and keep the
+required reviewer on the Environment; both live in GitHub, not in Terraform, and neither is
+configured on this repository yet. The workflow also refuses a commit that has no successful CI run.
+
+**What the deploy role can reach.** Treat it as equal to the stack's most sensitive credentials.
+Its policy is scoped by resource (this ECR repository and the mirror, these three services, the
+migrate family, this environment's roles), but it can register any task definition
+(`ecs:RegisterTaskDefinition` accepts only `*`), pass the shared execution role and every task role
+to it, and run any revision of the migrate family or roll the services to a new one. The execution
+role reads every injected secret, including the database master password and the three role
+tokens. A job that assumes the deploy role can therefore run code of its choosing with the master
+database credentials and all of those secrets. The policy does not constrain the image or command
+of what it registers. The trust conditions above, and the protection of `main` and the Environment,
+are the control.
 
 **4. Seed the model and recordings onto EFS.** The model is not in git and the recordings are 811 MB;
 they go through the seed bucket once. Only the replay task (step 7) and a published UI read them, so
@@ -236,17 +256,24 @@ remove that and is not built.
 **5. First deploy.** Run the "Deploy to AWS" workflow (Actions tab, Run workflow, branch `main`). It
 builds and pushes `sha-<commit>` to ECR, runs the migration task (`fabguard-init`, then the `roles`
 container that creates the three database roles) and waits for both exit codes, registers new
-revisions and updates the services. The `roles` container pulls the pgvector image from Docker Hub,
-which needs internet egress for the worker security group the task runs in. **With
-`egress_mode = "vpc_endpoints"` this step does not work out of the box**: there is no route to Docker
-Hub or `public.ecr.aws`, so the `roles` container (and the seed task in step 4) cannot start until
-you mirror both images into an ECR repository of your own, a second one next to `fabguard-ai` (that
-repository expires old images, and the execution role may pull only from repositories it is told
-about), and tell Terraform. Copy by digest so the pins stay meaningful, for example
-`docker buildx imagetools create --tag <mirror>:pgvector-pg16 pgvector/pgvector:pg16@sha256:...`
-(the digest is in `modules/ecs/variables.tf`), then set `database_client_image`, `seed_image` and
-`mirrored_image_repository_arns` (the repository ARNs; pull permission only) in `terraform.tfvars`
-and apply before step 4. The variables exist in `envs/dev`; none of this was run. With
+revisions and updates the services.
+
+The `roles` container needs `psql`, from the pinned pgvector image. By default
+(`mirror_database_client_image = true`) Terraform creates a second ECR repository,
+`fabguard-mirror`, and points the container at `<mirror>@<digest of the pin>`. Before the migration
+the workflow checks that the digest is in the mirror and, if it is not, copies it from Docker Hub
+with `docker buildx imagetools create`, which keeps the digest. That happens on the GitHub runner,
+once per pin, so a deploy does not pull from Docker Hub inside the VPC and does not share its
+anonymous pull limit through the NAT address. Copying an image by digest and keeping it was checked
+against a local registry; the workflow step itself has not run. Set
+`mirror_database_client_image = false` to pull from Docker Hub on every deploy instead, which needs
+internet egress for the worker security group the task runs in.
+
+**With `egress_mode = "vpc_endpoints"` the seed task (step 4) does not work out of the box**: its
+AWS CLI image comes from `public.ecr.aws`, which has no route. Copy it by digest into an ECR
+repository of your own, then set `seed_image` and `mirrored_image_repository_arns` (the repository
+ARN; pull permission only) in `terraform.tfvars` and apply before step 4. The same variables, with
+`database_client_image`, serve a psql image of your own. None of this was run. With
 `enable_services = false` every
 service has zero tasks, so the workflow skips the smoke test and says so in the log.
 
@@ -280,8 +307,9 @@ the report. Approval is the reviewer token on the API. The task runs in the UI s
 needs steps 4 and 6 first (model and recordings on EFS, API running). The deploy workflow registers a
 new revision of the replay family after the rollout and its smoke test have passed (a rolled-back
 image never becomes the latest one); the command above uses the latest one. The
-operator running it needs `ecs:RunTask` and `iam:PassRole` (the GitHub deploy role may run only the
-migration task definition, so the replay task is a manual, human-started action). The UI is not published (see the top of this file); to
+operator running it needs `ecs:RunTask` and `iam:PassRole` (the GitHub deploy role's `RunTask` covers
+only the migrate family, so the replay task is a manual, human-started action; see "What the deploy
+role can reach" under step 3 for how much that family alone allows). The UI is not published (see the top of this file); to
 publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
 `llm_provider = "groq"` (needs `egress_mode = "single_nat"`), apply, put the key with
 `aws secretsmanager put-secret-value`, then redeploy.
@@ -404,15 +432,16 @@ Levers (same assumptions):
   task security group allows `0.0.0.0/0:443`: the AWS APIs sit behind the NAT gateway at public
   addresses, which a security group cannot name, and the image pull and the secret injection run on
   the task's own network interface. The seed task image comes from `public.ecr.aws` through the
-  worker security group, so with this option (or `vpc_endpoints`) mirror it into your ECR first.
+  worker security group, so with this option (or `vpc_endpoints`) mirror it into your ECR first
+  (step 5).
 - `cpu_architecture = "ARM64"`: Fargate Graviton is cheaper, but needs a `linux/arm64` image and a
   change to the platform in `deploy-aws.yml` (it builds `linux/amd64` only).
 - `worker_use_spot = true`: Spot pricing on the worker's 18.02; the discount varies.
-- `egress_mode = "vpc_endpoints"` also removes the path to `public.ecr.aws` (the seed task image) and
-  Docker Hub (the pgvector image of the migrate task's `roles` container): mirror both into your own
-  ECR repository and set `seed_image`, `database_client_image` and `mirrored_image_repository_arns`
-  (step 5) before the seed and migrate steps, or run them with `single_nat` first and switch
-  afterwards. Not out of the box, and not run.
+- `egress_mode = "vpc_endpoints"` also removes the path to `public.ecr.aws` (the seed task image):
+  mirror it into your own ECR repository and set `seed_image` and `mirrored_image_repository_arns`
+  (step 5) before the seed step, or run it with `single_nat` first and switch afterwards. The psql
+  image of the `roles` container is served from `fabguard-mirror` by default and needs no such
+  step. Not out of the box, and not run.
 - `db_multi_az = true` roughly doubles the instance line (11.68).
 - Not in the table: data transfer out beyond the free allowance, `container_insights = true`
   (custom metrics per task), ALB access logs, a WAF, Route 53 or ACM (ACM public certificates are
@@ -447,18 +476,20 @@ Levers (same assumptions):
   Approve button that anyone past the login can use. The worker gets no role token.
 - **Identity:** one execution role (reads exactly the injected secrets, pulls from this repository,
   writes these log groups), one task role per service with only EFS access scoped to access points,
-  and a GitHub deploy role trusted only for the OIDC subject
-  `repo:<owner>/<repo>:environment:<environment>` (a job that passed that GitHub Environment's
-  protection rules; branches and tags are not trusted on their own, so pushing a `v*` tag cannot
-  deploy, and pull requests cannot assume the role). It can push to this ECR repository, register task
+  and a GitHub deploy role trusted only for a job whose OIDC subject is
+  `repo:<owner>/<repo>:environment:<environment>` and whose `job_workflow_ref` is `deploy-aws.yml` at
+  `refs/heads/main` (so another workflow file, another branch, a tag or a pull request cannot assume
+  it). It can push to this ECR repository and the mirror, register task
   definitions, update these three services, run the migration task, pass these roles to ECS, read
   the migration log group and edit the ALB security group. `RegisterTaskDefinition`,
-  `DescribeTaskDefinition` and `DescribeLoadBalancers` accept only `*` as a resource.
+  `DescribeTaskDefinition` and `DescribeLoadBalancers` accept only `*` as a resource. That adds up to
+  the database master credentials and every injected secret; see "What the deploy role can reach"
+  in step 3.
 - **Role token values, the database role passwords and the database master password** never enter the plan or state: ephemeral
   `random_password` resources feed write-only `secret_string_wo` and `password_wo` arguments. The
   one secret that does reach the state is the OIDC client secret, and only when `expose_ui` is on.
 
-Checkov reports 0 failed checks. 29 check results are skipped (Checkov 3.4.15 on this tree: 442
+Checkov reports 0 failed checks. 29 check results are skipped (Checkov 3.4.15 on this tree: 445
 passed, 0 failed, 29 skipped). Each has its reason in a `# checkov:skip` comment next to the
 resource (`grep -rn --include='*.tf' "checkov:skip" deploy/terraform` finds 28 comments; `CKV_AWS_338` has two comments
 and three skipped results, the others one result per comment):
@@ -487,53 +518,43 @@ dev listener, SSE-S3 on the state bucket); its LOW/MEDIUM findings are the same 
 
 Run from the repository root on macOS (arm64), without AWS credentials, with Terraform 1.17.3,
 TFLint 0.66.0 (aws ruleset 0.50.0), Checkov 3.4.15 and Trivy 0.77.0, all from Docker images. The
-tree at commit `ff78233` (the three database roles, the `roles` container in the migrate task, the
-API's `FORWARDED_ALLOW_IPS`) was checked with: `make tf-validate` (fmt and validate for `bootstrap/`
-and `envs/dev`), TFLint (no issues), Checkov (442 passed, 0 failed, 29 skipped) and Trivy config (0
-HIGH or CRITICAL findings). The **offline plan** below was re-run on that tree. A later round of edits
-(the `roles` SQL, `model_sha256`, the mirrored-image variables and the `enable_services` default)
-was re-checked on the working tree with `make tf-validate`, TFLint (no issues), Checkov (442 passed,
-0 failed, 29 skipped) and Trivy config (0 findings), and `make lint-workflows` for the workflow edits;
-the offline plan was **not** re-run for it. actionlint was not
-re-run for this page. **On GitHub:** the Terraform workflow (`terraform.yml`) ran on `ff78233` (run
-49929249086) and all 5 of its jobs succeeded: tflint, init and validate for `bootstrap/` and for
-`envs/dev` (with `-lockfile=readonly` on Linux, so the committed lock files work there), `terraform
-fmt` and Checkov (442 passed, 0 failed, 29 skipped in that run too). Checkov runs there from a
-pinned image.
+commit each result was observed on, and the GitHub run of the same checks, are in one table in
+[docs/DEVOPS.md](../../docs/DEVOPS.md#last-verified); this page does not repeat them.
 
-```bash
-cd deploy/terraform
-terraform fmt -check -recursive                                   # clean
-for d in bootstrap envs/dev; do
-  (cd $d && terraform init -backend=false -lockfile=readonly && terraform validate)   # "configuration is valid"
-done
-tflint --init && tflint --recursive                               # no issues
-docker run --rm -v "$PWD:/tf:ro" bridgecrew/checkov:3.4.15 \
-  -d /tf --framework terraform --compact --quiet --skip-path .terraform
-                                                                   # 442 passed, 0 failed, 29 skipped
-docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --skip-dirs .terraform /tf
-                                                                   # 0 findings
-docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
-  .github/workflows/terraform.yml .github/workflows/deploy-aws.yml   # clean
-```
+| Check | Command | Result |
+|---|---|---|
+| Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
+| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 4 runs pass |
+| Lint | `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
+| Policy scan | Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
+| Misconfiguration scan | Trivy config, HIGH and CRITICAL | 0 findings |
+| Workflows | `make lint-workflows` (actionlint with shellcheck) | no findings |
 
-- **Offline plan (this revision).** `terraform plan` on `envs/dev` with a copy of the configuration,
-  mock access keys, `skip_*` provider flags, a local stand-in for the one STS call (everything else
-  is planned without contacting AWS) and `availability_zones` set explicitly: 137 resources to add, 0
-  to change or destroy (on the tree at `ff78233`; the previous revision planned 135). Variants also
-  plan: `egress_mode=vpc_endpoints` (143), `private_aws_endpoints = true` (146), that with
-  `llm_provider=groq` (148), and an HTTPS certificate with `llm_provider=groq`, Spot worker and alarm
-  e-mail (141). In the rendered plan the default has the
-  `0.0.0.0/0:443` rule on the api, ui and worker security groups, `vpc_endpoints` and
-  `private_aws_endpoints` replace it with the endpoint security group and the S3 prefix list on all
-  three, and with `groq` the worker alone gets `0.0.0.0/0:443` back. `egress_mode=vpc_endpoints` with
-  `llm_provider=groq` is rejected by the variable validation (run on this revision). Not re-run on
-  this revision: the rejections of `allowed_cidrs=["0.0.0.0/0"]` and of an empty `allowed_cidrs`
-  (earlier revision). The plan resolves the module wiring, security-group rules and IAM documents.
-  It cannot show the ECS `container_definitions` JSON: that depends on the RDS address and secret
-  ARNs, so it is known only after apply, and those definitions were not read from a plan. Nor can
-  it prove that AWS accepts what it does show. Checkov could not
-  parse the plan JSON, so only the source scan above exists.
+What each of these can and cannot see:
+
+- **`validate`, and a plan, never evaluate a value the provider computes.** The database address,
+  every ARN, repository URLs and the rendered `container_definitions` are "known after apply", so
+  an expression that indexes, parses or interpolates one is checked for type and nothing else. An
+  output that indexed an empty list (`master_user_secret[0]`, on an instance that has no
+  RDS-managed secret) passed validate, the offline plan and four reviews, and would have failed the
+  first real apply.
+- **The mock apply closes part of that gap.** `envs/dev/tests/wiring.tftest.hcl` applies the whole
+  root against mock providers, so every computed attribute has a value and those expressions run.
+  It fails on the output bug above. It also asserts that the `roles` container pulls the pinned
+  psql image from the mirror by digest (and from Docker Hub with the mirror off), that the seed task
+  is not root, and that `enable_services = true` is refused on the placeholder tag. The values are
+  invented, and the mock says what a provider returns only where the test file tells it to (it
+  sets `master_user_secret = []`, for example): it tests the wiring between modules, not AWS. IAM
+  policy documents are data sources, which the mock replaces, so their content is not tested here.
+- **An offline plan was rendered for an earlier revision, not this one.** `terraform plan` on
+  `envs/dev` with mock access keys, `skip_*` provider flags and a local stand-in for the one STS
+  call gave 137 resources to add for the default variables (143 with
+  `egress_mode=vpc_endpoints`, 146 with `private_aws_endpoints = true`). This revision adds the
+  mirror repository and its lifecycle policy and was not planned. A plan shows resource counts,
+  security-group rules and IAM documents. It does not show anything computed, and it does not
+  prove that AWS accepts what it shows.
+- **Checkov and Trivy read the source**, not a plan.
+
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
   hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64 (aws 6.75.0, random 3.9.1).
 - **Application assumptions** checked locally against PostgreSQL 16 + pgvector in Docker: the
@@ -559,8 +580,15 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   failure mode is untested.
 - `authenticate-oidc` in front of Streamlit (which holds a websocket open) is untested, as is the
   `expose_ui` path as a whole; it is off by default for that reason.
-- The deploy role's environment-bound trust: the exact OIDC subject GitHub issues for a job that
-  uses `environment:` is documented behaviour, not something I observed in a real token.
+- The deploy role's trust: the OIDC subject GitHub issues for a job that uses `environment:`, and
+  the `job_workflow_ref` claim, were not observed in a real token. AWS documents
+  `token.actions.githubusercontent.com:job_workflow_ref` as a condition key. GitHub documents the
+  claim for reusable workflows; that an ordinary job carries it too, set to its own workflow file,
+  is widely relied on but is not stated on GitHub's reference page. If a token lacked it, the
+  condition would not match and the deploy would fail at the assume-role step, closed.
+- The psql mirror: `fabguard-mirror` being created, the workflow's copy step, and ECS pulling the
+  image from it by digest. The GitHub provenance attestation and the SBOM artifact of the deploy
+  build are likewise unrun.
 - The `/tmp` ephemeral volume that every task mounts under its read-only root filesystem must be
   writable by uid 10001; the image's own `/tmp` is mode 1777, but whether Fargate keeps that mode
   on a task volume was not observed. The `/app/data` mount point now exists in the image.
@@ -610,6 +638,9 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   validate, and a standalone Terraform check confirmed that null falls back to the module default
   and that the pin is left out of the task environment when null. No plan was rendered with them
   set, and no AWS pull from a mirror was observed.
+- **The seed task as uid 10001.** The AWS CLI image starts and runs `aws s3 sync` as that user on a
+  read-only root filesystem in plain Docker (it got as far as the network call). Writing through
+  the EFS access points as that user on Fargate was not observed.
 
 ## Not covered
 
