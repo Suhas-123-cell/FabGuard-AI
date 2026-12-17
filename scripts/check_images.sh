@@ -6,8 +6,8 @@
 # slim: the three modules the API, the worker and init run (fabguard.api, fabguard.worker,
 #   fabguard.initialize) import, no module of the UI and detector stack is loaded by them, and none of
 #   its six top-level packages is installed.
-# full: all six are importable (the UI, fabguard-replay and fabguard-monitor need them) and the
-#   modules the Streamlit app imports load.
+# full: all six are importable (the UI, fabguard-replay and fabguard-monitor need them), and so are
+#   fabguard.replay and fabguard.monitor, which the replay task and the monitor run.
 # Both run with the hardening compose.yaml uses (read-only root, no capabilities) and no network.
 set -euo pipefail
 
@@ -39,7 +39,7 @@ print('slim: none of $heavy is installed')
 
 run "$full" "
 import importlib
-for name in '$heavy'.split() + ['fabguard.api', 'fabguard.worker', 'fabguard.initialize', 'fabguard.replay']:
+for name in '$heavy'.split() + ['fabguard.api', 'fabguard.worker', 'fabguard.initialize', 'fabguard.replay', 'fabguard.monitor']:
     importlib.import_module(name)
 print('full: $heavy and the fabguard modules import')
 "
