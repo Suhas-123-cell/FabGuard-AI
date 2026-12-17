@@ -12,7 +12,14 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -30,6 +37,7 @@ from .observability import (
 from .resilience import is_connection_error
 from .storage import (
     MAX_LIST_LIMIT,
+    MAX_LIST_OFFSET,
     ArtifactUnavailable,
     Conflict,
     Database,
@@ -115,12 +123,23 @@ class Principal:
     roles: frozenset[str]
 
 
+def _no_nul(value: str) -> str:
+    # PostgreSQL text cannot hold NUL. Left to the database it comes back as a 500 that an
+    # operator reads as a database fault, when the request was simply invalid.
+    if "\x00" in value:
+        raise ValueError("must not contain a NUL character")
+    return value
+
+
+Text = Annotated[str, AfterValidator(_no_nul)]
+
+
 class PredictionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     score: float = Field(allow_inf_nan=False)
     threshold: float = Field(allow_inf_nan=False)
     decision: Literal["healthy", "abnormal"]
-    evaluation_scope: str = Field(min_length=1, max_length=200)
+    evaluation_scope: Text = Field(min_length=1, max_length=200)
 
     @model_validator(mode="after")
     def consistent_decision(self) -> "PredictionInput":
@@ -134,17 +153,17 @@ class EventInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     evidence_artifact_id: str = Field(min_length=36, max_length=36)
     prediction: PredictionInput
-    evidence_version: str = Field(min_length=1, max_length=100)
-    model_version: str = Field(min_length=1, max_length=100)
-    graph_version: str = Field(min_length=1, max_length=100)
-    prompt_version: str = Field(min_length=1, max_length=100)
+    evidence_version: Text = Field(min_length=1, max_length=100)
+    model_version: Text = Field(min_length=1, max_length=100)
+    graph_version: Text = Field(min_length=1, max_length=100)
+    prompt_version: Text = Field(min_length=1, max_length=100)
 
 
 class ApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     report_revision: int = Field(ge=1)
     action: Literal["create_internal_ticket"]
-    reviewer_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reviewer_id: Text | None = Field(default=None, min_length=1, max_length=100)
 
 
 def create_app(
@@ -361,7 +380,7 @@ def create_app(
         _: Annotated[Principal, Depends(require("analyst", "reviewer"))],
         state: Literal["pending", "investigating", "review", "failed"] | None = None,
         limit: Annotated[int, Query(ge=1, le=MAX_LIST_LIMIT)] = 50,
-        offset: Annotated[int, Query(ge=0)] = 0,
+        offset: Annotated[int, Query(ge=0, le=MAX_LIST_OFFSET)] = 0,
     ):
         """Find incidents without knowing an ID, for example the ones waiting for review."""
         return {"incidents": database.list_incidents(state=state, limit=limit, offset=offset)}

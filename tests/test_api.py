@@ -8,6 +8,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from fabguard.api import Principal, create_app
 from fabguard.storage import Database
@@ -227,6 +228,24 @@ def test_database_fault_that_is_not_an_outage_is_a_500_with_its_cause_logged(
     assert record.error == "InsufficientPrivilege" and record.outage is False
     assert record.error_message == "permission denied for table incidents"
     assert "secret-value" not in caplog.text and "SELECT" not in caplog.text
+
+
+def test_an_exhausted_connection_pool_is_a_503_not_a_defect(api, monkeypatch, caplog):
+    """Every connection busy for ``pool_timeout`` is overload: the client should retry."""
+    client, db, _ = api
+
+    def exhausted(*args, **kwargs):
+        raise PoolTimeout("QueuePool limit of size 5 overflow 10 reached, connection timed out")
+
+    monkeypatch.setattr(db, "list_incidents", exhausted)
+    with caplog.at_level(logging.ERROR, logger="fabguard.api"):
+        response = TestClient(client.app, raise_server_exceptions=False).get(
+            "/v1/incidents", headers=auth("analyst-token")
+        )
+    assert response.status_code == 503
+    assert response.json() == {"detail": "runtime database unavailable"}
+    record = next(r for r in caplog.records if "database error" in r.getMessage())
+    assert record.error == "TimeoutError" and record.outage is True
 
 
 @pytest.mark.parametrize(
@@ -571,3 +590,79 @@ def test_incident_list_is_paged_and_validates_its_parameters(api):
     assert not {row["id"] for row in first} & {row["id"] for row in rest}
     for query in ("limit=0", "limit=101", "offset=-1", "state=done"):
         assert client.get(f"/v1/incidents?{query}", headers=headers).status_code == 422
+    # PostgreSQL's bigint ends at 2**63 - 1; an offset past the cap must not reach the database.
+    for offset in (1_000_001, 2**63, 2**70):
+        response = client.get(f"/v1/incidents?offset={offset}", headers=headers)
+        assert response.status_code == 422, offset
+    assert client.get("/v1/incidents?offset=1000000", headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "field", ["evidence_version", "model_version", "graph_version", "prompt_version"]
+)
+def test_a_nul_character_in_a_version_is_a_422_before_the_database(api, field):
+    """PostgreSQL refuses NUL in text, which would surface as a 500 that looks like a fault."""
+    client, db, artifact_id = api
+    body = {
+        "evidence_artifact_id": artifact_id,
+        "prediction": {
+            "score": 0.9,
+            "threshold": 0.5,
+            "decision": "abnormal",
+            "evaluation_scope": "held-out bearing",
+        },
+        "evidence_version": "ev1",
+        "model_version": "m1",
+        "graph_version": "g1",
+        "prompt_version": "p1",
+    }
+    body[field] = "a\x00b"
+    response = client.post(
+        "/v1/events",
+        json=body,
+        headers={**auth("producer-token"), "Idempotency-Key": "event:nul-0001"},
+    )
+    assert response.status_code == 422
+    assert "\x00" not in response.text and "\\u0000" not in response.text
+    assert db.list_incidents() == []
+
+
+def test_a_nul_character_in_the_evaluation_scope_or_reviewer_is_a_422(api):
+    client, db, artifact_id = api
+    response = client.post(
+        "/v1/events",
+        content=_event_body(artifact_id, evaluation_scope='"a\\u0000b"'),
+        headers={
+            **auth("producer-token"),
+            "Idempotency-Key": "event:nul-0002",
+            "Content-Type": "application/json",
+        },
+    )
+    assert response.status_code == 422
+    assert db.list_incidents() == []
+    incident_id = create_incident(client, artifact_id)
+    response = client.post(
+        f"/v1/incidents/{incident_id}/approve",
+        json={
+            "report_revision": 1,
+            "action": "create_internal_ticket",
+            "reviewer_id": "local\x00reviewer",
+        },
+        headers={**auth("reviewer-token"), "Idempotency-Key": "approval:nul-0001"},
+    )
+    assert response.status_code == 422
+
+
+def test_a_failed_incident_tells_the_analyst_why(api):
+    client, db, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    event = db.claim_event("worker-a", max_attempts=1)
+    db.mark_investigation_running(db.get_investigation_revision(incident_id, 1)["id"])
+    assert (
+        db.fail_event(event.id, "worker-a", "selected window index is outside", max_attempts=1)
+        == "dead"
+    )
+
+    body = client.get(f"/v1/incidents/{incident_id}", headers=auth("analyst-token")).json()
+    assert body["state"] == "failed"
+    assert body["investigations"][0]["failure_reason"] == "selected window index is outside"

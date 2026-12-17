@@ -332,6 +332,39 @@ def test_dead_lettering_in_fail_event_fails_the_revision_and_incident_atomically
     assert created is True and revision["revision"] == 2
 
 
+def test_a_failed_revision_says_why_and_a_healthy_one_says_nothing(db: Database):
+    """The reason must reach the reader of the incident, not only the worker's log."""
+    incident, _ = ingest(db, artifact(db))
+    assert db.get_incident(incident["id"])["investigations"][0]["failure_reason"] is None
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None
+    db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+    error = (
+        "artifact model version does not match the incident envelope\n"
+        "[SQL: SELECT secret FROM somewhere]\n" + "x" * 2000
+    )
+    assert db.fail_event(event.id, "worker-a", error, max_attempts=1) == "dead"
+
+    first = db.get_incident(incident["id"])["investigations"][0]
+    assert first["status"] == "failed"
+    # First line only, so a statement a driver appends on later lines never leaves the database.
+    assert first["failure_reason"] == "artifact model version does not match the incident envelope"
+
+    db.request_investigation(incident["id"], request_key="retry:00000001")
+    first, second = db.get_incident(incident["id"])["investigations"]
+    assert first["failure_reason"] and second["failure_reason"] is None
+
+
+def test_a_long_failure_reason_is_cut_short(db: Database):
+    incident, _ = ingest(db, artifact(db))
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None
+    db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+    assert db.fail_event(event.id, "worker-a", "y" * 5000, max_attempts=1) == "dead"
+    reason = db.get_incident(incident["id"])["investigations"][0]["failure_reason"]
+    assert len(reason) == 300 and reason.endswith("...")
+
+
 def save_ready_report(db: Database, incident_id: str) -> None:
     db.save_report(
         incident_id,

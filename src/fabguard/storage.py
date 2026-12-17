@@ -247,7 +247,27 @@ DERIVED_DELIVERY_KEY_PREFIX = "investigation:"
 
 
 INCIDENT_STATES = ("pending", "investigating", "review", "failed")
+MAX_FAILURE_REASON_CHARS = 300
+
+
+def _failure_reason(last_error: str | None) -> str | None:
+    """The first line of a delivery's last error, short enough to show a reader.
+
+    A database driver appends the statement and its parameters on later lines; the first line
+    is the message, and that is all an analyst or reviewer is shown.
+    """
+    lines = (last_error or "").strip().splitlines()
+    if not lines:
+        return None
+    reason = lines[0].strip()
+    if len(reason) > MAX_FAILURE_REASON_CHARS:
+        reason = reason[: MAX_FAILURE_REASON_CHARS - 3] + "..."
+    return reason or None
+
+
 MAX_LIST_LIMIT = 100
+# Far past any list a reviewer pages through, and far inside PostgreSQL's bigint.
+MAX_LIST_OFFSET = 1_000_000
 
 
 def _derive_key(prefix: str, source: str) -> str:
@@ -486,8 +506,24 @@ class Database:
                     .order_by(reports.c.revision)
                 )
             ]
+            # Why a revision failed lives on its dead-lettered delivery. Without it a reader of
+            # the incident sees "failed" and has to ask whoever can read the worker's logs.
+            reasons = {
+                int(row.investigation_revision): _failure_reason(row.last_error)
+                for row in conn.execute(
+                    select(
+                        event_deliveries.c.investigation_revision, event_deliveries.c.last_error
+                    ).where(
+                        event_deliveries.c.incident_id == incident_id,
+                        event_deliveries.c.status == "dead",
+                    )
+                )
+            }
             incident["investigations"] = [
-                _row(r)
+                {
+                    **_row(r),
+                    "failure_reason": reasons.get(r.revision) if r.status == "failed" else None,
+                }
                 for r in conn.execute(
                     select(investigation_revisions)
                     .where(investigation_revisions.c.incident_id == incident_id)
@@ -514,7 +550,7 @@ class Database:
         """
         if state is not None and state not in INCIDENT_STATES:
             raise ValueError("invalid incident state")
-        if not 1 <= limit <= MAX_LIST_LIMIT or offset < 0:
+        if not 1 <= limit <= MAX_LIST_LIMIT or not 0 <= offset <= MAX_LIST_OFFSET:
             raise ValueError("invalid page")
         ticket_count = (
             select(func.count())

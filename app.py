@@ -241,7 +241,17 @@ elif view == "Incident":
         if pending:
             st.info("Investigation is queued or running. Refresh to load the worker's report.")
         elif incident["state"] == "failed":
-            st.warning("The investigation failed. Check the worker and request a new revision.")
+            last = max(investigations, key=lambda item: item["revision"], default=None)
+            reason = (last or {}).get("failure_reason")
+            if reason:
+                st.warning(
+                    f"Investigation revision {last['revision']} failed. The worker recorded "
+                    "this reason; fix it, then request a new revision."
+                )
+                # The text comes from an exception: show it verbatim, never as markdown.
+                st.code(reason, language=None)
+            else:
+                st.warning("The investigation failed. Check the worker and request a new revision.")
         if st.button("Request investigation revision", disabled=not ANALYST_TOKEN or pending):
             try:
                 response = httpx.post(

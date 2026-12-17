@@ -125,6 +125,43 @@ def _incident_view(monkeypatch, tmp_path, *, allow: bool):
     return app, posts
 
 
+def test_a_failed_incident_shows_the_reason_the_api_reports(monkeypatch, tmp_path):
+    import httpx
+
+    failed = {
+        **_incident_with_ticket_draft(),
+        "state": "failed",
+        "reports": [],
+        "investigations": [
+            {"revision": 1, "status": "failed", "failure_reason": "older reason"},
+            {
+                "revision": 2,
+                "status": "failed",
+                "failure_reason": "artifact model version does not match the incident envelope",
+            },
+        ],
+    }
+    monkeypatch.setenv("FABGUARD_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("FABGUARD_MODEL", str(tmp_path / "missing.joblib"))
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-fixture-012345")
+    monkeypatch.delenv("FABGUARD_UI_ALLOW_APPROVE", raising=False)
+
+    def fake_get(url, headers=None, timeout=None):
+        return httpx.Response(200, json=failed, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("Incident").run()
+    app.text_input[0].set_value(failed["id"]).run()
+    click(app, "Load / refresh incident")
+
+    assert not app.exception
+    assert any("revision 2 failed" in item.value for item in app.warning)
+    shown = [block.value for block in app.code]
+    assert "artifact model version does not match the incident envelope" in shown
+    assert "older reason" not in shown
+
+
 def test_ui_without_opt_in_has_no_approve_button_and_never_uses_the_reviewer_token(
     monkeypatch, tmp_path
 ):

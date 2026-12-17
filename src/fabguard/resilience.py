@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import psycopg
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from .llm import ProviderConfigurationError, TransientLLMError
 
@@ -19,6 +20,9 @@ _CONNECTION_ERRORS = (
     psycopg.InterfaceError,
     OperationalError,
     InterfaceError,
+    # Every pooled connection stayed busy for ``pool_timeout``. The database may be healthy, but
+    # this process could not reach it, and the same request can succeed a moment later.
+    PoolTimeoutError,
 )
 
 

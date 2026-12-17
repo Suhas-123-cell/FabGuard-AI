@@ -415,6 +415,69 @@ def test_resumed_attempt_gets_a_fresh_deadline() -> None:
     assert state["result"]["status"] == "ready_for_review"
 
 
+class LeaseLost(RuntimeError):
+    pass
+
+
+def test_a_lease_lost_during_a_node_discards_that_nodes_result() -> None:
+    """The check after a node is what stops a worker that lost its lease mid-call.
+
+    Another worker owns the revision by then, so this one must not checkpoint the planner's
+    output on top of it. The check before the node cannot see this: the lease was still held.
+    """
+    pytest.importorskip("langgraph")
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from fabguard.graph import GraphRunContext
+
+    llm = ScriptedLLM([draft_decision()])
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage()]), llm), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "lease-lost"}, "recursion_limit": 20}
+
+    def lost_once_the_provider_answered() -> None:
+        if llm.requests:
+            raise LeaseLost("lease expired while the provider call was running")
+
+    with pytest.raises(LeaseLost):
+        graph.invoke(
+            {"request": evidence().model_dump(mode="json")},
+            config=config,
+            context=GraphRunContext(
+                ensure_owned=lambda: None, confirm_owned=lost_once_the_provider_answered
+            ),
+        )
+
+    assert len(llm.requests) == 1
+    saved = graph.get_state(config)
+    assert "planner" not in saved.values.get("trace", [])
+    assert "result" not in saved.values
+    assert saved.next == ("planner",)
+
+
+def test_without_a_separate_confirmation_the_guard_runs_on_both_sides_of_a_node() -> None:
+    pytest.importorskip("langgraph")
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from fabguard.graph import GraphRunContext
+
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage()]), ScriptedLLM([draft_decision()])),
+        checkpointer=InMemorySaver(),
+    )
+    calls: list[int] = []
+    state = graph.invoke(
+        {"request": evidence().model_dump(mode="json")},
+        config={"configurable": {"thread_id": "both-sides"}, "recursion_limit": 20},
+        context=GraphRunContext(ensure_owned=lambda: calls.append(1)),
+    )
+
+    nodes_run = len(state["result"]["trace"]) - 1  # the last trace entry is the outcome
+    assert state["result"]["status"] == "ready_for_review"
+    assert len(calls) == 2 * nodes_run
+
+
 def test_verifier_rejects_numbers_invented_in_prose() -> None:
     bad = report().model_copy(
         update={
