@@ -21,6 +21,7 @@ Failures follow the dataset README (Qiu et al. 2006).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,10 @@ from .signals import FEATURE_COLUMNS, extract_features
 from .train import Candidate, _build_estimator, anomaly_scores
 
 URL = "https://phm-datasets.s3.amazonaws.com/NASA/4.+Bearings.zip"
+# SHA-256 of the archive that URL served on 2026-10-15 (1,075,597,174 bytes), the copy the
+# published IMS numbers were computed from. A download or a hand-placed copy that differs is
+# refused before it is unpacked.
+ARCHIVE_SHA256 = "21001ac266c465f5d345ec42d7b508c6a6328487fd9d4d7774422dd5ea10ad83"
 SAMPLE_RATE_HZ = 20_000
 SNAPSHOT_MINUTES = 10  # nominal spacing; recorded time is counted in snapshots, not calendar time
 STOP_HOURS = 12.0
@@ -91,15 +96,47 @@ def snapshot_time(name: str) -> datetime:
     return datetime.strptime(name, "%Y.%m.%d.%H.%M.%S")
 
 
-def download(destination: Path) -> Path:
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_archive(path: Path, expected: str = ARCHIVE_SHA256) -> Path:
+    """Refuse an archive that is not the pinned one, before anything unpacks it."""
+    actual = _sha256(path)
+    if actual != expected:
+        raise ValueError(
+            f"{path} is not the pinned IMS archive: SHA-256 {actual}, expected {expected}. "
+            "Delete it to download again, or replace it with a copy that matches."
+        )
+    return path
+
+
+def download(destination: Path, *, url: str = URL, expected: str = ARCHIVE_SHA256) -> Path:
+    """Return the verified archive, downloading it if it is not already in ``destination``."""
     target = destination / "bearings.zip"
     if target.exists():
-        return target
+        return verify_archive(target, expected)
     destination.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix(".part")
-    request = urllib.request.Request(URL, headers={"User-Agent": "FabGuard-AI/0.1"})
-    with urllib.request.urlopen(request, timeout=120) as response, partial.open("wb") as sink:
-        shutil.copyfileobj(response, sink, 1 << 20)
+    request = urllib.request.Request(url, headers={"User-Agent": "FabGuard-AI/0.1"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response, partial.open("wb") as sink:
+            shutil.copyfileobj(response, sink, 1 << 20)
+    except OSError as exc:
+        partial.unlink(missing_ok=True)
+        raise OSError(
+            f"could not download the IMS archive from {url}: {exc}. Put a copy at {target}; "
+            f"it is checked against SHA-256 {expected} before it is unpacked."
+        ) from exc
+    try:
+        verify_archive(partial, expected)
+    except ValueError:
+        partial.unlink()
+        raise
     partial.replace(target)
     return target
 

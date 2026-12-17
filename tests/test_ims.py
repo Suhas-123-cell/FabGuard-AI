@@ -7,9 +7,11 @@ import pytest
 
 from fabguard.alerting import AlertRule
 from fabguard.ims import (
+    ARCHIVE_SHA256,
     COLUMNS,
     TESTS,
     causal_alarm,
+    download,
     episodes,
     score_bearing,
     snapshot_features,
@@ -163,3 +165,44 @@ def test_relative_features_ignore_sensor_gain():
     assert len(columns) == len(RELATIVE_FEATURE_COLUMNS)
     np.testing.assert_allclose(table.loc[0, columns], table.loc[1, columns], rtol=1e-9)
     assert table[[c for c in columns if "band_share" in c]].sum(axis=1).round(9).eq(1).all()
+
+
+def _sha256(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_the_pinned_archive_digest_is_a_sha256():
+    assert len(ARCHIVE_SHA256) == 64 and set(ARCHIVE_SHA256) <= set("0123456789abcdef")
+
+
+def test_an_archive_already_on_disk_is_checked_before_it_is_used(tmp_path):
+    (tmp_path / "bearings.zip").write_bytes(b"the real archive")
+
+    assert download(tmp_path, expected=_sha256(b"the real archive")) == tmp_path / "bearings.zip"
+    with pytest.raises(ValueError, match="not the pinned IMS archive"):
+        download(tmp_path, expected=_sha256(b"something else"))
+    with pytest.raises(ValueError, match="not the pinned IMS archive"):
+        download(tmp_path)  # the default is the pinned digest of the real 1 GB archive
+
+
+def test_a_download_is_kept_only_if_it_matches_the_pinned_digest(tmp_path):
+    served = tmp_path / "served.zip"
+    served.write_bytes(b"archive bytes")
+    good, bad = tmp_path / "good", tmp_path / "bad"
+
+    target = download(good, url=served.as_uri(), expected=_sha256(b"archive bytes"))
+    assert target.read_bytes() == b"archive bytes"
+
+    with pytest.raises(ValueError, match="not the pinned IMS archive"):
+        download(bad, url=served.as_uri(), expected=_sha256(b"other bytes"))
+    assert list(bad.iterdir()) == []  # neither the archive nor a partial file is left behind
+
+
+def test_a_failed_download_says_where_to_put_a_copy(tmp_path):
+    missing = (tmp_path / "missing.zip").as_uri()
+
+    with pytest.raises(OSError, match="Put a copy at .*bearings.zip"):
+        download(tmp_path / "data", url=missing)
+    assert list((tmp_path / "data").iterdir()) == []
