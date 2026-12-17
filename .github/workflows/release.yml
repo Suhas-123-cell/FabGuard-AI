@@ -1,11 +1,13 @@
 name: Release
 
 # Push a tag such as v0.2.0 from a commit that is on main and whose pyproject.toml version matches.
-# The image is built for linux/amd64 and linux/arm64 and pushed to GHCR by digest only. That exact
-# digest is then Trivy-scanned and executed on both architectures, and smoke-tested on amd64, and
-# only after all of that does it receive its semver and sha tags and a GitHub build-provenance
-# attestation (the BuildKit SBOM and max-mode provenance are part of the push); then a GitHub
-# release is created with generated notes. CI scans and smoke-tests a separate build of the same
+# Two images are built for linux/amd64 and linux/arm64 and pushed to GHCR by digest only: the full
+# image (every process) and the slim one (API, worker and init; the Dockerfile's `slim` target),
+# which is published under the same tags with a -slim suffix. Those exact digests are then
+# Trivy-scanned and executed on both architectures, and smoke-tested together on amd64 in the roles
+# compose.yaml gives them, and only after all of that do they receive their semver and sha tags and
+# a GitHub build-provenance attestation each (the BuildKit SBOM and max-mode provenance are part of
+# the push); then a GitHub release is created with generated notes. CI scans and smoke-tests a separate build of the same
 # commit, so the release does not rely on it. The tag must be on main, and CI
 # must have succeeded on that commit (so tag after CI is green). Releasing does not deploy anything:
 # the AWS deploy is a separate, manual workflow (deploy-aws.yml).
@@ -76,6 +78,7 @@ jobs:
       attestations: write
     outputs:
       digest: ${{ steps.push.outputs.digest }}
+      slim_digest: ${{ steps.push_slim.outputs.digest }}
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,67 +127,124 @@ jobs:
           cache-from: type=gha,scope=release-image
           cache-to: type=gha,mode=max,scope=release-image
 
-      - name: Trivy scan of the pushed digest, amd64 and arm64 (fails on fixable CRITICAL/HIGH)
+      # The image compose.yaml runs for the API, the worker and init. Same repository, its own digest.
+      - name: Build and push the slim target by digest (no release tag yet)
+        id: push_slim
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: slim
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.stamp.outputs.created }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=release-image-slim
+          cache-to: type=gha,mode=max,scope=release-image-slim
+
+      # A pushed digest names a multi-arch index. Pulling the index twice with a different --platform
+      # leaves it to the image store which architecture `docker save` then writes, so each platform's
+      # own manifest digest is looked up in the index and that single-platform image is what gets
+      # pulled, checked, saved, scanned and run.
+      - name: Resolve the per-platform manifests of both digests
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          SLIM_DIGEST: ${{ steps.push_slim.outputs.digest }}
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/manifests.tsv"
+          for entry in "full $DIGEST" "slim $SLIM_DIGEST"; do
+            read -r name digest <<< "$entry"
+            index=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Manifest}}')
+            for platform in linux/amd64 linux/arm64; do
+              child=$(jq -r --arg os "${platform%/*}" --arg arch "${platform#*/}" \
+                '.manifests[] | select(.platform.os == $os and .platform.architecture == $arch) | .digest' \
+                <<< "$index")
+              if ! [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::$name image $digest has no single $platform manifest (got '$child')"
+                exit 1
+              fi
+              printf '%s\t%s\t%s\n' "$name" "$platform" "$child" >> "$RUNNER_TEMP/manifests.tsv"
+            done
+          done
+          cat "$RUNNER_TEMP/manifests.tsv"
+
+      - name: Trivy scan of both pushed images, amd64 and arm64 (fails on fixable CRITICAL/HIGH)
         run: |
           set -euo pipefail
           mkdir -p runs
-          for platform in linux/amd64 linux/arm64; do
-            docker pull --quiet --platform "$platform" "$IMAGE@$DIGEST"
-            docker save "$IMAGE@$DIGEST" -o runs/image.tar
-            echo "::group::trivy $platform"
+          while IFS=$'\t' read -r name platform child; do
+            docker pull --quiet --platform "$platform" "$IMAGE@$child"
+            got=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE@$child")
+            if [ "$got" != "$platform" ]; then
+              echo "::error::$IMAGE@$child is $got, expected $platform"; exit 1
+            fi
+            docker save "$IMAGE@$child" -o runs/image.tar
+            echo "::group::trivy $name $platform ($child)"
             make scan SCAN_TAR=runs/image.tar
             echo "::endgroup::"
-          done
+          done < "$RUNNER_TEMP/manifests.tsv"
 
-      # The arm64 image is built under QEMU and was never executed anywhere else. Import every
-      # entry point once on each architecture, from the digest that will be published.
-      - name: Run the pushed digest on amd64 and arm64
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+      # The arm64 images are built under QEMU and were never executed anywhere else. Import the entry
+      # points both images share once on each architecture, from the manifests that will be published.
+      - name: Run both pushed images on amd64 and arm64
         run: |
           set -euo pipefail
-          for platform in linux/amd64 linux/arm64; do
-            docker pull --quiet --platform "$platform" "$IMAGE@$DIGEST"
+          while IFS=$'\t' read -r name platform child; do
+            docker pull --quiet --platform "$platform" "$IMAGE@$child"
             docker run --rm --platform "$platform" --read-only --tmpfs /tmp --cap-drop ALL \
-              --security-opt no-new-privileges --entrypoint python "$IMAGE@$DIGEST" -c \
-              "import platform, fabguard, fabguard.api, fabguard.worker, fabguard.initialize; print(platform.machine(), 'ok')"
-          done
+              --security-opt no-new-privileges --entrypoint python "$IMAGE@$child" -c \
+              "import platform, fabguard, fabguard.api, fabguard.worker, fabguard.initialize; print('$name', platform.machine(), 'ok')"
+          done < "$RUNNER_TEMP/manifests.tsv"
 
       # The same end-to-end test CI runs on its own build (ingest, investigate, approve), now on the
-      # amd64 image that will be released. compose.yaml runs init, api and worker from the slim
-      # image (FABGUARD_SLIM_IMAGE, default fabguard-ai:local-slim, which does not exist on this
-      # runner) and the UI from FABGUARD_IMAGE. The release publishes only the runtime image, which
-      # contains everything the slim image does, so both variables point at the pushed digest: every
-      # service then runs the bytes that are about to be tagged.
-      - name: Compose smoke test of the pushed digest (amd64)
+      # amd64 images that will be released, each in the role compose.yaml gives it: init, API and
+      # worker from the slim digest (FABGUARD_SLIM_IMAGE), the UI from the full one (FABGUARD_IMAGE).
+      - name: Compose smoke test of the pushed digests (amd64)
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          SLIM_DIGEST: ${{ steps.push_slim.outputs.digest }}
           SMOKE_BUILD: "0"
           SMOKE_OBSERVABILITY: "0"
         run: |
           docker pull --quiet --platform linux/amd64 "$IMAGE@$DIGEST"
-          FABGUARD_IMAGE="$IMAGE@$DIGEST" FABGUARD_SLIM_IMAGE="$IMAGE@$DIGEST" scripts/smoke_test.sh
+          docker pull --quiet --platform linux/amd64 "$IMAGE@$SLIM_DIGEST"
+          FABGUARD_IMAGE="$IMAGE@$DIGEST" FABGUARD_SLIM_IMAGE="$IMAGE@$SLIM_DIGEST" scripts/smoke_test.sh
 
-      - name: Apply the release tags to the scanned digest
+      - name: Apply the release tags to the scanned digests
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          SLIM_DIGEST: ${{ steps.push_slim.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          args=()
+          args=() slim_args=()
           while IFS= read -r tag; do
-            [ -n "$tag" ] && args+=(--tag "$tag")
+            [ -n "$tag" ] || continue
+            args+=(--tag "$tag")
+            slim_args+=(--tag "$tag-slim")
           done <<< "$TAGS"
           docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+          docker buildx imagetools create "${slim_args[@]}" "$IMAGE@$SLIM_DIGEST"
           docker buildx imagetools inspect "$IMAGE@$DIGEST"
+          docker buildx imagetools inspect "$IMAGE@$SLIM_DIGEST"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest build provenance (slim image)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push_slim.outputs.digest }}
           push-to-registry: true
 
   github-release:
@@ -201,19 +261,22 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           DIGEST: ${{ needs.image.outputs.digest }}
+          SLIM_DIGEST: ${{ needs.image.outputs.slim_digest }}
           VERSION: ${{ needs.image.outputs.version }}
         run: |
           set -euo pipefail
           flags=()
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${flags[@]}" \
-            --notes "Container image (linux/amd64, linux/arm64), with BuildKit SBOM and provenance attestations:
+            --notes "Container images (linux/amd64, linux/arm64), with BuildKit SBOM and provenance attestations:
 
           \`\`\`
-          docker pull ${IMAGE}:${VERSION}
-          # immutable reference
+          docker pull ${IMAGE}:${VERSION}        # every process, the UI and monitor included
+          docker pull ${IMAGE}:${VERSION}-slim   # API, worker and init only
+          # immutable references
           ${IMAGE}@${DIGEST}
+          ${IMAGE}@${SLIM_DIGEST}
           \`\`\`
 
-          Verify the GitHub build-provenance attestation with \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO}\`.
+          Verify a GitHub build-provenance attestation with \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO}\` (or the slim digest).
           "
