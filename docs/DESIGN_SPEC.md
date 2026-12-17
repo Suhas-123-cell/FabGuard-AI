@@ -238,9 +238,10 @@ fabguard-ai/
 The tree above is the layout the plan called for. The repository now also contains the following;
 the modules for the other rigs and for live monitoring (`ims.py`, `paderborn.py`, `ferrara.py`,
 `monitor.py`, `alerting.py`, `calibration.py`) came with the later evaluations.
+The API also gained `GET /v1/incidents`, which lists incidents by state so a reviewer can find the ones waiting.
 
 ```text
-Dockerfile, .dockerignore, compose.yaml   # one image for every process; the local stack
+Dockerfile, .dockerignore, compose.yaml   # one Dockerfile, two targets (slim, runtime); the local stack
 Makefile                                  # make help lists the targets
 src/fabguard/observability.py             # logs, request ids, Prometheus metrics
 src/fabguard/resilience.py                # tells infrastructure failures from domain failures
@@ -249,7 +250,7 @@ scripts/                                  # smoke test and its helpers
 deploy/k8s/                               # kustomize base and overlays
 deploy/observability/                     # Prometheus, alert rules, Grafana
 deploy/terraform/                         # AWS: ECS Fargate, RDS, EFS, ALB (never applied)
-.github/workflows/                        # ci, release, codeql, k8s, terraform, deploy-aws
+.github/workflows/                        # ci, release, codeql, k8s, terraform, deploy-aws, chaos
 docs/DEVOPS.md                            # what each operations layer was checked against
 ```
 

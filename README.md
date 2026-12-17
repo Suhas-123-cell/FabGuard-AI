@@ -16,6 +16,13 @@ The recording is of the Streamlit UI on a laptop with the UORED dataset, the tra
 has none of those, so the Quickstart below cannot reproduce it; "Run the system" can show the same
 alarm-to-ticket path without the dataset.
 
+FabGuard replays recorded bearing vibration and audio, scores one-second windows with a small
+local detector, and produces a cited inspection report behind human ticket approval. It can also
+monitor a live stream from any sensor or microphone a capture tool can read, against that
+machine's own baseline. It controls no equipment. Container, Kubernetes and AWS (Terraform)
+deployment code exists; the AWS code has been validated statically and has never been applied to an
+AWS account ([Operations](#operations)).
+
 ## Quickstart
 
 Needs Python 3.12 and [uv](https://docs.astral.sh/uv/). No dataset download, database or API key.
@@ -45,13 +52,6 @@ make up          # UI http://127.0.0.1:8501, API http://127.0.0.1:8000; `make do
 
 Then follow [See alarm to ticket without the dataset](#see-alarm-to-ticket-without-the-dataset): a
 synthetic alarm goes through the worker to a report, and a reviewer token approves it.
-
-FabGuard replays recorded bearing vibration and audio, scores one-second windows with a small
-local detector, and produces a cited inspection report behind human ticket approval. It can also
-monitor a live stream from any sensor or microphone a capture tool can read, against that
-machine's own baseline. It controls no equipment. Container, Kubernetes and AWS (Terraform)
-deployment code exists; the AWS code has been validated statically and has never been applied to an
-AWS account ([Operations](#operations)).
 
 ## What is actually here
 
@@ -197,9 +197,9 @@ or a contact microphone), not a room microphone.
 Python 3.12 is the tested runtime. Raw data, run directories, WAV listening copies, and trained
 models are intentionally ignored by Git.
 
-```bash
-uv sync --extra dev --python 3.12
+Set up as in the Quickstart (`uv sync --extra dev --python 3.12`), then:
 
+```bash
 # About 835 MB: 60 pinned CSV files from Mendeley Data v5.
 uv run fabguard-download
 
@@ -213,9 +213,6 @@ uv run fabguard-train \
   --run-dir runs/uored-v5-seed17 \
   --report-dir reports/model-evaluation
 
-uv run fabguard-evaluate --provider offline --output-dir runs/investigation-eval
-uv run pytest -q
-
 # Other rigs: about 5.5 GB and 1.1 GB of downloads, processed into data/.
 uv run fabguard-paderborn
 uv run fabguard-ims
@@ -223,44 +220,24 @@ uv run fabguard-ims
 uv run fabguard-ferrara
 ```
 
-The investigation worker defaults to Groq when run directly. Set `FABGUARD_LLM_API_KEY` in `.env`
-and keep `FABGUARD_LLM_MODEL=openai/gpt-oss-20b`; the worker then uses Groq for planner and report
-calls. The Compose stack defaults to the offline provider instead, so it starts without a key. The
-adapter uses strict JSON Schema output, a per-call timeout, and one transient retry (skipped once the worker has been told to stop). Run
-`fabguard-evaluate --provider groq` only when intentionally spending provider quota. The explicit
-`offline` provider remains available for deterministic tests and local recovery checks; it is never
-presented as a trained language model. A provider outage is retried by the worker, not turned into a
-report.
+The investigation worker defaults to Groq when run directly: set `FABGUARD_LLM_API_KEY` in `.env`
+and keep `FABGUARD_LLM_MODEL=openai/gpt-oss-20b`. The Compose stack defaults to the offline provider
+instead, so it starts without a key. Run `fabguard-evaluate --provider groq` only when intentionally
+spending provider quota. The `offline` provider is for deterministic tests and local recovery
+checks and is never presented as a trained language model. A provider outage is retried by the
+worker, not turned into a report.
 
-Runtime setup with Docker. This starts with no configuration; the database password and the three
-role tokens default to public placeholder values that are for a laptop only (set your own in the
-environment or `.env` for anything else). The API refuses to start with a placeholder token
-(`insecure-local-*` or `example-*`) unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, which the
-Compose defaults rely on and a real deployment must never set. Besides PostgreSQL and the four app
-services, Compose runs `db-roles`, a one-shot job that creates three data-only database roles after
-`init` has migrated as the owner, each with per-table grants and nothing more: `fabguard_app` for the
-API (the only role that can insert approvals and tickets), `fabguard_worker` for the worker, and
-`fabguard_ui` for the UI and the monitor (the replay command uses the same role). The users and
-LOCAL-ONLY default passwords are `FABGUARD_RUNTIME_DB_USER`/`_PASSWORD`, `FABGUARD_WORKER_DB_USER`/`_PASSWORD`
-and `FABGUARD_UI_DB_USER`/`_PASSWORD`. With `make up-observability` it also runs `alert-sink`, a local
-webhook that receives Alertmanager's notifications:
+`make up` needs no configuration: the database password and the three role tokens default to public
+placeholder values for a laptop only, and the API refuses to start with them unless
+`FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, which Compose sets and a real deployment must never set.
+The UI has no login; by default it shows no Approve button, and a reviewer approves through the API
+as below. How Compose is built (the services, the three database roles, ports, the Linux uid
+setting, the model needed only by the Replay page, `FABGUARD_UI_ALLOW_APPROVE`) is in
+[docs/DEVOPS.md](docs/DEVOPS.md#docker-compose). To feed the stack from a live stream:
 
 ```bash
-make up                                 # mkdir -p runs data; docker compose up -d --build
-# UI http://127.0.0.1:8501, API http://127.0.0.1:8000; `make down` stops it
 ffmpeg ... -f s16le - | docker compose run --rm -T monitor - --rate 48000 --modality vibration --submit
 ```
-
-The model is needed only by the UI Replay page and `fabguard-replay`; the API, worker and migrations
-start without it, and the Replay page shows a warning until `fabguard-train` has written
-`runs/<run>/model.joblib` (and its `.sha256`). The UI has no login. By default the Compose UI holds
-the producer and analyst tokens but neither the reviewer token nor an LLM key, and shows no Approve
-button. Setting `FABGUARD_UI_ALLOW_APPROVE` in the shell that runs Compose passes it the reviewer
-token and enables the button (a local demo bound to 127.0.0.1 only); by default a reviewer approves
-through the API, as below. Compose uses the offline LLM provider unless you export
-`FABGUARD_LLM_PROVIDER` and a key. On Linux,
-`make up` runs the containers as your uid; plain `docker compose` needs
-`FABGUARD_UID=$(id -u) FABGUARD_GID=$(id -g)` (see the comments in `compose.yaml`).
 
 Or run each process directly:
 
@@ -298,7 +275,7 @@ default tokens from `compose.yaml`; replace them if you set your own.
 API=http://127.0.0.1:8000
 docker compose exec -T ui python - < scripts/smoke_seed_event.py | jq .event > /tmp/event.json
 
-# 1. Producer: ingest the alarm. Every write needs an Idempotency-Key of 8 to 200 characters (193 for an approval).
+# 1. Producer: ingest the alarm. Every write needs an Idempotency-Key of 8 to 200 characters (193 for an approval); an event key may not start with `investigation:` nor an investigation key with `event:`, which the server uses for keys it derives.
 curl -sS -X POST $API/v1/events \
   -H "Authorization: Bearer insecure-local-producer-token" \
   -H "Idempotency-Key: demo-event-0001" -H "Content-Type: application/json" \
@@ -308,6 +285,9 @@ ID=$(jq -r .incident.id /tmp/created.json)
 # 2. Reviewer (or analyst): wait for the worker, then read the report. Poll until reports is not empty.
 curl -sS $API/v1/incidents/$ID -H "Authorization: Bearer insecure-local-reviewer-token" \
   | jq '.reports[] | {revision, status}'
+# Without an ID, list what is waiting (newest first; state review with ticket_count 0 is not yet approved):
+curl -sS "$API/v1/incidents?state=review&limit=20" -H "Authorization: Bearer insecure-local-reviewer-token" \
+  | jq '.incidents[] | {id, state, ticket_count}'
 
 # 3. Reviewer: approve that report revision. Repeating the call with the same key returns the same ticket.
 curl -sS -X POST $API/v1/incidents/$ID/approve \
@@ -316,7 +296,7 @@ curl -sS -X POST $API/v1/incidents/$ID/approve \
   -d '{"report_revision": 1, "action": "create_internal_ticket"}'
 ```
 
-Paste `$ID` into the UI's Incident view to read the same report. A stale `report_revision` is a 409, a producer
+In the UI's Incident view, press "List incidents" and pick one (or paste `$ID`) to read the same report. A stale `report_revision` is a 409, a producer
 or analyst token on `/approve` is a 403, and an `Idempotency-Key` that is missing or malformed is a
 400 or 422. `make smoke` runs the same sequence (and more) against a throwaway project; it deletes
 that project afterwards.
@@ -335,12 +315,12 @@ runs behind each claim. In short:
   `make up-observability` (Prometheus, Alertmanager to a local webhook, Grafana) and `make smoke`
   (a throwaway Compose project; synthetic evidence, so it does not test the detector) were run.
 - CI (`ci.yml`: lint, secret scan, tests with PostgreSQL, observability rules, audit, both amd64
-  images, Trivy, smoke test), `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub on the
-  latest commit. `release.yml`, `deploy-aws.yml` and the weekly `chaos.yml` have never run on GitHub,
+  images, Trivy, smoke test), `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub; the
+  commit and run ids are in [Last verified](docs/DEVOPS.md#last-verified). `release.yml`, `deploy-aws.yml` and the weekly `chaos.yml` have never run on GitHub,
   so no release, SBOM or attestation exists.
 - Kubernetes: the local overlay ran on kind; the production overlay only renders and validates.
-  AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written and statically validated, with
-  an offline plan of 137 resources; **it has never been applied to an AWS account**
+  AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written, statically validated and
+  planned offline; **it has never been applied to an AWS account**
   ([deploy/terraform/README.md](deploy/terraform/README.md)).
 - The image still carries Debian findings that have no fix yet, nothing pages a person, and there
   are no production traffic or SLO measurements. See DEVOPS.md, "Not here".
@@ -360,7 +340,9 @@ The application can draft an inspection ticket; only a caller holding the review
 it. That token maps to one configured identity (`FABGUARD_REVIEWER_SUBJECT`, default `local-reviewer`),
 so the audit trail records that the reviewer role approved, not which person: everyone who shares the
 token is the same reviewer. Telling people apart needs a per-user credential layer (OIDC or one key
-per reviewer) in front of the API, which is not built. The
+per reviewer) in front of the API, which is not built. An incident's `state` stays `review`
+after an approval: the tickets, not the state, record the outcome, so "awaiting approval" means
+state `review` with no ticket (`ticket_count` 0 in `GET /v1/incidents`). The
 checks that reject unsafe actions in model output are phrase lists and can be bypassed by a phrasing
 they do not list; human approval is the control that holds. The Streamlit UI has no login and must
 not be exposed on a shared network.
