@@ -334,9 +334,15 @@ runs behind each claim. In short:
 - CI (`ci.yml`: lint and type check, secret scan, tests with PostgreSQL, observability rules, audit,
   both amd64 images, Trivy, and a smoke test that also stops the database and follows the alert),
   `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub; the commit and run ids are in
-  [Last verified](docs/DEVOPS.md#last-verified). `release.yml` and `deploy-aws.yml` have never run,
-  so no release, SBOM or attestation exists.
-- Kubernetes: the local overlay ran on kind; the production overlay only renders and validates.
+  [Last verified](docs/DEVOPS.md#last-verified).
+- `release.yml` was rehearsed and then run for the pre-release
+  [`v0.1.0-rc.1`](https://github.com/Suhas-123-cell/FabGuard-AI/releases/tag/v0.1.0-rc.1): both
+  images for amd64 and arm64 on GHCR, each scanned, run and smoke-tested before it was tagged,
+  with an SBOM and a build-provenance attestation that `gh attestation verify` accepts. No final
+  version has been cut. `deploy-aws.yml` has never run.
+- Kubernetes: the local overlay runs on kind in CI on every push, including a database outage the
+  worker must ride out and a stuck rollout that must not raise a false alert; the production
+  overlay only renders and validates.
   AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written, statically validated and
   planned offline (mock credentials and a local stand-in for STS, so no request reached AWS);
   **it has never been applied to an AWS account**

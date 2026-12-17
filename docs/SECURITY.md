@@ -27,4 +27,5 @@ fix yet.
 
 ## Supported versions
 
-Only the current `main` branch. No release has been published.
+Only the current `main` branch. The one published version, the pre-release `v0.1.0-rc.1`, is a
+release candidate and gets no fixes of its own.

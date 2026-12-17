@@ -145,13 +145,16 @@ its check count are in `docs/DEVOPS.md`, Last verified.
 - This Prometheus config uses Compose service names. For Kubernetes,
   `deploy/k8s/examples/monitoring` is an example Prometheus that discovers the api and worker pods,
   relabels them to `job="fabguard-api"` and `job="fabguard-worker"` and loads the same rules file
-  (`deploy/k8s/hack/monitoring.sh`; see `deploy/k8s/README.md` for what was observed). It has no
-  Alertmanager, so there alerts are visible in the Prometheus UI only. No ServiceMonitor is shipped.
+  (`deploy/k8s/hack/monitoring.sh`). It scrapes only pods that are `Running`, so a rollout stuck
+  on a bad image does not read as an outage; `deploy/k8s/hack/monitoring-test.sh` checks that on
+  kind in CI. It has no Alertmanager, so there alerts are visible in the Prometheus UI only. No ServiceMonitor is shipped.
   On AWS the Terraform `observability` module creates CloudWatch alarms instead; see
   `deploy/terraform/README.md`.
 - The rules have been unit-tested with `promtool` and loaded by a live Prometheus. Two of them were
   exercised by real outages: `FabGuardDatabaseUnreachableFromApi` (the `SMOKE_CHAOS` phase, in every
-  CI run) and `FabGuardWorkerDown` (a worker stopped on purpose, on an earlier tree). Of the six
+  CI run) and `FabGuardWorkerDown` (a worker stopped by hand on the smoke stack: firing after
+  141 s, delivered to the webhook, resolved after the worker was started; one run, recorded
+  under "Last verified" in `docs/DEVOPS.md`). Of the six
   alerts the inhibit rules hold back, only `FabGuardWorkerDown` was observed being withheld, and
   that alert was posted by the test, not raised by Prometheus. The
   `Watchdog` fires on every stack. The others have not been exercised by a real fault.

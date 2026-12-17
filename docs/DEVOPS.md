@@ -82,7 +82,7 @@ are in [RUNTIME.md](RUNTIME.md), one section per row.
 
 ```mermaid
 flowchart LR
-  dev["Developer<br/>pre-commit: ruff, gitleaks"] -->|"pull request"| ci
+  dev["Developer<br/>pre-commit: ruff, mypy, gitleaks"] -->|"pull request"| ci
   subgraph ci["ci.yml (also on push to main)"]
     direction TB
     lint["lint: ruff, shellcheck,<br/>actionlint, hadolint, compose"]
@@ -120,111 +120,146 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 | Container image | **run** | Two Dockerfile targets, `slim` (API, worker, init) and `runtime` (everything, for the UI and the monitor). Both built, hadolint clean, and ran in their roles in Compose and on kind. Built for arm64 on the laptop and for amd64 on GitHub. Trivy found no *fixable* CRITICAL/HIGH in either; it does report CRITICAL and HIGH findings that have no fix yet, the same on both (see [Container image](#container-image)). |
 | Docker Compose | **run** | `make smoke` passed against the live stack, including Prometheus, Alertmanager (delivery of a synthetic alert to the local webhook receiver) and Grafana, on the laptop and in CI. Both ran it with `SMOKE_CHAOS=1`, which stops PostgreSQL and follows the outage through readiness, the alert, its notification and recovery. |
 | CI (`ci.yml`) | **run** on GitHub | All 8 jobs green on a pushed `main` commit: both image targets built for amd64, the tests with PostgreSQL, the Trivy gate on both images and the Compose smoke test with its database outage. Each job's command was also run locally. |
-| Release (`release.yml`) | **unrun** | No tag pushed, so the workflow never ran. Tag-verification logic checked in bash; the CI-success query and the per-platform manifest lookup were run by hand (see [Release](#release)). Nothing built, pushed or attested. |
-| Observability | stack **run**; 2 of 15 alerts fired for real | Live Prometheus, Alertmanager and Grafana. All 15 alert rules have unit tests. Two have fired on a real fault: `FabGuardDatabaseUnreachableFromApi` in every smoke run (laptop and CI), and `FabGuardWorkerDown` once, on an earlier revision. The same phase checks that the database alert is the first notification and that a worker-down alert is inhibited while it fires. `Watchdog` always fires; the other 12 rules are covered by unit tests only. |
-| Kubernetes, local overlay | **run** | Deployed on kind on the laptop (replay to approved ticket, NetworkPolicy, HPA, on an earlier revision) and by `k8s.yml` on a GitHub runner (the deploy and probe job passed, and an API restart dropped no requests). The API, the worker and the migration Job run the `slim` image and the UI runs `runtime`; that split ran on the laptop and on the runner. |
+| Release (`release.yml`) | **run** on GitHub | Rehearsed on `main` and then run for the tag `v0.1.0-rc.1`: both images built for amd64 and arm64, pushed by digest, scanned, executed on both architectures, smoke-tested, tagged and attested, and a GitHub pre-release created. The images were then pulled anonymously on the laptop and both attestations verified. No final (non-pre-release) version has been cut. |
+| Observability | stack **run**; 2 of 15 alerts fired on a real fault | Live Prometheus, Alertmanager and Grafana. All 15 alert rules have unit tests. Two have fired on a real fault: `FabGuardDatabaseUnreachableFromApi` in every smoke run (laptop and CI), and `FabGuardWorkerDown` when the worker was stopped by hand on the laptop. The smoke run also checks that the database alert is the first notification and that a worker-down alert is inhibited while it fires. `Watchdog` always fires; the other 12 rules are covered by unit tests only. |
+| Kubernetes, local overlay | **run** | Deployed to kind by `k8s.yml` on a GitHub runner: install with migrations first, probes, the per-workload database roles, the two-image upgrade, an API restart that dropped no request, a one-minute PostgreSQL outage the worker rode out without a restart, and a stuck rollout that raised no Down alert in the example Prometheus. The API, the worker and the migration Job run the `slim` image and the UI runs `runtime`. |
 | Kubernetes, production overlay | **validated** | Renders, passes kubeconform and a Trivy policy scan. Never applied. |
-| AWS Terraform | **validated** | fmt, validate, a mock-provider apply (`terraform test`), tflint, Checkov and Trivy config. Never applied. |
+| AWS Terraform | **validated** | fmt, validate, a mock-provider apply (`terraform test`), tflint, Checkov, Trivy config and an offline plan against a local stand-in for STS. Never applied. |
 | `terraform.yml`, `k8s.yml`, `codeql.yml` | **run** on GitHub | Green on a pushed `main` commit. `terraform.yml` never plans or applies. |
 | `deploy-aws.yml` | **unrun** | actionlint only. Needs an AWS account and `AWS_DEPLOY_ROLE_ARN`. |
-| Security and supply chain | **run** | Scanners ran on a laptop and in CI; CodeQL and Dependabot version updates ran on GitHub. SBOM and attestations (`release.yml`) have not run. |
+| Security and supply chain | **run** | Scanners ran on a laptop and in CI; CodeQL and Dependabot version updates ran on GitHub. The release run produced a BuildKit SBOM and provenance for each image and a GitHub build-provenance attestation for each, and both attestations were verified from the laptop. A ruleset protects `main` and the `dev` Environment exists; Dependabot alerts and private vulnerability reporting are still off. |
 
 ### Last verified
 
-Every row in the two tables below was observed on one commit, **`6d25864`** (2026-12-17), the last
-commit that changed code, workflows or infrastructure. The laptop is Apple Silicon (aarch64) with
+Every row in the tables below was observed on one commit, **`f1c8038`** (2026-12-17), which is
+also the commit the tag `v0.1.0-rc.1` points at. The laptop is Apple Silicon (aarch64) with
 Colima, Python 3.12 and uv; the amd64 results are GitHub's. `git status` was clean when the laptop
 run started, and only documentation was edited in the working tree while it ran.
 
-A commit cannot contain evidence about itself, so the commit that adds this page is not `6d25864`
-and is not covered by these rows. Commits after `6d25864` changed documentation only. If
-`git log 6d25864..HEAD --stat` shows anything else, this section is out of date for those files.
+Three later commits are not documentation only, and none of them changes behaviour: `d74fb9a`
+corrected the text of one alert annotation (the runbook of `FabGuardInfrastructureErrors`) and
+the same text in its rule unit test, `974b7e3` reworded two comments in `deploy-aws.yml`, and
+`c9f85da` updated the image sizes quoted in a comment at the top of the `Dockerfile`. On
+`c9f85da`, which contains all three, CI
+([50146099700](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50146099700)),
+Kubernetes
+([50146099594](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50146099594)) and CodeQL
+([50146099607](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50146099607)) ran green,
+and `make obs-validate`, `make lint-workflows` and `make lint-docker` passed on the laptop;
+nothing else below was repeated for them. (CI also ran green on `d74fb9a`,
+[50145200720](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50145200720); its
+Kubernetes run and the CI run of `974b7e3` were cancelled by the next push, which is what the
+workflows' concurrency setting does.)
+A commit cannot contain evidence about itself, so the commit that adds this page is not covered
+either. If `git log c9f85da..HEAD --stat` shows anything but documentation, this section is out
+of date for those files.
 
-**GitHub Actions, on `6d25864`.**
+**GitHub Actions, on `f1c8038`.**
 
 | Workflow | Run | Result |
 |---|---|---|
-| CI | [50069114288](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114288) | success, all 8 jobs |
-| CI, tests | same run | 404 passed, 3 skipped, 78.90% branch coverage (floor 73%) |
-| CI, smoke with a database outage (linux/amd64) | same run, job 154362139144 | SMOKE TEST PASSED (95 checks) |
-| CI, Trivy gate | same run, job 154362139143 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
-| Terraform | [50069114274](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114274) | success, all 5 jobs |
+| CI | [50138290430](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290430) | success, all 8 jobs |
+| CI, tests | same run | 432 passed, 3 skipped, 79.65% branch coverage (floor 73%) |
+| CI, smoke with a database outage (linux/amd64) | same run, job 154606332307 | SMOKE TEST PASSED (98 checks) |
+| CI, Trivy gate | same run, job 154606332280 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
+| Terraform | [50138290972](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290972) | success, all 5 jobs |
 | Terraform, mock apply | same run | `terraform test`: 5 passed, 0 failed |
 | Terraform, Checkov | same run | 445 passed, 0 failed, 29 skipped |
-| Kubernetes | [50069114461](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114461) | success: render, validate and policy scan, then deploy to kind |
-| Kubernetes, two images | same run, job 154359880690 | on upgrade the migration Job, the API and the worker moved to the new `slim` tag and the UI to the new `runtime` tag |
-| Kubernetes, rollout | same job | 2583 requests during an API restart, none failed |
-| CodeQL | [50069114309](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114309) | success: python and actions |
-| Dependabot Updates | [50069373054](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069373054) and two more | success |
-| Release, AWS deploy | none | never run |
+| Kubernetes | [50138290206](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290206) | success: render, validate and policy scan, then deploy to kind (job 154603885286) |
+| Kubernetes, two images | same job | on upgrade the migration Job, the API and the worker moved to the new `slim` tag and the UI to the new `runtime` tag |
+| Kubernetes, rollout | same job | 2455 requests during an API restart, none failed |
+| Kubernetes, database outage | same job | PostgreSQL away for 60 s: the worker logged that it was retrying, reached the database 2 s after PostgreSQL was ready, same pod, same container, restart count 0 |
+| Kubernetes, stuck rollout | same job | both new pods stuck on a missing image; for 180 s the old pods stayed the only scrape targets, all up, and neither Down alert was pending or firing |
+| CodeQL | [50138290927](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290927) | success: python and actions |
+| Dependabot Updates | [50138553019](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138553019) and three more | success |
+| Release, rehearsal (Run workflow on `main`) | [50140324367](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50140324367) | success in about 10 minutes: both targets built for amd64 and arm64 and pushed by digest, scanned, checked, run on both architectures and smoke-tested; the tag, attestation and release steps skipped, as designed |
+| Release, tag `v0.1.0-rc.1` | [50142527082](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50142527082) | success, all 3 jobs: the same steps, then the tags `0.1.0-rc.1` and `sha-f1c8038` (and both with `-slim`), two attestations and a GitHub [pre-release](https://github.com/Suhas-123-cell/FabGuard-AI/releases/tag/v0.1.0-rc.1) |
+| AWS deploy | none | never run |
 
-**Laptop, on `6d25864`.**
+**The published release, checked from the laptop.** Without credentials the registry serves
+`0.1.0-rc.1`, `0.1.0-rc.1-slim`, `sha-f1c8038` and `sha-f1c8038-slim`, each an index with
+linux/amd64 and linux/arm64, and answers 404 for `0.1` and `latest` (a pre-release gets neither).
+The full image is `sha256:4422143dc9f7c00d73fffae11c2e05d6626b9287eaf0ebd47b8998e33053336d` and
+the slim one `sha256:e47628aeee0a447cf337df4b617ae4ad62090797f8c98c9b19cf42bee0708418`.
+Both were pulled (arm64), `scripts/check_images.sh` passed on the pair, and both carry the
+version `0.1.0-rc.1` and the revision `f1c8038`. The Compose smoke test, run on those two
+digests without a build (`SMOKE_BUILD=0`), passed natively on arm64 (77 checks).
+`gh attestation verify` succeeded for each
+digest: SLSA provenance v1, signed for `release.yml` at `refs/tags/v0.1.0-rc.1`, commit
+`f1c8038`, on a GitHub-hosted runner.
+
+**Laptop, on `f1c8038`.**
 
 | Check | Command | Result |
 |---|---|---|
-| Tests with PostgreSQL | `make test-pg` | 406 passed, 1 skipped, 78.95% branch coverage |
-| Tests without PostgreSQL | `uv run pytest -q` | 366 passed, 41 skipped |
+| Tests with PostgreSQL | `make test-pg` | 434 passed, 1 skipped, 79.70% branch coverage |
+| Tests without PostgreSQL | `uv run pytest -q` | 394 passed, 41 skipped |
 | Lint | `make lint` | no findings (ruff, mypy on 15 files, shellcheck, actionlint, hadolint); 16 pinned images agree |
 | Compose files | `docker compose config -q`, alone and with `compose.ui-approve.yaml` | both valid |
 | Observability | `make obs-validate` | 15 rules, rule tests pass, `amtool` accepts the config (2 inhibit rules), 36 queries ok |
 | Compose smoke test | `make smoke` | SMOKE TEST PASSED (77 checks) |
-| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (95 checks) |
-| Image targets | `scripts/check_images.sh` on `slim` and `runtime` | passed |
+| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (98 checks) |
+| A real worker-down outage | the smoke stack kept up (`SMOKE_KEEP=1`), then `docker stop` on the worker | `FabGuardWorkerDown` pending after 20 s, firing after 141 s, at the webhook after 153 s; inactive 20 s after the worker was started again, and the webhook was told it resolved after 59 s |
+| Image targets | `scripts/check_images.sh` on `slim` and `runtime` | passed; 110.8 MB and 271.5 MB (arm64) |
 | Image vulnerability gate | `make scan`, both images | no fixable CRITICAL or HIGH |
 | Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 75 HIGH in each |
-| Image SBOM | `make scan SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0` | CycloneDX 1.7, 202 components |
+| Image SBOM | `make scan SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0` | CycloneDX 1.7, 199 components |
 | Dependency audit | `make audit` | no known vulnerabilities, 4 advisories ignored |
-| Secret scan | `make secrets` | no leaks in the history (118 commits) |
+| Secret scan | `make secrets` | no leaks in the history (131 commits) |
 | Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 5 passed |
 | Terraform lint | `tflint --recursive` (0.66.0) | no issues |
 | Terraform scanners | Checkov 3.4.15; Trivy 0.77.0 config | 445 passed, 0 failed, 29 skipped; 0 HIGH or CRITICAL |
+| Terraform offline plan | `terraform plan` on `envs/dev`, mock keys, a local stand-in for STS | 139 to add by default, 145 with `egress_mode=vpc_endpoints`, 148 with `private_aws_endpoints = true`; the stand-in logged `GetCallerIdentity` and nothing else |
 | Kubernetes manifests | `make k8s-validate` | 27 resources valid in each of base, local, production; 7 in the monitoring example; no HIGH or CRITICAL policy finding |
 
 **How to read the rows.**
 
-- One run each. Nothing here is a repeat series, and timings are not recorded.
-- The local images are arm64. The amd64 images were built, scanned and run only by GitHub.
+- One run each. Nothing here is a repeat series, and apart from the alert timings above no
+  timing is recorded.
+- The local images are arm64. The amd64 images were built, scanned and run only by GitHub. The
+  release's arm64 images were built under QEMU on GitHub and run both there and on the laptop.
 - The test skips: `tests/test_real_data.py` needs the downloaded dataset and the trained model,
   which CI does not have (3 skipped there); the laptop has them and skips only the `bge` embedder
   test. Without PostgreSQL the PostgreSQL-gated tests skip too. Every test uses the offline LLM
   provider.
 - The Trivy gate passes `--ignore-unfixed`: "no fixable" is not an empty report. The 77 findings
   without a fix are Debian 12.15 packages (68 `affected`, 8 `fix_deferred`, 1 `will_not_fix`); see
-  [Container image](#container-image). The count moves with the vulnerability database: the same
-  Debian layer read 71 HIGH earlier the same day.
+  [Container image](#container-image). The count moves with the vulnerability database.
 - The outage phase stops PostgreSQL: `/readyz` answers 503 while `/livez` stays 200,
   `FabGuardDatabaseUnreachableFromApi` goes pending, then firing, and reaches the webhook; no
   `FabGuardWorkerDown` notification arrives before it; a worker-down alert posted to Alertmanager
-  is reported as inhibited and is not delivered; and the receiver is told the database alert
-  resolved after PostgreSQL returns. 18 of the 95 checks belong to this phase.
-- `terraform test` applies `envs/dev` against mock providers. It is not a plan and not AWS; see
-  [AWS (Terraform)](#aws-terraform).
-- `make secrets` reads the git history, not the working tree.
+  is reported as inhibited and is not delivered; the receiver is told the database alert
+  resolved after PostgreSQL returns; and the worker is still the same container, never
+  restarted, and investigates a new revision. 21 of the 98 checks belong to this phase.
+- `terraform test` applies `envs/dev` against mock providers, and the offline plan talks to a
+  stand-in. Neither is AWS; see [AWS (Terraform)](#aws-terraform).
+- `make secrets` reads the git history of every ref, not the working tree.
 - The four ignored advisories are for orjson, each with its reason in the `audit` target.
 
-**Observed before `6d25864` and not repeated on it.** These are history, not current evidence:
+**Observed before `f1c8038` and not repeated on it.** These are history, not current evidence:
 
-- The two-image install on a laptop kind cluster, on the tree that became `0fab33b`, two commits
-  earlier (`6d25864` changed no manifest and no script it uses): install, the two-image upgrade,
-  the `IMAGE`-only fallback, the worker's metrics endpoint from the `slim` image, and
-  `rollout-test.sh` (2549 requests, none failed). GitHub's run above is on `6d25864`.
+- The two Kubernetes fault tests on a laptop kind cluster, on the working tree before it was
+  committed: `outage-test.sh` and `monitoring-test.sh` passed, and `monitoring-test.sh` failed, as
+  it should, on a copy of the scrape configuration without the pod-phase filter (the stuck pods
+  became targets and read down). GitHub's run above is on `f1c8038`.
+- The full manual kind exercise, several revisions earlier: a replayed recording reached review
+  and an approval created a ticket, NetworkPolicy allowed exactly the intended flows, Pod
+  Security rejected a non-compliant pod, the HPA scaled the API from 1 to 2 under load, and the
+  worker exited within a second of SIGTERM.
+- The two-image install on a laptop kind cluster with the `IMAGE`-only fallback.
 - Three checks that a check can fail, each on a modified copy: the manifest policy scan (a copy of
   the API Deployment without its security context failed with KSV-0014), `check_pins.py` outside a
   git checkout (a `git archive` export passed), and the two graph tests for a lease lost during a
   node (both fail when the post-node ownership check is removed).
-- A real worker-down outage (`FabGuardWorkerDown` fired about 135 s after a worker was stopped).
-- The full manual kind exercise: replay to ticket, NetworkPolicy, Pod Security, HPA, SIGTERM.
-- An offline `terraform plan` of `envs/dev` (137 resources for the defaults), before the mirror
-  repository was added.
 - The README's "See alarm to ticket without the dataset" recipe by hand (`make smoke` runs the same
   sequence on every run).
 - Checks of tool behaviour rather than of this tree: `docker buildx imagetools create` keeps an
-  index digest when it copies (against a local registry), the per-platform manifest lookup used by
-  `release.yml` (against a public multi-arch image), and the AWS CLI image running as uid 10001 on
-  a read-only root filesystem.
+  index digest when it copies (against a local registry), and the AWS CLI image running as uid
+  10001 on a read-only root filesystem.
 
-**Not run at all:** `release.yml` and `deploy-aws.yml` on GitHub; anything against an AWS account;
-any run against a real LLM provider; a gitleaks scan of the working tree.
+**Not run at all:** `deploy-aws.yml` on GitHub; anything against an AWS account; a real LLM
+provider in any deployed stack (every run above uses the offline provider); a gitleaks scan of
+the working tree; a final release (only the `v0.1.0-rc.1` pre-release exists).
 
 ## Container image
 
@@ -258,10 +293,9 @@ different commands; Compose, Kubernetes and ECS each define the check per servic
 `.dockerignore` is an allow-list. The `bge` extra is not installed, so the image uses the `hash`
 embedder.
 
-**Size, measured 2026-12-17** on a local build (arm64, Colima), before the latest dependency-free
-changes to the Dockerfile's comments. `runtime`:
-`docker images` reports 1.26 GB on disk, `docker image inspect` Size is 274084417 bytes (274 MB) and
-`/opt/venv` is 741 MB. `slim`: 550 MB on disk, Size 113452018 bytes (113 MB) and `/opt/venv` 214 MB.
+**Size, measured 2026-12-17** on a local build of `f1c8038` (arm64, Colima). `runtime`:
+`docker images` reports 1.24 GB on disk, `docker image inspect` Size is 271475753 bytes (271 MB) and
+`/opt/venv` is 720 MB. `slim`: 525 MB on disk, Size 110841823 bytes (111 MB) and `/opt/venv` 192 MB.
 (The inspect size is the image store's size, not the uncompressed layer total that `docker images`
 shows.) The `runtime` virtualenv is mostly pyarrow, scipy, pandas, scikit-learn, numpy, matplotlib
 and streamlit; the data-pipeline dependencies are in `runtime` because `fabguard-train` and
@@ -390,14 +424,13 @@ says nothing about detection quality.
 
 **Status: run.** The smoke test passed locally, with and without `SMOKE_CHAOS=1`, and in the CI
 smoke job on a GitHub-hosted Linux runner (amd64); the check counts and the commit are in
-[Last verified](#last-verified). These are single runs, not a repeat series. An earlier version of
-the test read the rule list once and failed 2 of 4
-runs because Prometheus had not yet evaluated every rule group; it now polls until all rules report
-health `ok`. Alertmanager's delivery is checked for a synthetic alert posted to it, and the
+[Last verified](#last-verified). These are single runs, not a repeat series. The test polls the
+rule list until every rule reports health `ok`, because Prometheus has not evaluated every rule
+group when it first answers. Alertmanager's delivery is checked for a synthetic alert posted to it, and the
 `SMOKE_CHAOS=1` phase checks that Prometheus's own rule firing reaches the webhook (see
 [Observability](#observability)). Plain `make smoke` leaves that phase out; the CI job sets
-`SMOKE_CHAOS=1`. On an earlier revision a worker stopped on purpose exited 0 and `FabGuardWorkerDown` fired
-about 135 s later. Not covered: a Linux developer host with a bind-mounted `runs/` (the
+`SMOKE_CHAOS=1`. A worker stopped by hand on the same stack exited 0, and `FabGuardWorkerDown`
+fired and reached the webhook (Last verified). Not covered: a Linux developer host with a bind-mounted `runs/` (the
 Linux uid case was simulated on a VM-local directory owned by uid 1001), `docker compose up
 --no-build` against a registry image, and a browser session against the UI (it was driven through
 Streamlit's `AppTest` and the replay command inside the container).
@@ -428,25 +461,26 @@ pull-request run. Jobs:
 | `secrets` | gitleaks over the full history with `.github/gitleaks.toml` | `make secrets` |
 | `test` | pytest with branch coverage against a pgvector service container, fail under 73% | `make test-pg` |
 | `observability` | promtool config, rules and rule unit tests; `amtool check-config` on the Alertmanager config; dashboard and alert queries checked against the real metric classes | `make obs-validate` |
-| `audit` | pip-audit of the locked runtime dependencies | `make audit` |
+| `audit` | pip-audit of the locked runtime dependencies. pip-audit and its own dependencies are a dependency group in `uv.lock`, run from it in a throwaway environment; the group is not installed in the images or the dev environment | `make audit` |
 | `image` | Buildx build of both Dockerfile targets (`runtime` and `slim`), linux/amd64, GitHub Actions layer cache, `scripts/check_images.sh` on the pair, both saved as artifacts | `make build`, `docker build --target slim`, `scripts/check_images.sh` |
 | `scan` | Trivy 0.77.0 on the `runtime` image: SARIF to code scanning (not for fork PRs), then fail on fixable CRITICAL/HIGH; the same gate on the `slim` image | `make scan`, `make scan SCAN_TAR=...` |
 | `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery | `SMOKE_CHAOS=1 make smoke` |
 
-Also: `.pre-commit-config.yaml` (ruff, hygiene hooks, gitleaks; `pre-commit install` to use it),
+Also: `.pre-commit-config.yaml` (ruff, mypy on the runtime modules, hygiene hooks, gitleaks;
+`pre-commit install` to use it; it does not run shellcheck, actionlint or hadolint, which `make lint` does),
 `.github/dependabot.yml` (uv, github-actions, docker, docker-compose and Terraform, weekly and
 grouped), `CODEOWNERS` and a pull-request template. Tool images in the `Makefile` are pinned by
 digest and run through Docker, so besides Docker and uv nothing needs installing. Dependabot cannot
 see those pins; bump them by hand.
 
 `make setup` installs the locked dev environment. `make format` applies ruff. The Docker-based tool
-targets (`lint-shell`, `lint-workflows`, `lint-docker`, `obs-validate`, `tf-validate`) bind-mount
+targets (`lint-shell`, `lint-workflows`, `lint-docker`, `secrets`, `scan`, `obs-validate`,
+`tf-validate`) bind-mount
 the checkout; outside CI they first check that Docker can see it and stop with a message that
 says so if it cannot (Colima and Lima share only `$HOME` by default).
 
-The database-outage phase used to live in a separate weekly workflow that never ran, because its
-alert waited 3 minutes. The alert now waits 1 minute, the phase takes about 3, and it runs in the
-`smoke` job on every push and pull request.
+The database-outage phase takes about 3 minutes (its alert waits 1) and runs in the `smoke` job
+on every push and pull request.
 
 mypy checks the runtime modules, not the whole tree: `follow_imports = "silent"` and
 `ignore_missing_imports` keep it to FabGuard's own code, and the tests, `app.py` and the training
@@ -463,35 +497,47 @@ lowest-covered modules are the data-preparation and training commands (`train`, 
 
 ## Release
 
-**What exists.** `.github/workflows/release.yml`, triggered by a `v*` tag. `verify` requires a
+**What exists.** `.github/workflows/release.yml`, triggered by a `v*` tag (or by hand, as a
+rehearsal; see below). `verify` requires a
 semantic-version tag, a commit that is an ancestor of `origin/main`, a tag equal to the
-`pyproject.toml` version (0.1.0), and a successful `ci.yml` run on the tagged commit
+`pyproject.toml` version (0.1.0; a pre-release suffix such as `-rc.1` is allowed), and a successful `ci.yml` run on the tagged commit
 (`gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success`), so a red commit cannot
 be published. `image` builds both targets (`runtime` and `slim`) for `linux/amd64` and `linux/arm64`
 under QEMU and pushes each to `ghcr.io/suhas-123-cell/fabguard-ai` by digest only, with a BuildKit
 SBOM and max-mode provenance. A pushed digest names a multi-arch index, so the workflow looks up
 each platform's own manifest digest in it and pulls, checks, Trivy-scans (fixable CRITICAL/HIGH) and
-runs that single-platform image, for both targets on both architectures. The amd64 pair then passes
+runs that single-platform image, for both targets on both architectures. On the amd64 pair
+`scripts/check_images.sh` checks the contents, and both must carry the version and the commit in
+their labels. The amd64 pair then passes
 the Compose smoke test (without the observability profile), `slim` as init, API and worker and
 `runtime` as the UI. Only then are the tags `<version>`, `<major>.<minor>` and `sha-<short>` applied
 to the `runtime` digest, the same tags with a `-slim` suffix to the `slim` digest, and a GitHub
 build-provenance attestation created for each, so what is published is what was scanned and run.
 `github-release` runs `gh release create --generate-notes` (a pre-release if the tag has a hyphen)
-with the pull command and immutable digest.
+with the pull command and immutable digest. A pre-release tag such as `v0.1.0-rc.1` gets
+`<version>` and `sha-<short>` only: `<major>.<minor>` and `latest` are not moved by it.
+
+"Run workflow" on `main` is a rehearsal: the same jobs on the same commit rules, with the steps
+that make a release (tags, attestations, the GitHub release) skipped. It leaves untagged digests
+in the GHCR package and nothing else. Run it before a tag and after a change to the workflow.
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0         # after bumping pyproject.toml if needed
-docker pull ghcr.io/suhas-123-cell/fabguard-ai:0.1.0
+gh workflow run release.yml --ref main           # rehearsal: nothing is tagged, attested or released
+git tag v0.1.0 && git push origin v0.1.0         # the real thing, once CI is green on that commit
+docker pull ghcr.io/suhas-123-cell/fabguard-ai:0.1.0-rc.1        # the published pre-release
+gh attestation verify --repo Suhas-123-cell/FabGuard-AI \
+  oci://ghcr.io/suhas-123-cell/fabguard-ai@sha256:4422143dc9f7c00d73fffae11c2e05d6626b9287eaf0ebd47b8998e33053336d
 ```
 
-**Status: unrun.** No tag was pushed and nothing was published to GHCR, because that is an action
-on the owner's account. Only the tag-verification regex and the `pyproject.toml` version read were
-checked locally. The CI-success query was run by hand against real runs: it returns 1 for a commit
-with a green CI run and 0 for a commit with no run, but it has not run inside the workflow. The
-per-platform manifest lookup (`imagetools inspect` and `jq`) was run by hand against a public
-multi-arch image and returned the arm64 manifest's digest. Untested: the arm64 build under QEMU (every dependency may not have an aarch64
-wheel), SBOM and provenance generation, the attestation push and `gh release create`. Consumers can
-verify the attestation with `gh attestation verify`; the repository does not enforce that anywhere.
+**Status: run**, as a pre-release. The rehearsal and then the tag `v0.1.0-rc.1` both ran green
+on GitHub ([Last verified](#last-verified)): the arm64 build under QEMU, the SBOM and provenance,
+the per-platform manifest lookup, the scans, the runs on both architectures, the smoke test of
+the pushed digests, the tags, both attestations and `gh release create`. From the laptop the
+images pull without credentials, pass `scripts/check_images.sh`, carry the version and commit
+labels, and `gh attestation verify` accepts both digests. Not done: a final version (`v0.1.0`
+has not been tagged, so `0.1` and `latest` do not exist), a second release (so nothing shows how
+an upgrade between two published versions behaves), and any enforcement: consumers can verify an
+attestation, and nothing in this repository requires it before a deploy.
 
 ## Observability
 
@@ -522,8 +568,9 @@ evaluated, and Grafana served the provisioned dashboard. All 15 alerts have prom
 series that must fire and one that must not). Two also fired for real. `FabGuardDatabaseUnreachableFromApi`
 goes pending, then firing, reaches Alertmanager and the webhook, and resolves after PostgreSQL comes
 back, in the `SMOKE_CHAOS=1` phase of the smoke test, which the CI smoke job runs on every push
-(Last verified). `FabGuardWorkerDown` fired about 135 s after a worker was stopped on purpose, on an
-earlier revision. `Watchdog` fires on every stack and the smoke test requires it. The other 12 rules
+(Last verified). `FabGuardWorkerDown` fired 141 s after the worker was stopped by hand on the
+smoke stack, reached the webhook, and resolved after the worker was started again (Last
+verified; one run, by hand, not part of the smoke test). `Watchdog` fires on every stack and the smoke test requires it. The other 12 rules
 have not been exercised by a real fault. `FabGuardReadinessFailing` evaluates the last minute of
 503s, so it clears about a minute after the last one (it is covered by promtool cases only). The
 Streamlit UI exports no metrics, so no alert watches it. The thresholds are starting points for a
@@ -602,24 +649,26 @@ repository **by digest**, which is what the release scans, tests and attests; a 
 `make k8s-validate` also runs Trivy's Kubernetes policies over the manifests and fails on a HIGH or
 CRITICAL finding (removing `readOnlyRootFilesystem` from a copy of the API Deployment made it fail).
 
+`k8s.yml` validates the manifests and then, on a kind cluster on the runner, installs the local
+overlay with `deploy.sh`, checks probes, roles and the two-image upgrade, and runs three tests
+that break something on purpose: `rollout-test.sh` (an API restart under load must drop no
+request), `outage-test.sh` (PostgreSQL away for a minute: the worker must retry in its own
+process, reach the database again and not restart) and `monitoring-test.sh` (with the example
+Prometheus installed, a rollout stuck on an image that does not exist must leave the old pods as
+the only scrape targets and raise neither Down alert).
+
 **Status.** `make k8s-validate` is **run** (Last verified): base, local and production render and pass
-kubeconform against Kubernetes 1.34 schemas (27 resources each; the monitoring example renders 7). The local overlay was **run** on
-kind (v0.33.0) three ways. On an earlier revision, by hand (node v1.34.11): all rollouts completed in about 16 s on a warm VM, `/livez`, `/readyz` and `/metrics` behaved as specified, a replayed recording reached review
-through the worker and an approval created a ticket, NetworkPolicy allowed exactly the intended
-flows, Pod Security rejected a non-compliant pod, the HPA scaled the API from 1 to 2 under load once
-metrics-server was installed, and the worker exited within a second of SIGTERM. That full manual exercise has not been repeated.
-Since then the worker's liveness and startup probes moved to `/livez` and its
-`terminationGracePeriodSeconds` became 60, and two shorter runs covered the changed manifests:
-`deploy.sh` plus `rollout-test.sh` on a laptop kind cluster on an earlier revision (migration Job
-completed, api, worker and ui rolled out, 1073 requests during an API restart, none failed; not
-repeated on the laptop since the three-role change), and
-the same two scripts on a GitHub runner on every push that touches the manifests (the latest run
-and its request count are in [Last verified](#last-verified); it is on the tree with the three
-database roles, the `wait_for_db.py` schema gate and the two images). The two-image install was
-also run on a laptop kind cluster: install, an upgrade that moved the migration Job, the API and the
-worker to a new `slim` tag and the UI to a new `runtime` tag, the `IMAGE`-only fallback, and
-`rollout-test.sh` (Last verified). Those runs do not repeat the replay-to-ticket, NetworkPolicy, Pod Security,
-HPA or SIGTERM checks. The production overlay is **unrun**: it has never been applied, EFS, ingress-nginx, cert-manager and
+kubeconform against Kubernetes 1.34 schemas (27 resources each; the monitoring example renders 7).
+The local overlay is **run** on kind (v0.33.0) by `k8s.yml` on a GitHub runner, on every push that
+touches the manifests, the source, the image or the alert rules: `deploy.sh` (the migration Job,
+the roles Job, then the Deployments), the probes of the API and the worker, the check that each
+workload logs in with its own data-only role, the upgrade that moves the migration Job, the API
+and the worker to a new `slim` tag and the UI to a new `runtime` tag, and the three fault tests
+above. The latest run and its numbers are in [Last verified](#last-verified). That job does not
+replay a recording to an approved ticket and does not test the NetworkPolicy flows, the Pod
+Security rejection, the HPA or SIGTERM; those were checked by hand on a laptop kind cluster on an
+earlier revision and are listed in Last verified as history, not as current evidence. The
+production overlay is **unrun**: it has never been applied, EFS, ingress-nginx, cert-manager and
 the External Secrets flow are untested, and every `REPLACE` marker is a placeholder.
 
 A long database outage looks different here than under Compose: after five minutes of
@@ -696,11 +745,10 @@ applies the root against mock providers so those expressions run; it fails on th
 are invented, so it tests the wiring between modules, not AWS, and it does not test IAM policy
 content (policy documents are data sources, which the mock replaces).
 
-An offline `terraform plan` of `envs/dev` with mock credentials and a local stand-in for the single
-STS call was rendered for an earlier revision (137 resources for the default variables) and not for
-this one; details are in [deploy/terraform/README.md](../deploy/terraform/README.md). A first plan
-attempt with mock credentials did make one real STS `GetCallerIdentity` call, which was rejected
-with a 403; no real credentials were involved. **Unrun**, and unobserved, because there is no AWS account behind this:
+An offline `terraform plan` of `envs/dev` was rendered for this revision with mock credentials
+and a local stand-in for the single STS call: 139 resources to add for the default variables, 145
+with `egress_mode=vpc_endpoints` and 148 with `private_aws_endpoints = true`; no request went to
+AWS. Details are in [deploy/terraform/README.md](../deploy/terraform/README.md). **Unrun**, and unobserved, because there is no AWS account behind this:
 Fargate creating `/app/data` under a read-only root, EFS access points with IAM authorisation, the
 secret injection syntax, Cloud Map registration, autoscaling and circuit-breaker behaviour, every
 alarm, the IAM sufficiency of the deploy role, `deploy-aws.yml` and the pgvector version RDS ships
@@ -747,7 +795,7 @@ access logs, single-AZ database by default, no staging or production environment
 | Control | Where | Status |
 |---|---|---|
 | Base and tool images pinned by digest | `Dockerfile`, `compose.yaml`, `Makefile` | validated |
-| Actions pinned to full commit SHAs, `permissions: {}` per workflow | `.github/workflows/` | validated (SHAs resolved with `gh api`). A convention of this repository, not enforced by a repository setting: see [GitHub settings not configured](#github-settings-not-configured) |
+| Actions pinned to full commit SHAs, `permissions: {}` per workflow | `.github/workflows/` | validated (SHAs resolved with `gh api`). A convention of this repository, not enforced by a repository setting: see [GitHub settings](#github-settings) |
 | Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
 | Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks in the full history (Last verified); seven historical `generic-api-key` false positives (six dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
@@ -756,8 +804,8 @@ access logs, single-AZ database by default, no staging or production environment
 | Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run locally and Checkov again by `terraform.yml` (0 failed checks; Trivy config 0 HIGH/CRITICAL; Last verified); kubeconform run; Pod Security enforcement run on kind (an earlier revision) |
 | Static analysis | `.github/workflows/codeql.yml` (python and actions, weekly and on push and PR) | run on GitHub (Last verified); findings not reviewed beyond the green result |
 | Dependency updates | `.github/dependabot.yml` | run on GitHub: Dependabot Updates runs succeeded and Dependabot pull requests are open (the review of those is outside this page). Dependabot *alerts* and *security* updates are disabled in the repository settings (read with `gh api` on 2026-12-17), so GitHub does not surface known-vulnerable dependencies on the repository; version updates are on, and `make audit` is the check that looks at the locked dependencies |
-| SBOM, provenance attestation | `release.yml` (both images, BuildKit SBOM and provenance, GitHub attestation); `deploy-aws.yml` (CycloneDX SBOM artifact and GitHub attestation for the ECR digest, a separate build from the release) | unrun |
-| No stored cloud credentials | GitHub OIDC role trusted only for a job with the `environment:<name>` subject of this repository and a `job_workflow_ref` of `deploy-aws.yml` on `main` | validated, never assumed. Another workflow file or ref cannot assume it; a push to `main` can change that workflow, and `main` is unprotected: see [GitHub settings not configured](#github-settings-not-configured) |
+| SBOM, provenance attestation | `release.yml` (both images, BuildKit SBOM and provenance, GitHub attestation); `deploy-aws.yml` (CycloneDX SBOM artifact and GitHub attestation for the ECR digest, a separate build from the release) | `release.yml`: run for `v0.1.0-rc.1`, and both attestations verified with `gh attestation verify` (Last verified). `deploy-aws.yml`: unrun |
+| No stored cloud credentials | GitHub OIDC role trusted only for a job with the `environment:<name>` subject of this repository and a `job_workflow_ref` of `deploy-aws.yml` on `main` | validated, never assumed. Another workflow file or ref cannot assume it; a push to `main` can change that workflow, and the ruleset on `main` asks for no review and lets the owner bypass its checks: see [GitHub settings](#github-settings) |
 | Request bodies | API: 413 over 64 KiB, parsed after authentication, 422 bodies never echo input | run in tests |
 | LLM base URL | `FABGUARD_LLM_BASE_URL` must be `https://` (plain `http://` only for localhost) and carry no credentials, and a redirect from the provider is reported, not followed, so the bearer key is never sent in clear text or replayed to another host | run in tests |
 | Model file integrity | `FABGUARD_MODEL_SHA256` pins the digest of `model.joblib`; without it only a sidecar guards against corruption | run in tests; `compose.yaml` (ui, monitor), the Kubernetes `ui.yaml` and the ECS ui and replay tasks pass the pin through when you set it (optional, unset by default), see [below](#model-file-trust-boundary) |
@@ -821,36 +869,39 @@ literal on Kubernetes; `model_sha256` in `terraform.tfvars` on AWS). Unset, a de
 the sidecar. The Compose and AWS rows of the table above are unchanged: those writers still hold
 write access. Only load a model you trained.
 
-### GitHub settings not configured
+### GitHub settings
 
-The release and deploy gates, `CODEOWNERS` and the OIDC trust all assume protected branches and a
-protected GitHub Environment. On the public repository, as read with `gh api` on 2026-12-17, none
-of that is set:
+What is set on the public repository, as read with `gh api` on 2026-12-17:
 
-- `main` has no branch protection and there are no rulesets, so a push to `main` needs no review
-  and no passing check. `.github/CODEOWNERS` (`* @Suhas-123-cell`) is therefore not enforced.
-  The comment in `deploy-aws.yml` says branch protection on `main` is not configured yet; the
-  `main`-ancestry and CI-success checks in `deploy-aws.yml` and `release.yml` are what stand in for it.
-- The only GitHub Environment is `copilot`. `dev`, the one the AWS deploy role's OIDC subject names,
-  does not exist, so no required reviewers or branch policy stand between a workflow run and that
-  role. The role's trust also requires the job to be `deploy-aws.yml` on `main`, which does not
-  depend on the Environment; with `main` unprotected, a push to `main` can still change that file.
-- The repository's Actions settings allow every action and do not require SHA pinning
+- **A ruleset on `main`** (active): the branch cannot be deleted or force-pushed, and a change
+  needs the eight `CI` jobs to pass. The repository admin role is on its bypass list, so the
+  owner's direct pushes still land, each reported by GitHub as a bypass; anyone else, Dependabot
+  included, needs green checks. It does not require a pull request or a review, so
+  `.github/CODEOWNERS` (`* @Suhas-123-cell`) is still not enforced, and the `main`-ancestry and
+  CI-success checks in `deploy-aws.yml` and `release.yml` are what stand in for review.
+- **The Environment `dev`**, the one the AWS deploy role's OIDC subject names, exists and admits
+  only the `main` branch. It has no required reviewers, so nothing human stands between a run of
+  `deploy-aws.yml` on `main` and that role. (`copilot` is the other Environment; this repository
+  does not use it.)
+- Secret scanning and push protection are on. Default workflow permissions are `read`.
+
+What is not set:
+
+- The Actions settings allow every action and do not require SHA pinning
   (`gh api repos/<owner>/<repo>/actions/permissions` returns `"allowed_actions":"all"` and
   `"sha_pinning_required":false`). The workflows pin every action to a commit SHA, but nothing
-  stops a later change from using a tag. Default workflow permissions are `read`.
-- Dependabot alerts are disabled (`gh api repos/<owner>/<repo>/dependabot/alerts` answers 403
-  "Dependabot alerts are disabled for this repository"), which is the setting that shows known-vulnerable
-  dependencies on the repository, and Dependabot security updates are disabled too. Private
-  vulnerability reporting is off (so
-  [SECURITY.md](SECURITY.md) names a fallback). Secret scanning and push protection are on.
+  stops a later change from using a tag.
+- Dependabot alerts are disabled (`gh api repos/<owner>/<repo>/vulnerability-alerts` answers
+  404), which is the setting that shows known-vulnerable dependencies on the repository, and
+  Dependabot security updates are disabled too. Private vulnerability reporting is off (so
+  [SECURITY.md](SECURITY.md) names a fallback).
 
-These are settings only the repository owner can change. Before `AWS_DEPLOY_ROLE_ARN` is set, create
-the Environment `dev` with required reviewers and a deployment branch policy limited to `main`, add
-a ruleset for `main` (pull request required, required status check `CI`, no force push, code owner
-review), require SHA pinning and restrict the allowed actions to the ones the workflows use, and
-turn on Dependabot alerts, Dependabot security updates and private vulnerability reporting. Until then
-treat the OIDC row above as "validated by reading the policy", not as protection.
+These are the owner's settings. Before `AWS_DEPLOY_ROLE_ARN` is set, add required reviewers to
+`dev`, make the ruleset require a pull request with a code-owner review and take the admin role
+off its bypass list, require SHA pinning and restrict the allowed actions to the ones the
+workflows use, and turn on Dependabot alerts, Dependabot security updates and private
+vulnerability reporting. Until then treat the OIDC row above as "validated by reading the
+policy", not as protection.
 
 What is not done: image signatures are not verified at deploy time, approvals cannot be attributed to a person, the UI has no authentication
 and must stay off any shared network, the deploy role is worth the database master credentials and
@@ -887,21 +938,23 @@ response finds its lines.
 
 The Streamlit UI exports no metrics, so no alert watches it. These runbooks were written from the
 code and the rules. Two paths were followed through a real outage: the worker-down path (a worker
-stopped on purpose, on an earlier revision) and the database-unreachable path (the outage phase of
-the smoke test, on every CI run; Last verified).
+stopped by hand; Last verified) and the database-unreachable path (the outage phase of the smoke
+test, on every CI run; Last verified).
 
 ## Not here
 
 - Nothing has been applied to an AWS account. No ECS task, RDS instance or ALB from this repository
   has ever existed. The cost figure is an unverified estimate.
-- Two workflows have never run: `release.yml` (no tag was pushed) and `deploy-aws.yml` (no AWS
-  account; it does nothing without `AWS_DEPLOY_ROLE_ARN`). `ci.yml`, `codeql.yml`, `k8s.yml`,
-  `terraform.yml` and the Dependabot configuration ran on GitHub on `main` ([Last verified](#last-verified)).
-- No branch protection, ruleset or `dev` GitHub Environment exists, so `CODEOWNERS` and the deploy
-  gates are not enforced ([GitHub settings not configured](#github-settings-not-configured)).
+- One workflow has never run: `deploy-aws.yml` (no AWS account; it does nothing without
+  `AWS_DEPLOY_ROLE_ARN`). `ci.yml`, `codeql.yml`, `k8s.yml`, `terraform.yml`, `release.yml` and
+  the Dependabot configuration ran on GitHub ([Last verified](#last-verified)).
+- `main` has a ruleset, but it requires no review and the owner can bypass it, and the `dev`
+  Environment has no required reviewers, so `CODEOWNERS` is not enforced and no person has to
+  approve a deploy. Dependabot alerts and private vulnerability reporting are off
+  ([GitHub settings](#github-settings)).
 - Approvals are attributed to a shared token's configured identity, not to a person.
-- No release has been cut and no image has been pushed to GHCR. SBOMs and attestations do not
-  exist yet.
+- The only release is the pre-release `v0.1.0-rc.1`. No final version has been tagged, and
+  nothing verifies an attestation before an image is deployed.
 - Nothing is ever deleted. Completed and dead rows in `event_deliveries`, the LangGraph checkpoint
   tables (written at every graph node) and the content-addressed artifact files grow without
   bound: there is no retention period, prune job or archive. That is deliberate for a prototype
@@ -917,15 +970,18 @@ the smoke test, on every CI run; Last verified).
   Thirteen of the 15 alert rules have never fired on a real fault.
 - The Kubernetes production overlay is a sketch that has never been applied. kind ran one node;
   multi-node behaviour and multiple worker replicas were not tested.
-- No amd64 build or run was made on this machine (aarch64 only). The amd64 image was built, scanned
-  and smoke-tested only by GitHub Actions, and the multi-arch build in `release.yml` (amd64 and arm64
-  under QEMU) has not run.
+- No amd64 build or run was made on this machine (aarch64 only). The amd64 images were built,
+  scanned and smoke-tested only by GitHub Actions. The release's arm64 images were built under
+  QEMU, where they got an import check only; their smoke test was run by hand on this laptop,
+  once, and is not part of the workflow.
 - The 2 CRITICAL and 75 HIGH Debian findings without a fix are accepted, not suppressed. The two
   CRITICAL ones were read for reachability and the HIGH ones were not (see
   [Container image](#container-image)).
 - No failover test: the checkpointer reconnect was verified by terminating database backends, not by
-  restarting PostgreSQL or an RDS Multi-AZ failover. Worker behaviour with a fully unreachable
-  database is unit-tested with stand-ins only.
+  restarting PostgreSQL under a running investigation or by an RDS Multi-AZ failover. The worker
+  rode out a stopped PostgreSQL for about a minute, idle, in the Compose smoke test and on kind;
+  an outage longer than its five-minute limit, and one that starts in the middle of an
+  investigation, are covered by unit tests with stand-ins only.
 - The trained model and the UORED data are not part of any pipeline here. The image and every
   deployment ship without them, so the UI Replay page needs the model loaded by hand (volume mount
   on Compose, `deploy/k8s/hack/load-assets.sh` on Kubernetes). The tests and the smoke test fit

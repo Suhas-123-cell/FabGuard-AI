@@ -156,8 +156,8 @@ backstop.
   `docs/DEVOPS.md`); and `k8s.yml` on a GitHub runner (the latest run is under "Last verified" in
   `docs/DEVOPS.md`), which ran the `deploy.sh` ordering on kind (`fabguard-init`, then `fabguard-roles`, then the Deployments)
   and passed its step that checks each Deployment's role (not a superuser, drop, alter and delete
-  refused, approvals and tickets insert-only and API-only). It has not been run by hand on a laptop
-  kind cluster since the three-role change. The production overlay needs the same four logins in its
+  refused, approvals and tickets insert-only and API-only). That role check runs on the GitHub
+  runner only. The production overlay needs the same four logins in its
   external Secret.
 - `enableServiceLinks: false` on every pod. Otherwise Kubernetes injects `FABGUARD_API_PORT=tcp://...`
   and similar variables for each Service into the `FABGUARD_` prefix the settings classes read.
