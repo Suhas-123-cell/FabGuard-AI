@@ -52,6 +52,10 @@ data "aws_iam_policy_document" "monitoring_assume" {
   }
 }
 
+# Enhanced Monitoring writes to the log group RDSOSMetrics. RDS creates that group itself, once per
+# account and region, and every instance in the account shares it, so it is not declared here (a
+# second stack, or an account that already has it, would fail to apply). It therefore has no
+# retention and no customer-managed key, and it survives a destroy; the README says so.
 resource "aws_iam_role" "monitoring" {
   count              = var.monitoring_interval_seconds > 0 ? 1 : 0
   name               = "${var.name}-rds-monitoring"

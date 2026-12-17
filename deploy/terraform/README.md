@@ -225,8 +225,11 @@ to it, and run any revision of the migrate family or roll the services to a new 
 role reads every injected secret, including the database master password and the three role
 tokens. A job that assumes the deploy role can therefore run code of its choosing with the master
 database credentials and all of those secrets. The policy does not constrain the image or command
-of what it registers. The trust conditions above, and the protection of `main` and the Environment,
-are the control.
+of what it registers. It can also open the load balancer to any address:
+`ec2:AuthorizeSecurityGroupIngress` on the ALB security group is there so the workflow can admit
+the runner's `/32` for the smoke test, and the policy does not limit the range or the port, so a
+job that assumes the role can add `0.0.0.0/0` and undo `allowed_cidrs`. The trust conditions above,
+and the protection of `main` and the Environment, are the control.
 
 **4. Seed the model and recordings onto EFS.** The model is not in git and the recordings are 811 MB;
 they go through the seed bucket once. Only the replay task (step 7) and a published UI read them, so
@@ -324,7 +327,9 @@ publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
   the services are on mixed revisions until someone runs `aws ecs update-service` (the workflow
   has not been run against a real account, so none of this has been observed). The smoke test needs the
   GitHub runner to reach the ALB, so the workflow temporarily adds the runner's `/32` to the ALB
-  security group (the deploy role may only edit that one group) and removes it afterwards. The image
+  security group and removes it afterwards. The deploy role can edit only that one group, but any
+  rule in it: the policy cannot hold the workflow to a `/32` (step 3, "What the deploy role can
+  reach"). The image
   is Trivy-scanned and run once before it is pushed to ECR.
 - **Migrations are forward-only, and a rollback does not undo them.** The migration task runs first
   and nothing reverses it: the rollback step, and the ECS circuit breaker, put back the previous
@@ -380,7 +385,12 @@ terraform destroy -var deletion_protection=false -var skip_final_snapshot=true \
 ```
 
 (Pass the same `-var` flags or edit `terraform.tfvars`.) The KMS key enters a 7-day deletion
-window. The state bucket is separate: `terraform apply -var force_destroy=true` then
+window. One log group outlives the destroy: `RDSOSMetrics`, which RDS Enhanced Monitoring (on by
+default here, `monitoring_interval_seconds = 60`) creates by itself. It is one group per account
+and region shared by every RDS instance, so this configuration does not own it: it has no
+retention period and no customer-managed key unless you set them, and it stays after
+`terraform destroy`. Set a retention on it by hand, or set `monitoring_interval_seconds = 0` to
+never create it. The state bucket is separate: `terraform apply -var force_destroy=true` then
 `terraform destroy` in `bootstrap/`. If you keep the final snapshot, delete it by hand before a
 re-create, because its name (`fabguard-dev-final`) is fixed.
 
@@ -463,8 +473,10 @@ Levers (same assumptions):
   NAT gateway; the NAT route is the same for every task, and only the security group could narrow it.
   The Kubernetes production overlay is tighter than that default (it limits internet egress to the
   worker).
-- **Encryption:** RDS, EFS, ECR, Secrets Manager, the seed bucket, log groups and the SNS topic use
-  one customer-managed key with rotation. TLS is required to RDS (`rds.force_ssl`), EFS (file
+- **Encryption:** RDS, EFS, ECR, Secrets Manager, the seed bucket, the log groups this
+  configuration creates and the SNS topic use one customer-managed key with rotation. (The
+  account-wide `RDSOSMetrics` group that Enhanced Monitoring writes to is not one of them; see
+  Destroy.) TLS is required to RDS (`rds.force_ssl`), EFS (file
   system policy, plus TLS in the mount) and S3 (bucket policy).
 - **Plain HTTP in dev:** without `certificate_arn` the ALB serves HTTP on 80, so bearer tokens cross
   the internet unencrypted, restricted to your CIDR. Set `certificate_arn` for HTTPS (TLS 1.3/1.2
@@ -579,7 +591,10 @@ What each of these can and cannot see:
   They validate and pass Checkov; whether the pattern matches the event ECS really emits for each
   failure mode is untested.
 - `authenticate-oidc` in front of Streamlit (which holds a websocket open) is untested, as is the
-  `expose_ui` path as a whole; it is off by default for that reason.
+  `expose_ui` path as a whole; it is off by default for that reason. The load balancer itself
+  calls the identity provider's token and user info endpoints, so with `expose_ui` its security
+  group gets HTTPS egress to `0.0.0.0/0` (the provider's addresses are not known in advance; AWS
+  uses IPv4 for these calls). The mock apply checks that the rule exists; no login was attempted.
 - The deploy role's trust: the OIDC subject GitHub issues for a job that uses `environment:`, and
   the `job_workflow_ref` claim, were not observed in a real token. AWS documents
   `token.actions.githubusercontent.com:job_workflow_ref` as a condition key. GitHub documents the

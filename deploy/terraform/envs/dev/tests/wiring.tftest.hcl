@@ -105,6 +105,11 @@ run "first_apply_with_defaults" {
     condition     = alltrue([for c in jsondecode(module.ecs.seed_container_definitions) : c.user == "10001:10001"])
     error_message = "The seed task must not run as root."
   }
+
+  assert {
+    condition     = !module.alb.oidc_provider_egress_enabled
+    error_message = "The load balancer must have no route to the internet while the UI is not published."
+  }
 }
 
 run "docker_hub_fallback" {
@@ -141,5 +146,30 @@ run "services_start_on_a_pushed_tag" {
   variables {
     enable_services = true
     image_tag       = "sha-0123456789ab"
+  }
+}
+
+# authenticate-oidc makes the load balancer call the identity provider's token and user info
+# endpoints. Its security group otherwise allows traffic only to the task security groups, so
+# without the extra rule every login would fail at the callback.
+run "published_ui_can_reach_its_identity_provider" {
+  command = apply
+
+  variables {
+    expose_ui       = true
+    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+    ui_oidc = {
+      issuer                 = "https://idp.example.com"
+      authorization_endpoint = "https://idp.example.com/authorize"
+      token_endpoint         = "https://idp.example.com/token"
+      user_info_endpoint     = "https://idp.example.com/userinfo"
+      client_id              = "fabguard-ui"
+      client_secret          = "mock-client-secret"
+    }
+  }
+
+  assert {
+    condition     = module.alb.oidc_provider_egress_enabled
+    error_message = "A published UI needs HTTPS egress from the load balancer to the OIDC provider."
   }
 }

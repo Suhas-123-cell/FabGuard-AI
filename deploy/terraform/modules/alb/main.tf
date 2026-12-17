@@ -39,6 +39,22 @@ resource "aws_vpc_security_group_ingress_rule" "https" {
   ip_protocol       = "tcp"
 }
 
+# The authenticate-oidc action in front of the UI makes the load balancer itself call the identity
+# provider: it exchanges the login code at the token endpoint and reads the user info endpoint.
+# Without this rule the browser is redirected to the provider and back, and the callback then
+# fails. The provider's addresses are not known here and change, so the rule is HTTPS to anywhere;
+# AWS documents that the load balancer uses IPv4 only for these calls. It exists only while the UI
+# is published.
+resource "aws_vpc_security_group_egress_rule" "oidc_provider" {
+  count             = var.expose_ui ? 1 : 0
+  security_group_id = aws_security_group.this.id
+  description       = "HTTPS to the OIDC identity provider (token and user info endpoints)"
+  cidr_ipv4         = "0.0.0.0/0"
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
 # trivy:ignore:AWS-0053 The load balancer is internet-facing by design; its security group admits only allowed_cidrs.
 resource "aws_lb" "this" {
   # checkov:skip=CKV2_AWS_20: Without a certificate (the dev default) there is no HTTPS listener to
