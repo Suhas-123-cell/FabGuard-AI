@@ -335,7 +335,8 @@ runs behind each claim. In short:
   so no release, SBOM or attestation exists.
 - Kubernetes: the local overlay ran on kind; the production overlay only renders and validates.
   AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written, statically validated and
-  planned offline; **it has never been applied to an AWS account**
+  planned offline (mock credentials and a local stand-in for STS, so no request reached AWS);
+  **it has never been applied to an AWS account**
   ([deploy/terraform/README.md](deploy/terraform/README.md)).
 - The image still carries Debian findings that have no fix yet, nothing pages a person, and there
   are no production traffic or SLO measurements. See DEVOPS.md, "Not here".

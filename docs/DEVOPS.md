@@ -706,7 +706,7 @@ secret injection syntax, Cloud Map registration, autoscaling and circuit-breaker
 alarm, the IAM sufficiency of the deploy role, `deploy-aws.yml` and the pgvector version RDS ships
 for PostgreSQL 16 (the HNSW index needs 0.5.0 or newer; the migration task is the first real test).
 
-**Cost, estimated and not checked.** About **$107 per month** for the dev configuration always on
+**Cost, estimated and not checked.** About **$108 per month** for the dev configuration always on
 in us-east-1, with the UI not published. The list prices were not fetched from the AWS Pricing API or checked against the
 AWS Pricing Calculator; task sizes were not load-tested; the Cloud Map, EFS, CloudWatch and ECR
 lines are estimates. Check the total against the AWS Pricing Calculator before relying on it.
@@ -718,8 +718,8 @@ lines are estimates. Check the total against the AWS Pricing Calculator before r
 | NAT gateway hours and data | 33.07 |
 | Public IPv4 addresses (3) | 10.95 |
 | RDS db.t4g.micro single-AZ, 20 GB gp3, monitoring | 14.08 |
-| EFS, Secrets Manager, KMS, CloudWatch logs and 12 alarms, ECR, S3, Cloud Map | 4.97 |
-| **Total** | **107.11** |
+| EFS, Secrets Manager, KMS, CloudWatch logs and 12 alarms, ECR, S3, Cloud Map | 5.37 |
+| **Total** | **107.51** |
 
 Publishing the UI adds 18.02. `enable_services = false` brings it to about 80;
 `egress_mode = "vpc_endpoints"` costs about 22 more at this size, not less. Per-line figures are in
