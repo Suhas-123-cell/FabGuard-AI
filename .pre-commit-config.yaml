@@ -22,7 +22,8 @@ repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: 2eeb5678de71a00c0902cbda7105d328432f72cb # frozen: v0.16.8
     hooks:
-      # Same scope as CI (`make lint-py`); notebooks and docs/ helpers are not linted.
+      # The files `make lint-py` checks with ruff; notebooks and docs/ helpers are not linted.
+      # `make lint-py` also runs mypy, which is the local hook further down.
       - id: ruff-check
         args: ["--fix"]
         files: ^(src/|tests/|scripts/|app\.py$)
@@ -42,3 +43,12 @@ repos:
         language: system
         pass_filenames: false
         files: ^(Makefile|compose\.yaml|Dockerfile|\.github/workflows/|deploy/k8s/)
+      # The second half of `make lint-py`: mypy over the runtime modules listed in pyproject.toml,
+      # from the locked environment (`uv sync --extra dev`), so a commit that passes the hooks
+      # also passes the CI lint job.
+      - id: mypy
+        name: mypy on the runtime modules
+        entry: uv run --frozen --extra dev mypy
+        language: system
+        pass_filenames: false
+        files: ^(src/.*\.py|pyproject\.toml|uv\.lock)$

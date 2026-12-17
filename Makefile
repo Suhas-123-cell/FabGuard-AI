@@ -23,7 +23,6 @@ HADOLINT_IMAGE   := hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0
 TRIVY_IMAGE      := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 GITLEAKS_IMAGE   := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
 TERRAFORM_IMAGE  := hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
-PIP_AUDIT_VERSION := 2.10.1
 PROMETHEUS_IMAGE := $(shell sed -n 's|.*\(prom/prometheus:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 ALERTMANAGER_IMAGE := $(shell sed -n 's|.*\(prom/alertmanager:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 
@@ -89,7 +88,7 @@ lint-pins: ## the pgvector, Prometheus, Python and Terraform pins repeated acros
 sync-pins: ## rewrite every copy of an image pin to the one in compose.yaml or the Dockerfile (after a Dependabot bump)
 	python3 scripts/check_pins.py --fix
 
-secrets: ## gitleaks over the git history (needs the full clone)
+secrets: docker-mount-check ## gitleaks over the git history (needs the full clone)
 	$(DOCKER_RUN) $(GITLEAKS_IMAGE) git --config /mnt/.github/gitleaks.toml --redact --verbose /mnt
 
 format: ## Apply ruff formatting and safe lint fixes
@@ -133,10 +132,13 @@ test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PO
 AUDIT_IGNORES := --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
 	--ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
 
+# pip-audit itself comes from the `audit` dependency group in uv.lock (pyproject.toml), installed
+# into a throwaway environment: its version and those of its own dependencies are locked with
+# hashes, and Dependabot proposes the bumps.
 audit: ## pip-audit the runtime dependencies exactly as locked in uv.lock
 	@tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
 	uv export --frozen --no-dev --no-emit-project --no-hashes --format requirements-txt -o "$$tmp" >/dev/null; \
-	uvx --from "pip-audit==$(PIP_AUDIT_VERSION)" pip-audit -r "$$tmp" --no-deps --disable-pip \
+	uv run --frozen --isolated --only-group audit pip-audit -r "$$tmp" --no-deps --disable-pip \
 		--progress-spinner off $(AUDIT_IGNORES)
 
 build: ## Build the image as $(LOCAL_IMAGE)
@@ -157,7 +159,7 @@ up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090), Alertmanage
 down: ## Stop the stack, including the observability profile (keeps the volumes)
 	docker compose --profile observability down
 
-smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432/9090/9093/3000 free)
+smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432/9090/9093/3000 free); SMOKE_CHAOS=1 adds the PostgreSQL outage phase that CI runs
 	scripts/smoke_test.sh
 
 # `make scan` saves $(LOCAL_IMAGE) and scans the tarball; CI passes SCAN_TAR for the image it built.
@@ -167,7 +169,7 @@ smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 80
 # --ignore-unfixed hides findings that have no fixed version, so `scan: clean` means no fixable
 # CRITICAL/HIGH, not no CRITICAL/HIGH: an unfiltered scan of the image still lists the Debian findings
 # without a fix (counts and date in docs/DEVOPS.md).
-scan: ## Trivy: fail on fixable CRITICAL/HIGH vulnerabilities in the image
+scan: docker-mount-check ## Trivy: fail on fixable CRITICAL/HIGH vulnerabilities in the image
 	@mkdir -p runs; \
 	work="$$(mktemp -d "$(CURDIR)/runs/.scan.XXXXXX")"; trap 'rm -rf "$$work"' EXIT; \
 	tar="$(SCAN_TAR)"; \

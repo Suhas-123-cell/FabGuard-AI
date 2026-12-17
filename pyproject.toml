@@ -40,6 +40,14 @@ dev = [
     "mypy>=1.14,<2",
 ]
 
+# Tools that are run from the lock but are no part of the application or its tests. `make audit`
+# runs pip-audit from this group in a throwaway environment, so the scanner and everything it
+# depends on are installed at the versions and hashes uv.lock records, like every other package.
+[dependency-groups]
+audit = [
+    "pip-audit==2.10.1",
+]
+
 [project.scripts]
 fabguard-audit = "fabguard.audit:main"
 fabguard-api = "fabguard.api:main"
