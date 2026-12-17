@@ -52,7 +52,24 @@ variable "seed_image" {
     egress_mode = "vpc_endpoints" mirror it into your own ECR repository and set this to that URL.
   EOT
   type        = string
+  nullable    = false # null (an unset variable passed down from envs/dev) selects the default
   default     = "public.ecr.aws/aws-cli/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959"
+}
+
+variable "model_sha256" {
+  description = <<-EOT
+    sha256 (64 hexadecimal characters) of the model pickle that the UI and replay tasks load, set as
+    FABGUARD_MODEL_SHA256 in both. The pickle runs code when loaded and those tasks can write its EFS
+    access point, so the sidecar file beside it is no trust anchor; this value is. Take it from
+    runs/<run>/model.joblib.sha256 before the seed upload. Null leaves it unset (sidecar check only).
+  EOT
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.model_sha256 == null || can(regex("^[0-9a-fA-F]{64}$", var.model_sha256))
+    error_message = "model_sha256 must be null or 64 hexadecimal characters."
+  }
 }
 
 variable "cpu_architecture" {
@@ -121,6 +138,7 @@ variable "database_client_image" {
     this to that URL, as for seed_image.
   EOT
   type        = string
+  nullable    = false # null (an unset variable passed down from envs/dev) selects the default
   default     = "pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30"
 }
 
@@ -236,7 +254,7 @@ variable "container_insights" {
 variable "enable_services" {
   description = "false creates the services with zero tasks (first apply, before seed and migrate have run)."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "api_cpu" {

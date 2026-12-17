@@ -153,6 +153,7 @@ module "iam" {
   account_id                        = local.account_id
   kms_key_arn                       = module.kms.key_arn
   ecr_repository_arn                = module.ecr.repository_arn
+  mirrored_image_repository_arns    = var.mirrored_image_repository_arns
   log_group_arns                    = module.observability.log_group_arns
   secret_arns                       = compact([module.database.master_secret_arn, module.secrets.database_roles_secret_arn, module.secrets.role_tokens_secret_arn, module.secrets.llm_api_key_secret_arn])
   efs_file_system_arn               = module.storage.file_system_arn
@@ -180,6 +181,9 @@ module "ecs" {
   task_families               = local.task_families
   image_repository_url        = module.ecr.repository_url
   image_tag                   = var.image_tag
+  model_sha256                = var.model_sha256
+  seed_image                  = var.seed_image
+  database_client_image       = var.database_client_image
   cpu_architecture            = var.cpu_architecture
   execution_role_arn          = module.iam.execution_role_arn
   task_role_arns              = module.iam.task_role_arns

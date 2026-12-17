@@ -35,10 +35,22 @@ egress_mode = "single_nat" # or "vpc_endpoints" (no internet egress, costs more 
 # Performance Insights is off because support for the default db.t4g.micro was not confirmed.
 # db_performance_insights = true
 
-# First apply: create everything with zero tasks, seed EFS, run the migration, then flip to true
-# and set image_tag to the tag the deploy workflow pushed. See deploy/terraform/README.md.
+# First apply: create everything with zero tasks (this is also the default), seed EFS, run the
+# migration, then flip to true and set image_tag to the tag the deploy workflow pushed. See
+# deploy/terraform/README.md.
 enable_services = false
 # image_tag     = "<git sha>"
+
+# The model is a pickle that the UI and the replay task load, and both can write its EFS access
+# point. Pin its digest (the contents of runs/<run>/model.joblib.sha256) so it is checked against
+# configuration instead of a file beside it.
+# model_sha256 = "<64 hexadecimal characters>"
+
+# egress_mode = "vpc_endpoints" has no path to Docker Hub or public.ecr.aws. Mirror both images into
+# your own ECR repository first, then point these at the copies (README, "Without a NAT gateway").
+# seed_image                     = "<account>.dkr.ecr.<region>.amazonaws.com/<mirror>:aws-cli"
+# database_client_image          = "<account>.dkr.ecr.<region>.amazonaws.com/<mirror>:pgvector-pg16"
+# mirrored_image_repository_arns = ["arn:aws:ecr:<region>:<account>:repository/<mirror>"]
 
 # Teardown convenience. Defaults protect data; flip these before `terraform destroy`.
 # deletion_protection      = false

@@ -112,7 +112,15 @@ artifacts, and none can drop or alter anything. **Only the migrate task holds th
 (`PGPASSWORD` from the master secret). The migrate task definition has two containers: `migrate`
 (`fabguard-init`, not essential) and then `roles` (`psql` from the pinned pgvector image, essential,
 `dependsOn` migrate `SUCCESS`, the SQL arrives in an environment variable and is piped to psql, the
-passwords arrive as secrets). libpq reads `PGPASSWORD` when the
+passwords arrive as secrets). The script names no SUPERUSER, REPLICATION or BYPASSRLS attribute,
+because the RDS master user is not a superuser and PostgreSQL rejects even `NOSUPERUSER` from a
+non-superuser; it checks afterwards that the three roles have none of them (see "What is not
+verified"). **The grants travel with the migrate task definition.** Terraform bakes the script into
+the `roles` container's `ROLE_SQL` variable when it is applied, and the deploy workflow replaces that
+variable with the checked-out file each time it registers the migrate revision, so a release that
+adds a table or a write path applies its grants on that deploy without a separate `terraform apply`.
+Terraform's own copy is refreshed on its next apply (`terraform.yml` also runs when the file
+changes). libpq reads `PGPASSWORD` when the
 URL has none. I checked this against the project code: `fabguard-init` (migrations, checkpoint setup,
 reference indexing), `fabguard-worker --once` and the SQLAlchemy engine all connect to a
 password-authenticated PostgreSQL 16 + pgvector container this way, and `fabguard-init` fails with
@@ -131,8 +139,8 @@ target-5xx alarm catches.
 (rule priority 10 returns 404); the worker's and API's metrics stay inside the VPC.
 
 **Deployment model.** Terraform creates the task definitions and services once. The deploy workflow
-then registers a new revision of each family from the latest active one with only the image swapped,
-and updates the service; services ignore `task_definition` drift so `terraform apply` does not roll
+then registers a new revision of each family from the latest active one with only the image swapped
+(plus the grants SQL for the migrate family, see "Database credentials"), and updates the service; services ignore `task_definition` drift so `terraform apply` does not roll
 back a deploy. Changing task configuration in Terraform registers a new revision but the services
 only pick it up on the next deploy. Keep `image_tag` pointing at what is deployed when you apply.
 Services use the deployment circuit breaker with automatic rollback. The worker rolls with a surge
@@ -179,8 +187,9 @@ terraform plan -out=tfplan
 terraform apply tfplan
 ```
 
-`terraform.tfvars.example` sets `enable_services = false`: the image does not exist in ECR yet and
-the database has no schema. `allowed_cidrs` has no default and rejects anything wider than a /8
+`enable_services` defaults to `false` (and `terraform.tfvars.example` sets it explicitly): the image
+does not exist in ECR yet, `image_tag` defaults to the placeholder `bootstrap`, and the database has
+no schema, so every service is created with zero tasks. `allowed_cidrs` has no default and rejects anything wider than a /8
 (IPv4) or a /32 (IPv6), which includes `0.0.0.0/0`, `::/0` and two `/1` halves; a `/8` is still 16
 million addresses, so list the narrowest ranges that cover the people who need access.
 
@@ -215,13 +224,30 @@ aws ecs run-task --cluster fabguard-dev --task-definition fabguard-dev-seed \
 # watch /fabguard/dev/seed in CloudWatch Logs until the task stops with exit code 0
 ```
 
+The model is a pickle: loading it runs code, and the UI and replay tasks can write the EFS access
+point it sits on, so the `.sha256` file beside it only catches corruption. Pin the digest outside
+that directory: set `model_sha256` in `terraform.tfvars` to the 64 hexadecimal characters in
+`runs/uored-v5-seed17/model.joblib.sha256` and apply. Both tasks then get `FABGUARD_MODEL_SHA256` and
+check the model against it. It defaults to unset, which leaves the sidecar check only. The pin and
+the model must be changed together. The access point itself is still read-write for those two tasks
+(replay writes `runs/replays` through it); a separate read-only access point for the model would
+remove that and is not built.
+
 **5. First deploy.** Run the "Deploy to AWS" workflow (Actions tab, Run workflow, branch `main`). It
 builds and pushes `sha-<commit>` to ECR, runs the migration task (`fabguard-init`, then the `roles`
 container that creates the three database roles) and waits for both exit codes, registers new
 revisions and updates the services. The `roles` container pulls the pgvector image from Docker Hub,
-which needs internet egress for the worker security group the task runs in: with
-`egress_mode = "vpc_endpoints"` mirror the image into your own ECR repository and set the ecs
-module's `database_client_image` (same caveat as `seed_image`). With `enable_services = false` every
+which needs internet egress for the worker security group the task runs in. **With
+`egress_mode = "vpc_endpoints"` this step does not work out of the box**: there is no route to Docker
+Hub or `public.ecr.aws`, so the `roles` container (and the seed task in step 4) cannot start until
+you mirror both images into an ECR repository of your own, a second one next to `fabguard-ai` (that
+repository expires old images, and the execution role may pull only from repositories it is told
+about), and tell Terraform. Copy by digest so the pins stay meaningful, for example
+`docker buildx imagetools create --tag <mirror>:pgvector-pg16 pgvector/pgvector:pg16@sha256:...`
+(the digest is in `modules/ecs/variables.tf`), then set `database_client_image`, `seed_image` and
+`mirrored_image_repository_arns` (the repository ARNs; pull permission only) in `terraform.tfvars`
+and apply before step 4. The variables exist in `envs/dev`; none of this was run. With
+`enable_services = false` every
 service has zero tasks, so the workflow skips the smoke test and says so in the log.
 
 **6. Turn the services on.** Set `enable_services = true` and `image_tag` to the tag the workflow
@@ -249,7 +275,8 @@ aws ecs run-task --cluster fabguard-dev --task-definition fabguard-dev-replay \
 The worker then investigates the incident, and `GET /v1/incidents/<id>` with the analyst token shows
 the report. Approval is the reviewer token on the API. The task runs in the UI security group and
 needs steps 4 and 6 first (model and recordings on EFS, API running). The deploy workflow registers a
-new revision of the replay family with every release; the command above uses the latest one. The
+new revision of the replay family after the rollout and its smoke test have passed (a rolled-back
+image never becomes the latest one); the command above uses the latest one. The
 operator running it needs `ecs:RunTask` and `iam:PassRole` (the GitHub deploy role may run only the
 migration task definition, so the replay task is a manual, human-started action). The UI is not published (see the top of this file); to
 publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
@@ -328,6 +355,9 @@ re-create, because its name (`fabguard-dev-final`) is fixed.
 
 ## Monthly cost estimate (dev configuration, always on)
 
+The table assumes `enable_services = true`, which is what you set after the first deploy; the variable
+defaults to `false`, with every service at zero tasks, so a fresh apply costs less (see the lever below).
+
 List prices for **us-east-1, Linux/x86 Fargate, 730 hours/month**, as I recall them. They were
 **not** fetched from the AWS Pricing API (there is no AWS access here), they exclude tax and free
 tier, and task sizes (0.25 vCPU for the API, 0.5 vCPU for worker and UI) are starting points that
@@ -359,7 +389,7 @@ them.
 
 Levers (same assumptions):
 
-- `enable_services = false`: minus 27.03, about **80**. Publishing the UI adds 18.02 back.
+- `enable_services = false` (the default): minus 27.03, about **80**. Publishing the UI adds 18.02 back.
 - `egress_mode = "vpc_endpoints"`: removes the NAT gateway and its address (minus 36.73) and adds four
   interface endpoints in two AZs (4 x 2 x $0.01 x 730 plus about $0.05 data = plus 58.45): net
   **plus about 22**, so single NAT is the cheaper choice at this size. Endpoints remove the internet
@@ -375,9 +405,11 @@ Levers (same assumptions):
 - `cpu_architecture = "ARM64"`: Fargate Graviton is cheaper, but needs a `linux/arm64` image and a
   change to the platform in `deploy-aws.yml` (it builds `linux/amd64` only).
 - `worker_use_spot = true`: Spot pricing on the worker's 18.02; the discount varies.
-- `egress_mode = "vpc_endpoints"` also removes the path to `public.ecr.aws`, where the seed task
-  image lives: mirror it into your own ECR repository and set `seed_image` (module `ecs`) before the
-  seed step, or run the seed with `single_nat` first and switch afterwards.
+- `egress_mode = "vpc_endpoints"` also removes the path to `public.ecr.aws` (the seed task image) and
+  Docker Hub (the pgvector image of the migrate task's `roles` container): mirror both into your own
+  ECR repository and set `seed_image`, `database_client_image` and `mirrored_image_repository_arns`
+  (step 5) before the seed and migrate steps, or run them with `single_nat` first and switch
+  afterwards. Not out of the box, and not run.
 - `db_multi_az = true` roughly doubles the instance line (11.68).
 - Not in the table: data transfer out beyond the free allowance, `container_insights = true`
   (custom metrics per task), ALB access logs, a WAF, Route 53 or ACM (ACM public certificates are
@@ -453,7 +485,11 @@ TFLint 0.66.0 (aws ruleset 0.50.0), Checkov 3.4.15 and Trivy 0.77.0, all from Do
 tree at commit `ff78233` (the three database roles, the `roles` container in the migrate task, the
 API's `FORWARDED_ALLOW_IPS`) was checked with: `make tf-validate` (fmt and validate for `bootstrap/`
 and `envs/dev`), TFLint (no issues), Checkov (442 passed, 0 failed, 29 skipped) and Trivy config (0
-HIGH or CRITICAL findings). The **offline plan** below was re-run on that tree. actionlint was not
+HIGH or CRITICAL findings). The **offline plan** below was re-run on that tree. A later round of edits
+(the `roles` SQL, `model_sha256`, the mirrored-image variables and the `enable_services` default)
+was re-checked on the working tree with `make tf-validate`, TFLint (no issues), Checkov (442 passed,
+0 failed, 29 skipped) and Trivy config (0 findings), and `make lint-workflows` for the workflow edits;
+the offline plan was **not** re-run for it. actionlint was not
 re-run for this page. **On GitHub:** the Terraform workflow (`terraform.yml`) ran on `ff78233` (run
 49929249086) and all 5 of its jobs succeeded: tflint, init and validate for `bootstrap/` and for
 `envs/dev` (with `-lockfile=readonly` on Linux, so the committed lock files work there), `terraform
@@ -551,6 +587,22 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   built image before the push, and the replay family revision, are part of what has not run.
 - Deploying with every desired count at 0 (step 5) is expected to report a completed rollout so
   the workflow reaches its skip-the-smoke-test branch; not observed.
+- **`roles` container against RDS.** `runtime_role.sql` was run as a non-superuser owner that holds
+  only CREATEROLE and CREATEDB and owns the database and its tables, on PostgreSQL 16.16 in Docker
+  (twice, so it is idempotent as that user), after an earlier form of it that named
+  `NOSUPERUSER`, `NOREPLICATION` and `NOBYPASSRLS` was seen to fail for that user with "Only roles
+  with the SUPERUSER attribute may change the SUPERUSER attribute". RDS's `rds_superuser` master was
+  not observed and may differ from that stand-in; the Compose smoke test and the kind run use a real
+  superuser owner.
+- **ROLE_SQL replacement in `deploy-aws.yml`.** The `jq` that swaps the variable was run against a
+  sample task definition (it replaces the value, leaves the image of the `roles` container alone and
+  fails if the variable is missing); `aws ecs register-task-definition` with the result, and ECS
+  accepting that size of environment value, were not. The replay family now being registered only
+  after the smoke test is likewise unrun.
+- **`model_sha256`, `seed_image`, `database_client_image`, `mirrored_image_repository_arns`.** They
+  validate, and a standalone Terraform check confirmed that null falls back to the module default
+  and that the pin is left out of the task environment when null. No plan was rendered with them
+  set, and no AWS pull from a mirror was observed.
 
 ## Not covered
 

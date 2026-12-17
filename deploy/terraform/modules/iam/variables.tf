@@ -22,6 +22,12 @@ variable "ecr_repository_arn" {
   type = string
 }
 
+variable "mirrored_image_repository_arns" {
+  description = "ARNs of further ECR repositories the task execution role may pull from: the mirrors of the pgvector (psql) and AWS CLI images that egress_mode = \"vpc_endpoints\" needs. Pull only; the repositories are created and filled outside Terraform."
+  type        = list(string)
+  default     = []
+}
+
 variable "log_group_arns" {
   description = "Log group ARNs keyed api, worker, ui, migrate, seed."
   type        = map(string)

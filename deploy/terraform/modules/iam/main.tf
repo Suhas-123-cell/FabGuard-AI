@@ -42,7 +42,7 @@ data "aws_iam_policy_document" "execution" {
   statement {
     sid       = "PullFabguardImage"
     actions   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
-    resources = [var.ecr_repository_arn]
+    resources = concat([var.ecr_repository_arn], var.mirrored_image_repository_arns)
   }
 
   statement {

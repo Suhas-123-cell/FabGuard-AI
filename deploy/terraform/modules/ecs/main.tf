@@ -34,6 +34,13 @@ locals {
     PGSSLMODE              = "require" # RDS enforces TLS (rds.force_ssl); the image carries no RDS CA bundle to verify against
   }
 
+  # The model is a pickle that the UI and the replay task load. Their tasks can also write the EFS
+  # access point that holds it (replay writes under runs/), so the digest it is checked against must
+  # not come from a file beside it. With model_sha256 set, both tasks get it as configuration and
+  # ignore the .sha256 sidecar. Unset, the variable is left out entirely: an empty value would be
+  # rejected as not being 64 hexadecimal characters.
+  model_pin_env = var.model_sha256 == null ? {} : { FABGUARD_MODEL_SHA256 = var.model_sha256 }
+
   # PGPASSWORD per kind of process. `master` is for the migrate task alone.
   db_secret = {
     api    = [{ name = "PGPASSWORD", valueFrom = "${var.database_roles_secret_arn}:api_password::" }]
@@ -98,7 +105,7 @@ locals {
       command = ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
       port    = 8501
       probe   = "http://127.0.0.1:8501/_stcore/health"
-      env     = merge(local.common_env, { FABGUARD_DATABASE_URL = local.database_url["ui"] }, var.ui_allow_approve ? { FABGUARD_UI_ALLOW_APPROVE = "true" } : {})
+      env     = merge(local.common_env, local.model_pin_env, { FABGUARD_DATABASE_URL = local.database_url["ui"] }, var.ui_allow_approve ? { FABGUARD_UI_ALLOW_APPROVE = "true" } : {})
       secrets = concat(local.db_secret["ui"], local.ui_token_secrets)
       mounts = {
         runs = { path = "/app/runs", read_only = false }
@@ -119,7 +126,7 @@ locals {
       command = ["fabguard-replay", "--help"]
       port    = null
       probe   = null
-      env     = merge(local.common_env, { FABGUARD_DATABASE_URL = local.database_url["ui"] })
+      env     = merge(local.common_env, local.model_pin_env, { FABGUARD_DATABASE_URL = local.database_url["ui"] })
       secrets = concat(local.db_secret["ui"], [local.token_secret_producer])
       mounts = {
         runs = { path = "/app/runs", read_only = false }

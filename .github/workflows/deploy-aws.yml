@@ -21,6 +21,14 @@ name: Deploy to AWS
 # The migration task has two containers (modules/ecs): `migrate` (fabguard-init, as the database master
 # user) and then `roles` (psql: creates the api, worker and ui database roles and their grants). It
 # is the only task that holds the master credentials. The step below fails unless both exited 0.
+# The grants the `roles` container applies are deploy/k8s/base/config/runtime_role.sql. Terraform
+# bakes that file into the task definition when it is applied, and the migration step below replaces
+# it with the checked-out copy, so a release that changes the grants applies them without a
+# separate `terraform apply`. (Terraform's own copy is refreshed the next time it is applied;
+# terraform.yml also runs when the file changes.)
+#
+# The replay task family is registered with the new image last, only after the rollout and the smoke
+# test have passed, so a rolled-back image is never its latest revision.
 #
 # Rollback. The services are rolled one update-service call each, then waited for. If that fails
 # for ANY reason (a service's circuit breaker rolled it back, a service did not reach COMPLETED, or
@@ -193,16 +201,27 @@ jobs:
           cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
           set -euo pipefail
 
-          # register_revision FAMILY IMAGE: copy the family's latest ACTIVE revision, swap the image
-          # of every FabGuard container (not the `roles` container of the migrate task, which runs the
-          # pinned psql image), register it and print the new task definition ARN. Everything else
-          # (roles, secrets, volumes, limits) is inherited from what Terraform created.
+          # register_revision FAMILY IMAGE [ROLE_SQL_FILE]: copy the family's latest ACTIVE revision,
+          # swap the image of every FabGuard container (not the `roles` container of the migrate task,
+          # which runs the pinned psql image), register it and print the new task definition ARN.
+          # Everything else (secrets, volumes, limits) is inherited from what Terraform created.
+          # The one exception is ROLE_SQL, the grants script in the `roles` container's environment:
+          # Terraform bakes it in when it is applied, so with ROLE_SQL_FILE given it is replaced by
+          # that file (the checked-out runtime_role.sql). Without this a release that adds a table or
+          # a write path would ship its new image with the previous release's grants.
           register_revision() {
-            local family=$1 image=$2
+            local family=$1 image=$2 role_sql=${3:-/dev/null} set_sql=false
+            [ -n "${3:-}" ] && set_sql=true
             aws ecs describe-task-definition --task-definition "$family" \
                 --query taskDefinition --output json \
-              | jq --arg image "$image" '
-                  .containerDefinitions |= map(if .name == "roles" then . else .image = $image end)
+              | jq --arg image "$image" --rawfile sql "$role_sql" --argjson set_sql "$set_sql" '
+                  .containerDefinitions |= map(
+                    if .name == "roles" then
+                      (if $set_sql then
+                        (if any(.environment[]?; .name == "ROLE_SQL") then . else error("roles container has no ROLE_SQL variable") end)
+                        | .environment |= map(if .name == "ROLE_SQL" then .value = $sql else . end)
+                      else . end)
+                    else .image = $image end)
                   | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                         .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)' \
               > "$RUNNER_TEMP/$family.json"
@@ -220,7 +239,7 @@ jobs:
           IMAGE: ${{ steps.names.outputs.image }}
         run: |
           source "$RUNNER_TEMP/lib.sh"
-          migrate_arn=$(register_revision "$PREFIX-migrate" "$IMAGE")
+          migrate_arn=$(register_revision "$PREFIX-migrate" "$IMAGE" deploy/k8s/base/config/runtime_role.sql)
           echo "Migration task definition: $migrate_arn"
 
           # Same subnets and security group as the worker service (database and EFS access).
@@ -259,17 +278,6 @@ jobs:
             exit 1
           fi
           echo "Migration finished: migrate and roles both exited 0"
-
-      # The replay task is the one-off producer (`fabguard-replay --submit`, see the Terraform README).
-      # It is not a service, so nothing rolls it. Registering a revision here keeps the family's
-      # latest revision on the image that was just migrated and rolled out.
-      - name: Register the replay task definition with the new image
-        env:
-          PREFIX: ${{ steps.names.outputs.prefix }}
-          IMAGE: ${{ steps.names.outputs.image }}
-        run: |
-          source "$RUNNER_TEMP/lib.sh"
-          echo "Replay task definition: $(register_revision "$PREFIX-replay" "$IMAGE")"
 
       - name: Roll out api, worker and ui
         id: rollout
@@ -394,6 +402,20 @@ jobs:
           echo "::error::$BASE/readyz did not report ready"
           curl -sS --max-time 10 -i "$BASE/readyz" || true
           exit 1
+
+      # The replay task is the one-off producer (`fabguard-replay --submit`, see the Terraform README).
+      # It is not a service, so nothing rolls it back, and the README tells operators to run the
+      # family's latest revision. It is therefore registered only after the rollout and the smoke
+      # test have passed: a rejected image never becomes the latest replay revision. (Skipped, like
+      # every later step, when an earlier one failed; with zero desired tasks the smoke test is
+      # skipped and this still runs.)
+      - name: Register the replay task definition with the new image
+        env:
+          PREFIX: ${{ steps.names.outputs.prefix }}
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          echo "Replay task definition: $(register_revision "$PREFIX-replay" "$IMAGE")"
 
       # Either the rollout did not finish (a circuit-breaker rollback, a service that never reached
       # COMPLETED, or the services-stable waiter timing out) or the services reached steady state but the

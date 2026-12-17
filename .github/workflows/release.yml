@@ -153,7 +153,11 @@ jobs:
           done
 
       # The same end-to-end test CI runs on its own build (ingest, investigate, approve), now on the
-      # amd64 image that will be released.
+      # amd64 image that will be released. compose.yaml runs init, api and worker from the slim
+      # image (FABGUARD_SLIM_IMAGE, default fabguard-ai:local-slim, which does not exist on this
+      # runner) and the UI from FABGUARD_IMAGE. The release publishes only the runtime image, which
+      # contains everything the slim image does, so both variables point at the pushed digest: every
+      # service then runs the bytes that are about to be tagged.
       - name: Compose smoke test of the pushed digest (amd64)
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
@@ -161,7 +165,7 @@ jobs:
           SMOKE_OBSERVABILITY: "0"
         run: |
           docker pull --quiet --platform linux/amd64 "$IMAGE@$DIGEST"
-          FABGUARD_IMAGE="$IMAGE@$DIGEST" scripts/smoke_test.sh
+          FABGUARD_IMAGE="$IMAGE@$DIGEST" FABGUARD_SLIM_IMAGE="$IMAGE@$DIGEST" scripts/smoke_test.sh
 
       - name: Apply the release tags to the scanned digest
         env:

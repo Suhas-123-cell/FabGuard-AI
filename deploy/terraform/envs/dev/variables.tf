@@ -111,7 +111,7 @@ variable "existing_github_oidc_provider_arn" {
 }
 
 variable "image_tag" {
-  description = "Image tag the Terraform-managed task definitions reference. Set it to the tag currently deployed."
+  description = "Image tag the Terraform-managed task definitions reference. The default \"bootstrap\" does not exist in ECR; it is harmless only while enable_services is false. Set it to the tag the deploy workflow pushed before you set enable_services = true."
   type        = string
   default     = "bootstrap"
 }
@@ -122,9 +122,38 @@ variable "cpu_architecture" {
 }
 
 variable "enable_services" {
-  description = "false creates every service with zero tasks. Use it for the first apply (see the README)."
+  description = "false (the default) creates every service with zero tasks, which is what the first apply needs: the image tagged by image_tag is not in ECR yet and the database has no schema. Set true after the first deploy workflow run (see the README)."
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "model_sha256" {
+  description = "sha256 of runs/<run>/model.joblib (64 hexadecimal characters), passed to the UI and replay tasks as FABGUARD_MODEL_SHA256. The model is a pickle and those tasks can write its EFS access point, so pin it here. Null leaves the pin unset."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.model_sha256 == null || can(regex("^[0-9a-fA-F]{64}$", var.model_sha256))
+    error_message = "model_sha256 must be null or 64 hexadecimal characters."
+  }
+}
+
+variable "seed_image" {
+  description = "Image of the one-off seed task (needs the AWS CLI). Null uses the pinned public.ecr.aws image of the ecs module, which needs internet egress. With egress_mode = \"vpc_endpoints\" mirror it into your own ECR repository, set this to that image, and list the repository in mirrored_image_repository_arns."
+  type        = string
+  default     = null
+}
+
+variable "database_client_image" {
+  description = "Image with psql for the roles container of the migrate task. Null uses the pinned pgvector image of the ecs module (pulled from Docker Hub, so it needs internet egress). With egress_mode = \"vpc_endpoints\" mirror it into your own ECR repository, set this to that image, and list the repository in mirrored_image_repository_arns."
+  type        = string
+  default     = null
+}
+
+variable "mirrored_image_repository_arns" {
+  description = "ARNs of the ECR repositories that hold seed_image and database_client_image when they are mirrored (egress_mode = \"vpc_endpoints\"). The task execution role may pull from them, nothing more. Create and fill the repositories yourself; see the README."
+  type        = list(string)
+  default     = []
 }
 
 variable "llm_provider" {
