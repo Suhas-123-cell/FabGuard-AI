@@ -1,0 +1,12 @@
+# Opt-in for a local demo: gives the Streamlit UI the reviewer token and its Approve button.
+#
+#   docker compose -f compose.yaml -f compose.ui-approve.yaml up -d --build --wait   (or: make up-ui-approve)
+#
+# The UI has no login, so with this file anyone who can reach 127.0.0.1:8501 approves tickets as the
+# reviewer. compose.yaml alone never passes the reviewer token to the UI, whatever the environment
+# or .env says; approval then goes through the API with the reviewer's own credential (README).
+services:
+  ui:
+    environment:
+      FABGUARD_UI_ALLOW_APPROVE: "true"
+      FABGUARD_REVIEWER_TOKEN: ${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}

@@ -46,7 +46,11 @@ jobs:
       - name: hadolint
         run: make lint-docker
       - name: docker compose config
-        run: docker compose config --quiet
+        run: |
+          docker compose config --quiet
+          # The opt-in override that hands the UI the reviewer token must stay valid on its own
+          # terms too; it is never part of the default stack.
+          docker compose -f compose.yaml -f compose.ui-approve.yaml config --quiet
       - name: pinned images and tool versions repeated across files agree
         run: make lint-pins
 
