@@ -13,8 +13,8 @@
 #           exactly those three modules in a `docker run` and asserts the excluded packages are
 #           absent from slim and importable in runtime; the CI image job runs it on every build.
 #
-# Measured once, on a local build (linux/arm64, Colima): /opt/venv is 741 MB in runtime and 214 MB in
-# slim; `docker image inspect` reports 274 MB and 113 MB (that is the image store's size, not the
+# Measured on a local build (linux/arm64, Colima): /opt/venv is 720 MB in runtime and 192 MB in
+# slim; `docker image inspect` reports 271 MB and 111 MB (that is the image store's size, not the
 # uncompressed layer total). Pull time, scan surface and cold start scale with size.
 #
 # compose.yaml runs api, worker, init and alert-sink from `slim` and the UI and monitor from `runtime`.
