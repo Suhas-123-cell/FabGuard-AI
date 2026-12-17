@@ -58,6 +58,16 @@ relevant. Raw per-query rankings are in
 | `bge`, full-text + vector with raw scores added | 0.930 | 0.845 | 0.744 |
 | **`bge`, full-text + vector with RRF (default hybrid with `bge`)** | **0.942** | **0.920** | **0.884** |
 
+**The shipped default loses to one of its own inputs.** With the default `hash` embedder the
+hybrid scores 0.849 / 0.782 / 0.674, below any-term full-text alone at 0.907 / 0.843 / 0.767: on
+these queries the hashed-vector ranking adds more noise than signal, and fusing it in costs about
+four first-place hits out of 43. The hybrid beats plain full-text only with `bge`. `hash` is the
+default because it needs no model download and no network, so tests, CI and the image run offline;
+it is not the configuration to deploy. A deployment should set `FABGUARD_EMBEDDER=bge`. One that
+stays on `hash` would, on this evidence, retrieve better with full-text alone: the retriever has
+that mode (`fts`, which this evaluation runs), but the worker always uses `hybrid` and no setting
+selects another.
+
 Read these with care. The queries and the passages have the same author, so vocabulary overlaps
 more than it would for a real user, which is why any-term full-text already scores 0.907. With 43
 queries, one relevant passage found or missed moves Recall@5 by about 0.01 to 0.02, so the 0.930 versus 0.942

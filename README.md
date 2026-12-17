@@ -7,7 +7,7 @@
 
 **What:** bearing-fault monitoring from vibration and audio. A small local detector flags abnormal one-second windows, and a bounded LangGraph agent (at most two retrievals and two LLM calls) drafts a cited inspection report that only a reviewer-token holder can approve (one shared reviewer identity; see [Limits](#limits)).<br>
 **For:** people prototyping predictive maintenance on recorded or live sensor data who need the LLM step to fail closed; everything runs locally, and container, Kubernetes and AWS deployment code is included ([Operations](#operations)).<br>
-**Headline:** 0.955 ± 0.079 balanced accuracy for the fusion Isolation Forest across 15 held-out bearings (leave-one-bearing-out on UORED-VAFCLS v5); the same method transferred poorly to two other rigs ([Other rigs](docs/OTHER_RIGS.md)).
+**Headline:** 0.955 ± 0.079 balanced accuracy for the fusion Isolation Forest across 15 held-out bearings (leave-one-bearing-out on UORED-VAFCLS v5); the same method transferred poorly to three other public data sets: it missed most damage on Paderborn, and on the NASA/IMS and Ferrara run-to-failure data every failing bearing ended in alarm but false alarms were frequent ([Other rigs](docs/OTHER_RIGS.md)).
 
 ![FabGuard alarm to approved ticket](docs/demo.gif)
 
@@ -66,7 +66,8 @@ synthetic alarm goes through the worker to a report, and a reviewer token approv
   worker, idempotent approvals, and three Streamlit views.
 - Reference retrieval over 58 passages: PostgreSQL full-text and pgvector rankings fused with
   Reciprocal Rank Fusion, a selectable `hash` or `bge` embedder, and a labelled retrieval
-  evaluation ([Reference retrieval](docs/RETRIEVAL.md)).
+  evaluation ([Reference retrieval](docs/RETRIEVAL.md)). With the default offline `hash` embedder
+  the fused ranking scores below full-text alone on that evaluation; it wins only with `bge`.
 - A 15-case workflow suite with five development and ten frozen evaluation fixtures.
 - `fabguard-monitor`: live or recorded single-channel monitoring with per-machine commissioning,
   whose alarms feed the same investigation path as replays.
@@ -221,6 +222,8 @@ uv run fabguard-train \
 
 # Other rigs: about 5.5 GB and 1.1 GB of downloads, processed into data/.
 uv run fabguard-paderborn
+# IMS: the archive is checked against a pinned SHA-256 before it is unpacked. On 2026-12-17 its
+# URL answered 403; a copy put at data/ims/bearings.zip is checked the same way.
 uv run fabguard-ims
 # Ferrara: put E1.7z-E3.7z from Mendeley Data htk59pp5wx in data/ferrara/archives (needs bsdtar or 7z)
 uv run fabguard-ferrara
@@ -345,7 +348,7 @@ runs behind each claim. In short:
 
 These are short, selected laboratory recordings with accelerated degradation, only 20 independent
 bearings, and load/manufacturer/fault-family confounding. Cross-validation does not create machine
-diversity. On two other public rigs the method transferred poorly (see [Other rigs](docs/OTHER_RIGS.md)); it is not
+diversity. On three other public data sets the method transferred poorly: missed damage on Paderborn, false alarms on NASA/IMS and Ferrara (see [Other rigs](docs/OTHER_RIGS.md)). It is not
 validated on industrial equipment. Snapshot replay does not establish remaining
 useful life, continuous deterioration, root cause, or field false alarms per hour. Live monitoring
 fits each machine on its own unchecked baseline and has no validation on real equipment. No

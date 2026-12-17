@@ -1,7 +1,10 @@
 # Other rigs
 
-Checks of whether the UORED method carries over to other public bearing data sets. Moved out of the
-[README](../README.md), whose headline result they qualify: the method transferred poorly.
+Checks of whether the UORED method carries over to three other public bearing data sets. Moved out
+of the [README](../README.md), whose headline result they qualify: the method transferred poorly.
+"Poorly" means two different things here. On Paderborn it missed most damage. On the two
+run-to-failure data sets, NASA/IMS and Ferrara, every failing bearing was in alarm at the end, and
+the problem was false alarms before the damage.
 
 The UORED fusion model cannot run on other rigs (no microphone, different sensors and sample
 rates), so these checks reuse the *method*: the same vibration features, healthy-only models and
@@ -21,7 +24,11 @@ share of 0-10 kHz energy, so sensor gain cancels) did worse: balanced accuracy 0
 fitted on other bearings does not carry over with these features. See
 `reports/paderborn-evaluation/`.
 
-**NASA/IMS run-to-failure (3 tests, 4 bearings each, 20 kHz snapshots every 10 minutes).** Each
+**NASA/IMS run-to-failure (3 tests, 4 bearings each, 20 kHz snapshots every 10 minutes).** The
+archive is the 1,075,597,174-byte file that `fabguard.ims.URL` served on 2026-10-15; its SHA-256 is
+pinned in `ims.py` and checked before anything is unpacked. On 2026-12-17 that URL answered 403
+(`AccessDenied`) to an anonymous request, so a fresh download may fail; a copy placed at
+`data/ims/bearings.zip` is checked against the same digest. Each
 bearing got its own model fitted on its own early snapshots, as if commissioning a new machine.
 Three commissioning rules were compared; the last two were added after the first was seen to fail.
 Figures are for the healthy reference, counted over recorded time, on the other bearings before a
