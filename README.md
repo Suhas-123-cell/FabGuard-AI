@@ -324,8 +324,8 @@ Every layer there is marked **run**, **validated** (static checks only) or **unr
 runs behind each claim. In short:
 
 - One Dockerfile with two digest-pinned targets (uid 10001, read-only root): `slim` for the API, the
-  worker and `fabguard-init`, and `runtime` (everything) for the UI and the monitor. Compose runs
-  both; Kubernetes runs them the same way, and ECS still runs `runtime` for every process. `make up`,
+  worker and `fabguard-init`, and `runtime` (everything) for the UI and the monitor. Compose, the
+  Kubernetes manifests and the ECS task definitions all use that split. `make up`,
   `make up-observability` (Prometheus, Alertmanager to a local webhook, Grafana) and `make smoke`
   (a throwaway Compose project; synthetic evidence, so it does not test the detector) were run.
 - CI (`ci.yml`: lint and type check, secret scan, tests with PostgreSQL, observability rules, audit,

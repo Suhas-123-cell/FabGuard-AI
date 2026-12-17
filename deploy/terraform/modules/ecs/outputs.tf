@@ -27,6 +27,11 @@ output "internal_api_url" {
   value = local.api_url
 }
 
+output "task_images" {
+  description = "Image of the main container of each task definition, by task name."
+  value       = { for k, t in aws_ecs_task_definition.this : k => jsondecode(t.container_definitions)[0].image }
+}
+
 output "migrate_container_definitions" {
   description = "Rendered container definitions (JSON) of the migrate task: the migrate container, then roles."
   value       = aws_ecs_task_definition.this["migrate"].container_definitions

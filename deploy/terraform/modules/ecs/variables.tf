@@ -38,9 +38,11 @@ variable "image_repository_url" {
 
 variable "image_tag" {
   description = <<-EOT
-    Tag the Terraform-managed task definitions start from. The deploy workflow registers new
-    revisions with the commit SHA and updates the services, so this only matters for the first apply
-    and when Terraform itself registers a new revision. Set it to the tag currently deployed.
+    Tag the Terraform-managed task definitions start from. The ui and replay tasks use it as it is
+    (the full image); the api, worker and migrate tasks use <tag>-slim, the Dockerfile's `slim`
+    target, which the deploy workflow pushes next to it. The workflow registers new revisions with
+    the commit SHA and updates the services, so this only matters for the first apply and when
+    Terraform itself registers a new revision. Set it to the tag currently deployed.
   EOT
   type        = string
 }

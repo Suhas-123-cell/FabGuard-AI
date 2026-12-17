@@ -14,7 +14,7 @@ variable "force_delete" {
 }
 
 variable "max_tagged_images" {
-  description = "Keep at most this many tagged images; older ones expire."
+  description = "Keep at most this many tagged images; older ones expire. A deploy pushes two (the full image and <tag>-slim), so the default keeps the last 15 deploys."
   type        = number
   default     = 30
 }

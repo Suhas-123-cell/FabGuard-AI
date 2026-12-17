@@ -1,5 +1,9 @@
 locals {
-  image        = "${var.image_repository_url}:${var.image_tag}"
+  image = "${var.image_repository_url}:${var.image_tag}"
+  # The Dockerfile's `slim` target, which the deploy workflow pushes to the same repository as
+  # <tag>-slim: the image without the UI and detector stack, for the three tasks that never
+  # import it (api, worker, migrate). The ui and replay tasks run the full image.
+  slim_image   = "${local.image}-slim"
   namespace    = "${var.name}.local"
   api_url      = "http://api.${local.namespace}:8000"
   uses_llm_key = var.llm_provider != "offline" && var.llm_api_key_secret_arn != null
@@ -77,7 +81,7 @@ locals {
     api = {
       cpu     = var.api_cpu
       memory  = var.api_memory
-      image   = local.image
+      image   = local.slim_image
       command = ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
       port    = 8000
       probe   = "http://127.0.0.1:8000/livez"
@@ -89,7 +93,7 @@ locals {
     worker = {
       cpu     = var.worker_cpu
       memory  = var.worker_memory
-      image   = local.image
+      image   = local.slim_image
       command = ["fabguard-worker"]
       port    = 9100
       probe   = "http://127.0.0.1:9100/livez"
@@ -142,7 +146,7 @@ locals {
     migrate = {
       cpu     = 256
       memory  = 512
-      image   = local.image
+      image   = local.slim_image
       command = ["fabguard-init"]
       port    = null
       probe   = null

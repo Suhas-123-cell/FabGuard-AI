@@ -147,6 +147,17 @@ run "services_start_on_a_pushed_tag" {
     enable_services = true
     image_tag       = "sha-0123456789ab"
   }
+
+  # The deploy workflow pushes <tag> (everything) and <tag>-slim (no UI, no detector stack).
+  assert {
+    condition     = alltrue([for task in ["api", "worker", "migrate"] : endswith(module.ecs.task_images[task], ":sha-0123456789ab-slim")])
+    error_message = "The api, worker and migrate tasks must run the slim image."
+  }
+
+  assert {
+    condition     = alltrue([for task in ["ui", "replay"] : endswith(module.ecs.task_images[task], ":sha-0123456789ab")])
+    error_message = "The ui and replay tasks need the full image: they run Streamlit and the detector."
+  }
 }
 
 # authenticate-oidc makes the load balancer call the identity provider's token and user info

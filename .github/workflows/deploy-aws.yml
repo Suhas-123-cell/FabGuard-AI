@@ -1,13 +1,18 @@
 name: Deploy to AWS
 
-# Builds the image, scans it with Trivy and runs it, pushes it to ECR, runs the migration task, rolls
-# the three ECS services and smoke-tests /readyz through the load balancer. It does nothing unless the repository variable
+# Builds both image targets (the full one and `slim`), scans them with Trivy and checks what each
+# contains, pushes them to ECR, runs the migration task, rolls the three ECS services and
+# smoke-tests /readyz through the load balancer. The API, the worker and the migration task run
+# the slim image; the UI and the replay task run the full one, as under Compose and Kubernetes.
+# It does nothing unless the repository variable
 # AWS_DEPLOY_ROLE_ARN is set (the `github_deploy_role_arn` output of deploy/terraform/envs/dev).
 # The pipeline is written against the infrastructure in deploy/terraform; it has not been run
 # against a real AWS account.
 #
-# Manual only. A deploy is started from the Actions tab (Run workflow) on main or on a v* tag. It is
-# deliberately not chained to release.yml: a release created there with GITHUB_TOKEN would not start
+# Manual only. A deploy is started from the Actions tab (Run workflow) on main, and only on main:
+# the job's `if:` and the deploy role's trust policy (`github_deploy_refs`, default
+# refs/heads/main) both refuse any other ref, a v* tag included. Deploying from a tag means
+# changing both. It is deliberately not chained to release.yml: a release created there with GITHUB_TOKEN would not start
 # another workflow (GitHub does not trigger workflows from events caused by that token), and a deploy
 # to a shared account should be a decision, not a side effect of tagging.
 #
@@ -138,33 +143,54 @@ jobs:
           {
             echo "tag=$tag"
             echo "image=$REGISTRY/$ECR_REPOSITORY:$tag"
+            echo "slim_image=$REGISTRY/$ECR_REPOSITORY:$tag-slim"
             echo "cluster=fabguard-$FABGUARD_ENVIRONMENT"
             echo "prefix=fabguard-$FABGUARD_ENVIRONMENT"
           } >> "$GITHUB_OUTPUT"
 
-      # The repository has immutable tags, so a commit that was already pushed is reused, not rebuilt.
-      - name: Is this commit already in ECR?
+      # The repository has immutable tags, so an image that was already pushed is reused, not
+      # rebuilt. Only "no such image" counts as absent: a throttled call, an expired credential or
+      # a missing permission stops the run here, before a build whose push could only fail.
+      - name: Are this commit's images already in ECR?
         id: exists
+        env:
+          TAG: ${{ steps.names.outputs.tag }}
         run: |
-          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-              --image-ids "imageTag=${{ steps.names.outputs.tag }}" >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          in_ecr() { # in_ecr TAG: prints true or false
+            local answer
+            if answer=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+                --image-ids "imageTag=$1" --query 'imageDetails[0].imageDigest' --output text 2>&1); then
+              echo true
+            elif grep -q ImageNotFoundException <<< "$answer"; then
+              echo false
+            else
+              echo "::error::could not ask ECR whether $1 exists: $answer" >&2
+              return 1
+            fi
+          }
+          full=$(in_ecr "$TAG")
+          slim=$(in_ecr "$TAG-slim")
+          echo "full image present: $full; slim image present: $slim"
+          {
+            echo "full=$full"
+            echo "slim=$slim"
+            if [ "$full" = true ] && [ "$slim" = true ]; then echo "built=false"; else echo "built=true"; fi
+          } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.exists.outputs.present == 'false'
+        if: steps.exists.outputs.built == 'true'
 
-      # linux/amd64 only: it matches cpu_architecture = "X86_64", the Terraform default. The image is
-      # built into the local daemon first, scanned and run, and only then pushed, so ECR never holds
-      # bytes that were not checked (the Dockerfile's `apt-get upgrade` makes every build differ, so
-      # the image CI scanned is not this one). It is a separate build from the GHCR release, so the
-      # release's attestation does not describe it: BuildKit cannot attach an SBOM or provenance to
-      # an image loaded into the daemon, so the steps after the push write an SBOM of these bytes
-      # and a GitHub build-provenance attestation for the digest ECR reports.
-      - name: Build (not pushed yet)
-        if: steps.exists.outputs.present == 'false'
+      # linux/amd64 only: it matches cpu_architecture = "X86_64", the Terraform default. Each image
+      # is built into the local daemon first, scanned and checked, and only then pushed, so ECR
+      # never holds bytes that were not checked (the Dockerfile's `apt-get upgrade` makes every
+      # build differ, so the images CI scanned are not these). They are separate builds from the
+      # GHCR release, so the release's attestations do not describe them: BuildKit cannot attach
+      # an SBOM or provenance to an image loaded into the daemon, so the steps after the push
+      # write an SBOM of these bytes and a GitHub build-provenance attestation for each digest
+      # ECR reports.
+      - name: Build the full image (not pushed yet)
+        if: steps.exists.outputs.full == 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -175,63 +201,125 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ steps.names.outputs.tag }}
             REVISION=${{ github.sha }}
           cache-from: type=gha,scope=deploy-aws
           cache-to: type=gha,mode=max,scope=deploy-aws
 
-      - name: Trivy scan of the built image (fails on fixable CRITICAL/HIGH)
-        if: steps.exists.outputs.present == 'false'
+      - name: Build the slim image (not pushed yet)
+        if: steps.exists.outputs.slim == 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: slim
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ steps.names.outputs.slim_image }}
+          provenance: false
+          sbom: false
+          build-args: |
+            VERSION=${{ steps.names.outputs.tag }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=deploy-aws-slim
+          cache-to: type=gha,mode=max,scope=deploy-aws-slim
+
+      # One line per image built in this run: name, reference, tarball.
+      - name: List the images built in this run
+        if: steps.exists.outputs.built == 'true'
         env:
           IMAGE: ${{ steps.names.outputs.image }}
+          SLIM_IMAGE: ${{ steps.names.outputs.slim_image }}
+          FULL_PRESENT: ${{ steps.exists.outputs.full }}
+          SLIM_PRESENT: ${{ steps.exists.outputs.slim }}
         run: |
           mkdir -p runs
-          docker save "$IMAGE" -o runs/image.tar
-          make scan SCAN_TAR=runs/image.tar
+          : > "$RUNNER_TEMP/built.tsv"
+          [ "$FULL_PRESENT" = true ] || printf 'full\t%s\truns/image-full.tar\n' "$IMAGE" >> "$RUNNER_TEMP/built.tsv"
+          [ "$SLIM_PRESENT" = true ] || printf 'slim\t%s\truns/image-slim.tar\n' "$SLIM_IMAGE" >> "$RUNNER_TEMP/built.tsv"
+          cat "$RUNNER_TEMP/built.tsv"
 
-      - name: Run the built image, then push it
-        if: steps.exists.outputs.present == 'false'
+      - name: Trivy scan of the built images (fails on fixable CRITICAL/HIGH)
+        if: steps.exists.outputs.built == 'true'
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r name image tar; do
+            docker save "$image" -o "$tar"
+            echo "::group::trivy $name"
+            make scan SCAN_TAR="$tar"
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/built.tsv"
+
+      # scripts/check_images.sh is what CI runs on its own build: in the slim image the API, the
+      # worker and init import without the UI and detector stack and none of it is installed; in
+      # the full image that stack, fabguard.replay and fabguard.monitor all import. So every
+      # process ECS will start from these bytes has been imported before they reach the registry.
+      # An image that was pushed by an earlier run is pulled, so the pair is always checked.
+      - name: Check what each image contains, then push the ones built here
+        if: steps.exists.outputs.built == 'true'
         env:
           IMAGE: ${{ steps.names.outputs.image }}
+          SLIM_IMAGE: ${{ steps.names.outputs.slim_image }}
+          FULL_PRESENT: ${{ steps.exists.outputs.full }}
+          SLIM_PRESENT: ${{ steps.exists.outputs.slim }}
         run: |
-          docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-            --entrypoint python "$IMAGE" -c \
-            "import fabguard, fabguard.api, fabguard.worker, fabguard.initialize; print('image imports ok')"
-          docker push "$IMAGE"
+          set -euo pipefail
+          [ "$FULL_PRESENT" = false ] || docker pull --quiet "$IMAGE"
+          [ "$SLIM_PRESENT" = false ] || docker pull --quiet "$SLIM_IMAGE"
+          scripts/check_images.sh "$SLIM_IMAGE" "$IMAGE"
+          while IFS=$'\t' read -r _ image _; do
+            docker push "$image"
+          done < "$RUNNER_TEMP/built.tsv"
 
-      - name: SBOM of the pushed image (CycloneDX)
-        if: steps.exists.outputs.present == 'false'
-        run: make scan SCAN_TAR=runs/image.tar SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0
+      - name: SBOM of each pushed image (CycloneDX)
+        if: steps.exists.outputs.built == 'true'
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r name _ tar; do
+            make scan SCAN_TAR="$tar" SCAN_FORMAT=cyclonedx SCAN_OUTPUT="runs/sbom-$name.cdx.json" SCAN_EXIT=0
+          done < "$RUNNER_TEMP/built.tsv"
 
-      - name: Upload the SBOM
-        if: steps.exists.outputs.present == 'false'
+      - name: Upload the SBOMs
+        if: steps.exists.outputs.built == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ecr-image-sbom-${{ steps.names.outputs.tag }}
-          path: runs/sbom.cdx.json
+          path: runs/sbom-*.cdx.json
           if-no-files-found: error
           retention-days: 90
 
-      - name: Digest of the image in ECR
+      - name: Digests of the images in ECR
         id: pushed
-        if: steps.exists.outputs.present == 'false'
+        if: steps.exists.outputs.built == 'true'
         run: |
-          digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-            --image-ids "imageTag=${{ steps.names.outputs.tag }}" \
-            --query 'imageDetails[0].imageDigest' --output text)
-          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::ECR reported no digest for the pushed tag (got '$digest')"; exit 1
-          fi
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          while IFS=$'\t' read -r name image _; do
+            digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+              --image-ids "imageTag=${image##*:}" \
+              --query 'imageDetails[0].imageDigest' --output text)
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::ECR reported no digest for the pushed $name image (got '$digest')"; exit 1
+            fi
+            echo "$name: $digest"
+            echo "$name=$digest" >> "$GITHUB_OUTPUT"
+          done < "$RUNNER_TEMP/built.tsv"
 
       # Stored in GitHub's attestation store, not in ECR. Verify with:
       #   gh attestation verify oci://<registry>/<repository>@<digest> --repo <owner>/<repo>
-      - name: Attest build provenance of the ECR image
-        if: steps.exists.outputs.present == 'false'
+      - name: Attest build provenance of the full ECR image
+        if: steps.exists.outputs.full == 'false'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
-          subject-digest: ${{ steps.pushed.outputs.digest }}
+          subject-digest: ${{ steps.pushed.outputs.full }}
+          push-to-registry: false
+
+      - name: Attest build provenance of the slim ECR image
+        if: steps.exists.outputs.slim == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          subject-digest: ${{ steps.pushed.outputs.slim }}
           push-to-registry: false
 
       # Every deploy runs the migrate task, whose roles container needs psql. Terraform points it at
@@ -254,10 +342,14 @@ jobs:
           repository=${roles_image#"$REGISTRY"/}
           repository=${repository%@*}
           digest=${roles_image##*@}
-          if aws ecr describe-images --repository-name "$repository" \
-              --image-ids "imageDigest=$digest" >/dev/null 2>&1; then
+          # As above: only "no such image" means the copy is needed; any other error stops the run.
+          if answer=$(aws ecr describe-images --repository-name "$repository" \
+              --image-ids "imageDigest=$digest" --query 'imageDetails[0].imageDigest' --output text 2>&1); then
             echo "$digest is already in $repository"
             exit 0
+          elif ! grep -q ImageNotFoundException <<< "$answer"; then
+            echo "::error::could not ask ECR whether $digest is in $repository: $answer"
+            exit 1
           fi
           # The pin this commit carries (the default of database_client_image).
           upstream=$(grep -oE '"[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}"' \
@@ -306,13 +398,14 @@ jobs:
           }
           LIB
 
-      # The migration task must run the NEW image: a release may ship new migrations.
+      # The migration task must run the NEW image: a release may ship new migrations. It runs
+      # fabguard-init, which the slim image carries.
       - name: Run the database migration task and wait for its exit code
         id: migrate
         env:
           CLUSTER: ${{ steps.names.outputs.cluster }}
           PREFIX: ${{ steps.names.outputs.prefix }}
-          IMAGE: ${{ steps.names.outputs.image }}
+          IMAGE: ${{ steps.names.outputs.slim_image }}
         run: |
           source "$RUNNER_TEMP/lib.sh"
           migrate_arn=$(register_revision "$PREFIX-migrate" "$IMAGE" deploy/k8s/base/config/runtime_role.sql)
@@ -361,6 +454,7 @@ jobs:
           CLUSTER: ${{ steps.names.outputs.cluster }}
           PREFIX: ${{ steps.names.outputs.prefix }}
           IMAGE: ${{ steps.names.outputs.image }}
+          SLIM_IMAGE: ${{ steps.names.outputs.slim_image }}
         run: |
           source "$RUNNER_TEMP/lib.sh"
           : > "$RUNNER_TEMP/previous.tsv"
@@ -368,7 +462,9 @@ jobs:
           for svc in api worker ui; do
             previous=$(aws ecs describe-services --cluster "$CLUSTER" --services "$PREFIX-$svc" \
               --query 'services[0].taskDefinition' --output text)
-            new=$(register_revision "$PREFIX-$svc" "$IMAGE")
+            # The UI needs the detector and Streamlit; the API and the worker do not carry them.
+            if [ "$svc" = ui ]; then image=$IMAGE; else image=$SLIM_IMAGE; fi
+            new=$(register_revision "$PREFIX-$svc" "$image")
             printf '%s\t%s\n' "$svc" "$previous" >> "$RUNNER_TEMP/previous.tsv"
             printf '%s\t%s\n' "$svc" "$new" >> "$RUNNER_TEMP/current.tsv"
             aws ecs update-service --cluster "$CLUSTER" --service "$PREFIX-$svc" \
@@ -479,7 +575,8 @@ jobs:
           curl -sS --max-time 10 -i "$BASE/readyz" || true
           exit 1
 
-      # The replay task is the one-off producer (`fabguard-replay --submit`, see the Terraform README).
+      # The replay task is the one-off producer (`fabguard-replay --submit`, see the Terraform README);
+      # it runs the detector, so it uses the full image.
       # It is not a service, so nothing rolls it back, and the README tells operators to run the
       # family's latest revision. It is therefore registered only after the rollout and the smoke
       # test have passed: a rejected image never becomes the latest replay revision. (Skipped, like
@@ -539,10 +636,12 @@ jobs:
         if: success() && steps.rollout.outputs.desired != '0'
         env:
           IMAGE: ${{ steps.names.outputs.image }}
+          SLIM_IMAGE: ${{ steps.names.outputs.slim_image }}
           BASE: ${{ steps.access.outputs.base }}
         run: |
           {
             echo "### Deployed to AWS ($FABGUARD_ENVIRONMENT)"
-            echo "- Image: \`$IMAGE\`"
+            echo "- API, worker and migration: \`$SLIM_IMAGE\`"
+            echo "- UI and replay: \`$IMAGE\`"
             echo "- Smoke-tested: \`$BASE/readyz\`"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -142,7 +142,9 @@ target-5xx alarm catches.
 then registers a new revision of each family from the latest active one with only the image swapped
 (plus the grants SQL for the migrate family, see "Database credentials"), and updates the service; services ignore `task_definition` drift so `terraform apply` does not roll
 back a deploy. Changing task configuration in Terraform registers a new revision but the services
-only pick it up on the next deploy. Keep `image_tag` pointing at what is deployed when you apply.
+only pick it up on the next deploy. Keep `image_tag` pointing at what is deployed when you apply:
+the ui and replay tasks use that tag and the api, worker and migrate tasks use `<image_tag>-slim`,
+which the workflow pushes with it.
 Services use the deployment circuit breaker with automatic rollback. The worker rolls with a surge
 (min healthy 100%, max 200%), like the Kubernetes Deployment: two workers cannot claim the same
 delivery (`FOR UPDATE SKIP LOCKED` plus a lease), and a bad image never takes the only worker offline.
@@ -257,9 +259,10 @@ the model must be changed together. The access point itself is still read-write 
 remove that and is not built.
 
 **5. First deploy.** Run the "Deploy to AWS" workflow (Actions tab, Run workflow, branch `main`). It
-builds and pushes `sha-<commit>` to ECR, runs the migration task (`fabguard-init`, then the `roles`
-container that creates the three database roles) and waits for both exit codes, registers new
-revisions and updates the services.
+builds both image targets and pushes them to ECR as `sha-<commit>` (everything: the ui and replay
+tasks) and `sha-<commit>-slim` (no UI and no detector stack: the api, worker and migrate tasks),
+runs the migration task (`fabguard-init`, then the `roles` container that creates the three
+database roles) and waits for both exit codes, registers new revisions and updates the services.
 
 The `roles` container needs `psql`, from the pinned pgvector image. By default
 (`mirror_database_client_image = true`) Terraform creates a second ECR repository,
@@ -282,7 +285,7 @@ service has zero tasks, so the workflow skips the smoke test and says so in the 
 
 **6. Turn the services on.** Set `enable_services = true` and `image_tag` to the tag the workflow
 pushed (shown in its summary), then `terraform apply`. After that apply, run the deploy workflow
-once more (the image is already in ECR, so it reuses the tag) to get the gated rollout, the
+once more (the images are already in ECR, so it reuses the tags) to get the gated rollout, the
 circuit-breaker check and the `/readyz` smoke test: step 5 skips the smoke test because the desired
 count is 0, and a plain `terraform apply` does not wait for steady state. Later deploys are just
 the workflow, started by hand from the Actions tab. It is not triggered by a release: a release that `release.yml` creates
@@ -329,8 +332,9 @@ publish it set `expose_ui` and `ui_oidc`. To use a real LLM provider, set
   GitHub runner to reach the ALB, so the workflow temporarily adds the runner's `/32` to the ALB
   security group and removes it afterwards. The deploy role can edit only that one group, but any
   rule in it: the policy cannot hold the workflow to a `/32` (step 3, "What the deploy role can
-  reach"). The image
-  is Trivy-scanned and run once before it is pushed to ECR.
+  reach"). Both images are Trivy-scanned, and `scripts/check_images.sh` imports in each the
+  modules its tasks run (the API, the worker and init in `slim`; the detector stack, replay and
+  the monitor in the full image), before either is pushed to ECR.
 - **Migrations are forward-only, and a rollback does not undo them.** The migration task runs first
   and nothing reverses it: the rollback step, and the ECS circuit breaker, put back the previous
   task definitions of the services only. During every rollout the previous API and worker also run
@@ -560,13 +564,13 @@ What each of these can and cannot see:
   invented, and the mock says what a provider returns only where the test file tells it to (it
   sets `master_user_secret = []`, for example): it tests the wiring between modules, not AWS. IAM
   policy documents are data sources, which the mock replaces, so their content is not tested here.
-- **An offline plan was rendered for an earlier revision, not this one.** `terraform plan` on
-  `envs/dev` with mock access keys, `skip_*` provider flags and a local stand-in for the one STS
-  call gave 137 resources to add for the default variables (143 with
-  `egress_mode=vpc_endpoints`, 146 with `private_aws_endpoints = true`). This revision adds the
-  mirror repository and its lifecycle policy and was not planned. A plan shows resource counts,
-  security-group rules and IAM documents. It does not show anything computed, and it does not
-  prove that AWS accepts what it shows.
+- **An offline plan of this revision was rendered.** `terraform plan` on `envs/dev` with mock
+  access keys, the `skip_*` provider flags, `availability_zones` set (so nothing asks EC2 for
+  them) and a local stand-in for the one call that is left, STS `GetCallerIdentity`, gave 139
+  resources to add for the default variables, 145 with `egress_mode=vpc_endpoints` and 148 with
+  `private_aws_endpoints = true`. The stand-in logged that call and no other, and no request went
+  to AWS. A plan shows resource counts, security-group rules and IAM documents. It does not show
+  anything computed, and it does not prove that AWS accepts what it shows.
 - **Checkov and Trivy read the source**, not a plan.
 
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
@@ -635,8 +639,9 @@ What each of these can and cannot see:
   AWS CLI calls, JMESPath queries, the `gh run list` CI gate and IAM permissions are reasoned, not
   exercised. Its post-deploy check calls only `/livez` and `/readyz` through the load balancer: that
   proves the API is up and reaches the database, not that the worker investigates, that the EFS
-  artifact path reads, or that the role-token boundary holds. The Trivy scan and the run of the
-  built image before the push, and the replay family revision, are part of what has not run.
+  artifact path reads, or that the role-token boundary holds. The Trivy scan and the content check
+  of the two built images before the push, and the replay family revision, are part of what has
+  not run.
 - Deploying with every desired count at 0 (step 5) is expected to report a completed rollout so
   the workflow reaches its skip-the-smoke-test branch; not observed.
 - **`roles` container against RDS.** `runtime_role.sql` was run as a non-superuser owner that holds

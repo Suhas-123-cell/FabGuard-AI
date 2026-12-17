@@ -239,8 +239,9 @@ exactly those three modules in a `docker run` and asserts the excluded packages 
 for `init`, `api`, `worker` and `alert-sink` and `runtime` for `ui` and `monitor`, and the release
 publishes both (`<version>` and `<version>-slim`) after testing them in those roles. The Kubernetes
 manifests use the same split (`slim` for the API, the worker and the migration Job, `runtime` for
-the UI). ECS still runs `runtime` for every task; moving it to `slim` means a second ECR repository
-and a second build in the deploy workflow. The builder runs
+the UI), and so do the ECS task definitions (`slim` for the api, worker and migrate tasks, `runtime`
+for the ui and replay tasks): the deploy workflow builds both targets and pushes them to the one
+ECR repository as `sha-<commit>` and `sha-<commit>-slim`. The builder runs
 `uv sync --frozen --no-dev --no-editable`: every runtime dependency comes from `uv.lock` with its
 sha256 checked. `uv.lock` does not record build requirements, and the project itself is built from
 source in an isolated environment, so `pyproject.toml` pins the build backend and its dependencies
@@ -933,8 +934,6 @@ the smoke test, on every CI run; Last verified).
   one-command demo was considered and not built; the README's no-dataset recipe is the substitute.
 - Database password rotation, a DB password read from a secret at connect time, and an S3-backed
   artifact store were considered and not built.
-- ECS runs the full `runtime` image for the API and the worker, not the `slim` one that Compose and
-  Kubernetes run and the release publishes for those roles.
 - The API does not read an evidence artifact when it accepts an event. An event whose artifact
   contradicts its envelope is accepted and fails in the worker; the producer learns why from
   `failure_reason` on the incident, not from the response to its POST.
