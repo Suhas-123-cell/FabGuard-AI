@@ -35,6 +35,13 @@ data:
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
             regex: api
             action: keep
+          # Only pods that have started. A pod that never did (image pull failing, unschedulable)
+          # is Pending and has no process to scrape: as a target it would read `up == 0` and
+          # fire the Down alert during a stuck rollout while the old pods still serve. A pod
+          # whose container starts and then crashes is Running and stays a target.
+          - source_labels: [__meta_kubernetes_pod_phase]
+            regex: Running
+            action: keep
           - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
             regex: "true"
             action: keep
@@ -59,6 +66,13 @@ data:
             action: keep
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
             regex: worker
+            action: keep
+          # Only pods that have started. A pod that never did (image pull failing, unschedulable)
+          # is Pending and has no process to scrape: as a target it would read `up == 0` and
+          # fire the Down alert during a stuck rollout while the old pods still serve. A pod
+          # whose container starts and then crashes is Running and stays a target.
+          - source_labels: [__meta_kubernetes_pod_phase]
+            regex: Running
             action: keep
           - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
             regex: "true"

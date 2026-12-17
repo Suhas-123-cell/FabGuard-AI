@@ -15,6 +15,8 @@ hack/deploy.sh             install or upgrade an overlay, migrations first (see 
 hack/rollout-test.sh       restart the API under load and fail if one request is dropped
 hack/load-assets.sh        copy the trained model and raw recordings into the cluster's volumes
 hack/monitoring.sh         install examples/monitoring: a Prometheus that scrapes the api and worker pods
+hack/monitoring-test.sh    with that Prometheus: a rollout stuck on a missing image must raise no Down alert
+hack/outage-test.sh        take PostgreSQL away for a minute and fail if the worker container restarts
 examples/monitoring/       scrape config (job="fabguard-api", job="fabguard-worker"), RBAC, Prometheus Deployment
 ```
 
@@ -228,7 +230,10 @@ anything; this is a convention, nothing enforces it). Nothing rolls the schema b
 `kubectl rollout undo` reverts a Deployment, not the database.
 
 **After a database outage.** The worker retries in its own process while the database is away, and
-claims work again within about 12 s of its return. Only after five minutes of nothing but
+claims work again within about 12 s of its return. `hack/outage-test.sh` checks that on a running
+install, and the CI kind job runs it: PostgreSQL is scaled to 0 for a minute and back, and the
+worker must log that it is retrying, reach the database within 60 s of its return, and still be
+the same container with the same restart count. Only after five minutes of nothing but
 infrastructure errors does it exit 1, and then the kubelet restarts it with crash back-off (10 s
 doubling to 5 minutes): after an outage that long it can stay in `CrashLoopBackOff` for minutes
 after PostgreSQL is back, and `kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`
@@ -251,19 +256,22 @@ deploy/k8s/hack/monitoring.sh
 kubectl -n monitoring port-forward svc/prometheus 9090:9090    # Status > Targets, Alerts
 ```
 
-Observed on kind on an earlier revision (Kubernetes 1.34, the pinned `prom/prometheus:v3.17.0`, when the
-rules file had 11 rules): the api and worker targets `up` with the
-right job labels, all 11 alerting rules loaded healthy and inactive, `up{job="fabguard-api"}` and
-`up{job="fabguard-worker"}` equal to 1; scaling the PostgreSQL StatefulSet to 0 turned
-`FabGuardDatabaseUnreachableFromApi` pending after about 30 s, and scaling it back made it inactive
-again. It was not left running long enough to fire. The rules file has 15 rules now (`Watchdog`,
-`FabGuardMonitoringTargetDown`, `FabGuardTargetMissing` and `FabGuardRestartLoop` were added) and this
-example was not run again with them. `Watchdog` always fires, and there is no Alertmanager here to
-receive it; the example scrapes `prometheus` as well as the api and worker pods, and has no
-`alertmanager` job. **Limits:** no Alertmanager (alerts are visible
-in the Prometheus UI only), no Grafana, no persistent volume (data lives in an `emptyDir`), a single
-replica, and the example is not part of any overlay or of the CI kind job (the manifests are
-schema-checked by `hack/validate.sh`).
+Only pods in phase `Running` are scrape targets. A pod that never started (an image that cannot be
+pulled, a node that cannot schedule it) has no process to scrape; as a target it would read
+`up == 0` and fire `FabGuardApiDown` or `FabGuardWorkerDown` during a stuck rollout while the old
+pods still serve. A pod whose container starts and then crashes is `Running`, stays a target, and
+does raise the alert.
+
+`hack/monitoring-test.sh` checks that on a running install, and the CI kind job runs it: it
+installs this example, points the api and worker Deployments at an image that does not exist, and
+for 180 s (the Down alerts wait 120) requires that the old pods stay the only targets, that all
+are up, and that neither Down alert is pending or firing; then it rolls the Deployments back.
+With the phase filter removed the same script fails as soon as the stuck pods appear as targets.
+
+**Limits:** no Alertmanager (alerts are visible in the Prometheus UI only, `Watchdog` included,
+which always fires), no Grafana, no persistent volume (data lives in an `emptyDir`), a single
+replica, and the example is not part of any overlay. Only the two Down alerts were watched on a
+cluster; the other 13 rules load from the same file the Compose stack tests.
 
 ## PostgreSQL
 

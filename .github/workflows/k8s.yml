@@ -7,6 +7,7 @@ on:
   pull_request:
     paths: &paths
       - "deploy/k8s/**"
+      - "deploy/observability/prometheus/rules/**"
       - "Dockerfile"
       - ".dockerignore"
       - "src/**"
@@ -162,6 +163,16 @@ jobs:
 
       - name: Restarting the API drops no requests
         run: deploy/k8s/hack/rollout-test.sh
+
+      # PostgreSQL goes away for a minute: the worker must retry in its own process and come back
+      # without a container restart, which under the kubelet's back-off would cost minutes.
+      - name: The worker rides out a database outage without a restart
+        run: deploy/k8s/hack/outage-test.sh
+
+      # The example Prometheus with the shipped alert rules: a rollout stuck on an image that
+      # cannot be pulled must not fire FabGuardApiDown or FabGuardWorkerDown while the old pods serve.
+      - name: A stuck rollout raises no Down alert in the monitoring example
+        run: deploy/k8s/hack/monitoring-test.sh
 
       - name: Dump cluster state on failure
         if: failure()
