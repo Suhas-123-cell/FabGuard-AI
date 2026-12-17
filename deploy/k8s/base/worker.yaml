@@ -93,7 +93,11 @@ spec:
           # The worker has no request port. It serves /metrics and /livez on 9100 from a thread in
           # the same process. /livez returns 503 when the poll loop has not completed a poll or a
           # graph-node boundary within its heartbeat window (180s with the defaults), so a wedged
-          # loop gets the pod restarted. Readiness stays on /metrics: the worker takes no traffic.
+          # loop gets the pod restarted. Readiness uses the same endpoint, so a stalled worker also
+          # reads NotReady and `rollout status` does not call it finished. The worker takes no
+          # traffic, so readiness only gates rollouts and the disruption budget. It follows the
+          # loop, not the database: the heartbeat also beats on infrastructure errors, so during a
+          # database outage the pod stays Ready until the process exits after repeated errors.
           startupProbe:
             httpGet: {path: /livez, port: metrics}
             periodSeconds: 3
@@ -104,7 +108,7 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
-            httpGet: {path: /metrics, port: metrics}
+            httpGet: {path: /livez, port: metrics}
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3

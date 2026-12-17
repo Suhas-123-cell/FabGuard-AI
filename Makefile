@@ -109,9 +109,16 @@ test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PO
 	FABGUARD_TEST_POSTGRES_URL="postgresql://fabguard:fabguard@127.0.0.1:$(PG_PORT)/fabguard_test" \
 		$(PYTEST_COV)
 
-# Known, unfixed advisories only (no fixed release exists on PyPI as of the audit). orjson reaches
-# the lock through langgraph-sdk/langsmith; FabGuard never imports it. Remove each ID once a
-# fixed orjson is published and locked.
+# Known, unfixed advisories only (no fixed release exists on PyPI as of the audit). orjson is in the
+# lock because langsmith requires it, and it IS imported at runtime: importing fabguard.api,
+# fabguard.worker or fabguard.initialize leaves orjson in sys.modules, because langchain-core
+# loads langsmith. No FabGuard code calls orjson.dumps or orjson.loads; the callers are in
+# langsmith's client (langgraph and langgraph-sdk import `meteorjson` under the name orjson, and
+# LangGraph's checkpoint serializer uses msgpack). Tracing is off: no LANGSMITH_* or
+# LANGCHAIN_* variable is set in the code, compose.yaml, the Kubernetes manifests or the ECS task
+# definitions, so no request data is handed to it. That is a reachability argument from reading the
+# sources, not a proof. Remove each ID once a fixed orjson is published and locked, and do not
+# enable LangSmith tracing while they are ignored.
 AUDIT_IGNORES := --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
 	--ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
 

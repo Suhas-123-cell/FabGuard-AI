@@ -76,8 +76,8 @@ FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG CREATED=unknown
+# The description is set per target below: the two images contain different things.
 LABEL org.opencontainers.image.title="FabGuard AI" \
-      org.opencontainers.image.description="Bearing-fault detector, bounded investigation worker, API and UI" \
       org.opencontainers.image.source="https://github.com/Suhas-123-cell/FabGuard-AI" \
       org.opencontainers.image.url="https://github.com/Suhas-123-cell/FabGuard-AI" \
       org.opencontainers.image.licenses="MIT" \
@@ -140,6 +140,7 @@ WORKDIR /app
 # The API, the worker and init: no UI, no detector stack, no app.py, no evaluation reports. The
 # probes and the command are defined by the consumers, as for `runtime` below.
 FROM runtime-base AS slim
+LABEL org.opencontainers.image.description="Investigation worker, API and database initialisation (no UI, no detector)"
 COPY --from=builder-slim /opt/venv /opt/venv
 COPY migrations ./migrations
 COPY references ./references
@@ -151,6 +152,7 @@ CMD ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0
 
 # The last stage, so a plain `docker build .` produces this one: every process, the UI included.
 FROM runtime-base AS runtime
+LABEL org.opencontainers.image.description="Bearing-fault detector, bounded investigation worker, API and UI"
 COPY --from=builder /opt/venv /opt/venv
 COPY app.py ./
 COPY migrations ./migrations

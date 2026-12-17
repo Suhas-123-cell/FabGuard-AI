@@ -1,9 +1,11 @@
 # Install once with `uvx pre-commit install`; run everything with `uvx pre-commit run --all-files`.
 # CI runs the same ruff, shellcheck, actionlint, hadolint and gitleaks checks (see `make lint`).
 # Keep the ruff rev equal to the ruff version locked in uv.lock so formatting cannot drift.
+# Every rev is a commit SHA with its tag in a comment (what `pre-commit autoupdate --freeze` writes),
+# like the actions in the workflows: a moved tag cannot change what runs.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
     hooks:
       - id: check-added-large-files
         args: ["--maxkb=1024"]
@@ -18,7 +20,7 @@ repos:
       - id: trailing-whitespace
         args: ["--markdown-linebreak-ext=md"]
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.8
+    rev: 2eeb5678de71a00c0902cbda7105d328432f72cb # frozen: v0.16.8
     hooks:
       # Same scope as CI (`make lint-py`); notebooks and docs/ helpers are not linted.
       - id: ruff-check
@@ -27,7 +29,7 @@ repos:
       - id: ruff-format
         files: ^(src/|tests/|scripts/|app\.py$)
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.1
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # frozen: v8.30.1
     hooks:
       - id: gitleaks
         args: ["--config=.github/gitleaks.toml"]

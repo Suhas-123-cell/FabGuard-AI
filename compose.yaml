@@ -22,6 +22,15 @@
 # defaults below); a change takes effect the next time `db-roles` runs, which is every `up`. Each role
 # is shared by every container of its kind (and the UI role by the UI and the monitor).
 #
+# The separation holds only while the owner password stays secret. The owner `fabguard` is a
+# superuser whose password defaults to the published value `fabguard` (POSTGRES_PASSWORD), and the
+# API, worker, UI and monitor containers can reach PostgreSQL, so any of them can log in as the owner
+# with that default and read or write everything. Set POSTGRES_PASSWORD to your own value to close
+# that (it is applied when the data volume is first created, so on an existing volume run
+# `docker compose down -v` first, or `ALTER ROLE fabguard PASSWORD ...`). The `db` network below
+# keeps the other containers (Prometheus, Alertmanager, Grafana, the alert sink) away from
+# PostgreSQL altogether.
+#
 # The model is not needed to start the stack. API, worker and init never load it. Only the UI replay
 # view and `fabguard-replay` read runs/<run>/model.joblib (+ .sha256) and data/; when the model is
 # missing the UI shows a warning on the Replay page and everything else keeps working.
@@ -109,6 +118,14 @@ x-app-slim: &app-slim
   <<: *app
   image: ${FABGUARD_SLIM_IMAGE:-fabguard-ai:local-slim}
 
+# Two networks. `db` holds PostgreSQL and only the processes that open a database connection; the
+# default network carries HTTP between the API, worker, UI and the observability containers. The
+# third-party images (Prometheus, Alertmanager, Grafana) and the alert sink are on the default
+# network only, so they cannot reach PostgreSQL even with the owner's default password. API and
+# worker are on both: they serve and are scraped on the default network.
+x-networks-db-only: &networks-db-only [db]
+x-networks-app-and-db: &networks-app-and-db [default, db]
+
 x-limits-small: &limits-small
   limits: {cpus: "1.0", memory: 512M, pids: 256}
 
@@ -118,6 +135,7 @@ services:
     image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     restart: unless-stopped
     logging: *logging
+    networks: *networks-db-only
     environment:
       POSTGRES_USER: fabguard
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fabguard} # LOCAL-ONLY default
@@ -151,6 +169,7 @@ services:
   db-roles:
     image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", "/runtime_role.sql"]
+    networks: *networks-db-only
     user: postgres
     restart: "no"
     logging: *logging
@@ -197,6 +216,7 @@ services:
         REVISION: ${FABGUARD_REVISION:-unknown}
         CREATED: ${FABGUARD_CREATED:-unknown}
     command: ["fabguard-init"]
+    networks: *networks-db-only
     restart: "no"
     # Migrations and the reference corpus only: database URLs, no tokens, no LLM key.
     environment:
@@ -211,6 +231,7 @@ services:
     <<: *app-slim
     command:
       ["uvicorn", "fabguard.api:create_runtime_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    networks: *networks-app-and-db
     # The API holds all three role tokens (it authenticates the callers). No LLM key.
     environment:
       <<: [*env-base, *env-db-api, *env-tokens]
@@ -239,6 +260,7 @@ services:
   worker:
     <<: *app-slim
     command: ["fabguard-worker"]
+    networks: *networks-app-and-db
     # SIGTERM stops claiming, lets the in-flight investigation run for FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS
     # (20) plus at most one LLM call (FABGUARD_LLM_TIMEOUT_SECONDS, 25), then releases the delivery.
     stop_grace_period: 60s
@@ -279,6 +301,7 @@ services:
         REVISION: ${FABGUARD_REVISION:-unknown}
         CREATED: ${FABGUARD_CREATED:-unknown}
     command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+    networks: *networks-app-and-db
     # The UI has no login, so it holds the least it can: the producer and analyst tokens, no LLM
     # key, and the reviewer token only when FABGUARD_UI_ALLOW_APPROVE is set to a non-empty value.
     # Set it to 1 to enable the Approve button, and leave it unset to keep approval out of the UI:
@@ -290,6 +313,11 @@ services:
       FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
       FABGUARD_ANALYST_TOKEN: ${FABGUARD_ANALYST_TOKEN:-insecure-local-analyst-token}
       FABGUARD_UI_ALLOW_APPROVE: ${FABGUARD_UI_ALLOW_APPROVE:-0}
+      # The model is a pickle this process loads from ./runs, which it can also write. Set
+      # FABGUARD_MODEL_SHA256 (the digest in runs/<run>/model.joblib.sha256) in your environment or
+      # .env to check the model against it instead of the file beside it. Written without a value so
+      # that Compose passes it only when it is set: an empty value is rejected as not 64 hex digits.
+      FABGUARD_MODEL_SHA256:
       FABGUARD_REVIEWER_TOKEN: ${FABGUARD_UI_ALLOW_APPROVE:+${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}}
     ports:
       - "127.0.0.1:${FABGUARD_UI_PORT:-8501}:8501"
@@ -322,11 +350,13 @@ services:
   monitor:
     <<: *app
     entrypoint: ["fabguard-monitor"]
+    networks: *networks-app-and-db
     restart: "no"
     # --submit registers the alarm in the database and posts it with the producer token.
     environment:
       <<: [*env-base, *env-db-ui]
       FABGUARD_PRODUCER_TOKEN: ${FABGUARD_PRODUCER_TOKEN:-insecure-local-producer-token}
+      FABGUARD_MODEL_SHA256: # passed through only when set, as for the ui
     profiles: ["tools"]
     volumes:
       - ${FABGUARD_RUNS_DIR:-./runs}:/app/runs
@@ -481,6 +511,10 @@ services:
     deploy:
       resources:
         limits: {cpus: "1.0", memory: 512M, pids: 256}
+
+networks:
+  default: {}
+  db: {}
 
 volumes:
   fabguard-postgres-data:

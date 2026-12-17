@@ -72,7 +72,7 @@ Derived by reading `replay.py`, `storage.py`, `worker.py`, `api.py` and `app.py`
 | Volume (PVC) | Mount | ui | api | worker | Why |
 |---|---|---|---|---|---|
 | `fabguard-artifacts` | `/var/lib/fabguard/artifacts` | read-write | read-only | read-only | The UI replay writes evidence JSON and registers it; the API re-hashes it on ingest and the worker reads it to investigate. Content-addressed under `objects/`, sha256 verified on every read. |
-| `fabguard-model` | `/var/lib/fabguard/model` | read-only | no | no | Only the replay loads `model.joblib`, and it refuses a model without its `.sha256` sidecar. |
+| `fabguard-model` | `/var/lib/fabguard/model` | read-only | no | no | Only the replay loads `model.joblib`, and it refuses a model without its `.sha256` sidecar. To check it against a digest that is not beside the file, add `FABGUARD_MODEL_SHA256=<64 hex characters>` to `base/config/fabguard.env` (or an overlay literal); the UI then ignores the sidecar. The UI mounts this volume read-only. Leave the key out when unpinned (an empty value is rejected). On kind the variable was absent from the UI pod without the key and present with it; a replay against a pinned model was not run. |
 | `fabguard-recordings` | `/app/data` | read-only | no | no | The manifest names recordings as `data/raw/csv/*.csv`; only the replay reads them. |
 
 Limitations, stated plainly:
@@ -93,16 +93,19 @@ Limitations, stated plainly:
 |---|---|---|
 | api | `GET /livez` (no database) | `GET /readyz` (database) |
 | ui | `GET /_stcore/health` | same |
-| worker | `GET /livez` on 9100 (liveness, startup); `GET /metrics` (readiness) | same |
+| worker | `GET /livez` on 9100 (liveness, startup, readiness) | same |
 | postgres | `pg_isready` | same |
 
 The worker has no request port. It serves `/metrics` and `/livez` on 9100 from a thread in the same
 process. `/livez` answers 503 when the polling loop has not completed a poll or a graph-node
-boundary for 180 seconds (with the default settings), so a wedged loop gets the pod restarted. The
-earlier kind run, made when the probes only hit `/metrics`, showed a worker stalling for about 2.5
-minutes after a Postgres restart before it exited and was restarted; the `/livez` probe path has
-been rendered and schema-validated but was not re-run on a cluster. `fabguard_deliveries_pending`
-not draining remains the alert-side backstop.
+boundary for 180 seconds (with the default settings), so a wedged loop gets the pod restarted, and
+the readiness probe uses the same endpoint, so a stalled worker also reads NotReady. The earlier
+kind run, made when liveness and readiness only hit `/metrics`, showed a worker stalling for about
+2.5 minutes after a Postgres restart before it exited and was restarted; the `/livez` probe paths
+have been rendered and schema-validated but were not re-run on a cluster. The heartbeat also beats
+when a poll fails with an infrastructure error, so `/livez` does not report a database outage (see
+"After a database outage" below). `fabguard_deliveries_pending` not draining remains the alert-side
+backstop.
 
 ## Security posture
 
@@ -215,7 +218,7 @@ anything; this is a convention, nothing enforces it). Nothing rolls the schema b
 kubelet restarts it with crash back-off (10 s doubling to 5 minutes). After a database outage the
 worker can stay in `CrashLoopBackOff` for minutes after PostgreSQL is back; recover at once with
 `kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`. The pod reads Ready until it
-exits, because the probes only track the poll loop.
+exits, because the probes only track the poll loop, and a loop that keeps failing is still moving.
 
 ## Monitoring example
 

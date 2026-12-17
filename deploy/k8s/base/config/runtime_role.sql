@@ -96,13 +96,25 @@ FROM (VALUES (:'api_user'), (:'worker_user'), (:'ui_user')) AS v(n)
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = n)
 \gexec
 
-SELECT format(
-  'ALTER ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT',
-  n, p)
+-- SUPERUSER, REPLICATION and BYPASSRLS are deliberately not named here. Only a superuser may even
+-- mention those attributes (NOSUPERUSER included), and on AWS the owner is the RDS master user, which
+-- is not one: a statement that named them would fail there. CREATE ROLE already yields the safe
+-- default for all three, and the check below fails the run if an existing role has gained one.
+SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L NOCREATEDB NOCREATEROLE INHERIT', n, p)
 FROM (VALUES (:'api_user', :'api_password'),
              (:'worker_user', :'worker_password'),
              (:'ui_user', :'ui_password')) AS v(n, p)
 \gexec
+
+SELECT count(*) = 0 AS attributes_ok
+FROM pg_roles
+WHERE rolname IN (:'api_user', :'worker_user', :'ui_user')
+  AND (rolsuper OR rolreplication OR rolbypassrls OR rolcreaterole OR rolcreatedb)
+\gset
+\if :attributes_ok
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'a runtime role is a superuser or has REPLICATION, BYPASSRLS, CREATEROLE or CREATEDB: remove the attribute as a superuser, or drop the role'; END $$;
+\endif
 
 SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), n)
 FROM (VALUES (:'api_user'), (:'worker_user'), (:'ui_user')) AS v(n)

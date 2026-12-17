@@ -240,7 +240,16 @@ ui_is_healthy() { [[ "$(curl -fsS --max-time 5 "$UI/_stcore/health")" = "ok" ]];
 start_stack() {
   log "starting project $PROJECT (build=$BUILD)"
   local build_flag="--build"
-  [[ "$BUILD" = "1" ]] || build_flag="--no-build"
+  if [[ "$BUILD" != "1" ]]; then
+    build_flag="--no-build"
+    # init, api and worker run the slim image and the UI the full one: with --no-build both must be
+    # loaded, and a missing one would otherwise surface as a registry pull error from Compose.
+    local image
+    for image in "${FABGUARD_IMAGE:-fabguard-ai:local}" "${FABGUARD_SLIM_IMAGE:-fabguard-ai:local-slim}"; do
+      docker image inspect "$image" >/dev/null 2>&1 \
+        || die "SMOKE_BUILD=0 needs the image $image loaded (set FABGUARD_IMAGE and FABGUARD_SLIM_IMAGE)"
+    done
+  fi
   local services="api worker ui"
   [[ "$OBSERVABILITY" = "1" ]] && services="$services prometheus alertmanager grafana"
   # shellcheck disable=SC2086 # the service list is deliberately word-split

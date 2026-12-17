@@ -44,6 +44,17 @@ for name in '$heavy'.split() + ['fabguard.api', 'fabguard.worker', 'fabguard.ini
 print('full: $heavy and the fabguard modules import')
 "
 
+# The description label is set per target: the slim image has no UI and no detector.
+label='{{index .Config.Labels "org.opencontainers.image.description"}}'
+slim_description="$(docker image inspect "$slim" --format "$label")"
+full_description="$(docker image inspect "$full" --format "$label")"
+[ -n "$slim_description" ] && [ "$slim_description" != "$full_description" ] \
+  || { echo "the slim and full images must carry different description labels" >&2; exit 1; }
+case "$slim_description" in
+  *"detector, "* | *"API and UI") echo "the slim description claims the UI or the detector: $slim_description" >&2; exit 1 ;;
+esac
+echo "labels: slim '$slim_description'; full '$full_description'"
+
 for image in "$slim" "$full"; do
   printf '%s: %s bytes\n' "$image" "$(docker image inspect "$image" --format '{{.Size}}')"
 done
