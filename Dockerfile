@@ -18,8 +18,10 @@
 # uncompressed layer total). Pull time, scan surface and cold start scale with size.
 #
 # compose.yaml runs api, worker, init and alert-sink from `slim` and the UI and monitor from `runtime`.
-# Kubernetes and ECS still run `runtime` for every workload (one image tag to scan, attest and pin);
-# moving them to `slim` means a second image name in ECR/ghcr, the overlays and the three workflows.
+# The release publishes both to GHCR (`<version>` and `<version>-slim`) after scanning and
+# smoke-testing them in those roles. Kubernetes and ECS still run `runtime` for every workload (one
+# image to build, scan and pin per deploy); moving them to `slim` means a second image in ECR, the
+# overlays and the deploy workflow.
 
 # ghcr.io/astral-sh/uv:0.11.16
 FROM ghcr.io/astral-sh/uv:0.11.16@sha256:440fd6477af86a2f1b38080c539f1672cd22acb1b1a47e321dba5158ab08864d AS uv
@@ -106,12 +108,15 @@ ENV PATH="/opt/venv/bin:$PATH" \
     STREAMLIT_SERVER_HEADLESS=true \
     STREAMLIT_SERVER_FILE_WATCHER_TYPE=none
 
-# Apply the Debian security updates published after the pinned base digest was built (zlib1g
-# 1:1.2.13.dfsg-1+deb12u1 was the first one Trivy flagged as a fixable HIGH, and more have followed).
-# This makes the layer depend on the archive at build time; the digest-pinned base is the
-# reproducible part. Delete the layer once the base digest above is bumped to a rebuild that
-# already contains the fixes. Because of it two builds of one commit are not byte-identical, which
-# is why the release workflow scans and runs the exact digest it publishes (release.yml).
+# Apply the Debian security updates published after the pinned base digest was built. The pin is not
+# behind: on 2026-12-17 it was the digest the python:3.12-slim-bookworm tag pointed at, and Trivy
+# still reported 18 fixable HIGH findings in that bare base (libc6, libpam, libzstd1, util-linux,
+# passwd), all fixed by this layer. Bumping the digest cannot replace it until upstream rebuilds.
+# The layer depends on the archive at build time; the digest-pinned base is the reproducible part.
+# Because of it two builds of one commit are not byte-identical, which is why the release workflow
+# scans and runs the exact digests it publishes (release.yml). Delete the layer when a scan of the
+# bare base is clean (Dependabot proposes the digest bumps):
+#   trivy image --severity CRITICAL,HIGH --ignore-unfixed python:3.12-slim-bookworm@sha256:<digest>
 #
 # The base image ships setuid/setgid binaries (su, mount, passwd, chsh, newgrp and others) that
 # nothing here uses. no-new-privileges and cap_drop neutralise them in compose, Kubernetes and ECS,

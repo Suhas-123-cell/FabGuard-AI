@@ -81,6 +81,8 @@ timeout = 120
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# The Kaggle notebook is kept as it was run; it is not part of the package or its tests.
+extend-exclude = ["notebooks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]

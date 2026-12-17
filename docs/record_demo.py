@@ -75,9 +75,17 @@ def record(page: Page, url: str, recording_id: str) -> None:
 def to_gif(video: Path, gif: Path, fps: int, width: int) -> None:
     filters = f"fps={fps},scale={width}:-1:flags=lanczos"
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vf",
-         f"{filters},split[a][b];[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer",
-         str(gif)],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(video),
+            "-vf",
+            f"{filters},split[a][b];[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer",
+            str(gif),
+        ],
         check=True,
     )
 
@@ -92,8 +100,9 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory, sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome")
-        context = browser.new_context(viewport=VIEWPORT, record_video_dir=directory,
-                                      record_video_size=VIEWPORT)
+        context = browser.new_context(
+            viewport=VIEWPORT, record_video_dir=directory, record_video_size=VIEWPORT
+        )
         page = context.new_page()
         try:
             record(page, args.url, args.recording)

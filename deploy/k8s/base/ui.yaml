@@ -74,7 +74,7 @@ spec:
             # The model is a pickle that this process loads. Optional: when the key is present in
             # fabguard-config (config/fabguard.env or an overlay literal) the replay checks the model
             # against this sha256 and ignores the .sha256 file beside it; when it is absent the
-            # variable is not set at all (an empty value would be rejected as not 64 hex characters).
+            # variable is not set at all (an empty value would count as unset too).
             # The model volume is mounted read-only here, so this pins what the UI accepts.
             - name: FABGUARD_MODEL_SHA256
               valueFrom:

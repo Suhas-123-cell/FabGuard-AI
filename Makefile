@@ -10,7 +10,7 @@ SHELL := bash
 .SHELLFLAGS := -euo pipefail -c
 .DEFAULT_GOAL := help
 
-PY_PATHS      := src tests app.py scripts
+PY_PATHS      := .
 IMAGE_NAME    ?= ghcr.io/suhas-123-cell/fabguard-ai
 # The tag compose.yaml uses by default, so `make build up` runs what you just built.
 LOCAL_IMAGE   ?= fabguard-ai:local
@@ -25,6 +25,7 @@ GITLEAKS_IMAGE   := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb
 TERRAFORM_IMAGE  := hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
 PIP_AUDIT_VERSION := 2.10.1
 PROMETHEUS_IMAGE := $(shell sed -n 's|.*\(prom/prometheus:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
+ALERTMANAGER_IMAGE := $(shell sed -n 's|.*\(prom/alertmanager:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 
 # Bind mounts are owned by the host user on Linux, so run the containers as that user there
 # (macOS Docker maps ownership; leave the variables unset). Exported so every compose call sees them.
@@ -46,10 +47,13 @@ SCAN_EXIT     ?= 1
 PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --cov-branch \
 	--cov-report=term-missing:skip-covered --cov-report=xml --cov-fail-under=$(COV_MIN)
 
+# The tool targets bind-mount the checkout. A Docker VM that shares only part of the host (Colima
+# and Lima share $HOME by default) mounts an empty directory for a checkout anywhere else, and the
+# tool then reports that a file does not exist. docker-mount-check turns that into one clear error.
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
-.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov \
-	test-pg audit build up up-observability down smoke scan k8s-validate k8s-up tf-validate obs-validate
+.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov docker-mount-check \
+	test-pg audit build up up-ui-approve up-observability down smoke scan k8s-validate k8s-up tf-validate obs-validate
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -63,13 +67,19 @@ lint-py: ## ruff check and ruff format --check
 	uv run ruff check $(PY_PATHS)
 	uv run ruff format --check $(PY_PATHS)
 
-lint-shell: ## shellcheck on every *.sh under scripts/ and deploy/
+docker-mount-check: # not listed by `make help`: a prerequisite of the targets that bind-mount the checkout
+	@[ -n "$$CI" ] || docker run --rm -v "$(CURDIR):/mnt:ro" --entrypoint test $(PGVECTOR_IMAGE) -f /mnt/Makefile || { \
+		echo "error: Docker cannot see $(CURDIR). The Docker VM does not share this path with the host"; \
+		echo "       (Colima and Lima share only \$$HOME by default). Move the checkout under a shared"; \
+		echo "       path or add the path to the VM's mounts, then run make again."; exit 1; }
+
+lint-shell: docker-mount-check ## shellcheck on every *.sh under scripts/ and deploy/
 	$(DOCKER_RUN) $(SHELLCHECK_IMAGE) -s bash -x $$(find scripts deploy -name '*.sh' | sort)
 
-lint-workflows: ## actionlint on .github/workflows
+lint-workflows: docker-mount-check ## actionlint on .github/workflows
 	$(DOCKER_RUN) $(ACTIONLINT_IMAGE) -color
 
-lint-docker: ## hadolint on the Dockerfile
+lint-docker: docker-mount-check ## hadolint on the Dockerfile
 	$(DOCKER_RUN) $(HADOLINT_IMAGE) hadolint Dockerfile
 
 lint-pins: ## the pgvector, Prometheus, Python and Terraform pins repeated across files must agree
@@ -135,6 +145,10 @@ up: ## Start the full stack with Docker Compose
 	@mkdir -p runs data
 	docker compose up -d --build
 
+up-ui-approve: ## Same as `up`, plus the reviewer token and the Approve button in the login-less UI (local demo only)
+	@mkdir -p runs data
+	docker compose -f compose.yaml -f compose.ui-approve.yaml up -d --build
+
 up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090), Alertmanager (:9093) and Grafana (:3000)
 	@mkdir -p runs data
 	docker compose --profile observability up -d --build
@@ -178,7 +192,7 @@ k8s-validate: ## Render every kustomization and run kubeconform (needs kubectl; 
 k8s-up: ## Install or upgrade an overlay with the migration first (OVERLAY=overlays/local, IMAGE=repo:tag)
 	deploy/k8s/hack/deploy.sh $(OVERLAY)
 
-tf-validate: ## terraform fmt -check, init -backend=false, validate and the mock-provider tests for every root module
+tf-validate: docker-mount-check ## terraform fmt -check, init -backend=false, validate and the mock-provider tests for every root module
 	@$(DOCKER_RUN) -e TF_DATA_DIR=/tmp/tfdata -e TF_IN_AUTOMATION=1 --entrypoint sh $(TERRAFORM_IMAGE) -ec ' \
 		terraform fmt -check -recursive -diff $(TF_DIR); \
 		for root in $(TF_DIR)/bootstrap $(TF_DIR)/envs/*; do \
@@ -189,11 +203,12 @@ tf-validate: ## terraform fmt -check, init -backend=false, validate and the mock
 			if [ -d "$$root/tests" ]; then terraform -chdir="$$root" test -no-color; fi; \
 		done'
 
-obs-validate: ## promtool: check the config and rules, run the rule unit tests; check dashboard queries
+obs-validate: docker-mount-check ## promtool and amtool: check the configs and rules, run the rule unit tests; check dashboard queries
 	$(DOCKER_RUN) --entrypoint sh $(PROMETHEUS_IMAGE) -ec ' \
 		promtool check rules deploy/observability/prometheus/rules/fabguard.rules.yml; \
 		promtool test rules deploy/observability/prometheus/tests/fabguard.rules.test.yml'
 	$(DOCKER_RUN) -v "$(CURDIR)/deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
 		-v "$(CURDIR)/deploy/observability/prometheus/rules:/etc/prometheus/rules:ro" \
 		--entrypoint promtool $(PROMETHEUS_IMAGE) check config /etc/prometheus/prometheus.yml
+	$(DOCKER_RUN) --entrypoint amtool $(ALERTMANAGER_IMAGE) check-config deploy/observability/alertmanager/alertmanager.yml
 	uv run python scripts/check_observability.py

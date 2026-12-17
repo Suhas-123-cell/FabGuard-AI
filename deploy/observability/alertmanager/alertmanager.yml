@@ -27,6 +27,20 @@ route:
       group_interval: 30s
       repeat_interval: 1m
 
+# One database outage shows up as several alerts: the API's own database alerts, then the worker's
+# errors, its exit after five of them in a row, its stalled poll loop, the 5xx rate and the queue
+# that stops draining. While an alert that names the cause is firing, the symptoms are not sent, so
+# the first notification an operator reads is the cause. They still show in Prometheus and in the
+# Alertmanager UI (marked inhibited), and they are sent as usual when the cause is something else:
+# a provider outage, for example, raises FabGuardInfrastructureErrors with no database alert.
+inhibit_rules:
+  - source_matchers: ['alertname=~"FabGuardDatabaseUnreachableFromApi|FabGuardReadinessFailing"']
+    target_matchers:
+      - 'alertname=~"FabGuardInfrastructureErrors|FabGuardRestartLoop|FabGuardWorkerStalled|FabGuardHighServerErrorRate|FabGuardDeliveriesNotDraining"'
+  # Both say the API cannot query the database; the one that does not depend on /readyz traffic wins.
+  - source_matchers: ['alertname="FabGuardDatabaseUnreachableFromApi"']
+    target_matchers: ['alertname="FabGuardReadinessFailing"']
+
 receivers:
   - name: local
     webhook_configs:
