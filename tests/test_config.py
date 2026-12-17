@@ -113,3 +113,14 @@ def test_runtime_api_accepts_a_token_of_exactly_sixteen_characters(tmp_path, mon
     _runtime_env(monkeypatch, tmp_path)
     monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "a" * 16)
     assert create_runtime_app().state.database is not None
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_an_empty_model_pin_means_no_pin(monkeypatch, value):
+    monkeypatch.setenv("FABGUARD_MODEL_SHA256", value)
+    assert RuntimeSettings(_env_file=None).model_sha256 is None
+
+
+def test_a_model_pin_is_kept_when_set(monkeypatch):
+    monkeypatch.setenv("FABGUARD_MODEL_SHA256", "ab" * 32)
+    assert RuntimeSettings(_env_file=None).model_sha256 == "ab" * 32

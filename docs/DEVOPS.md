@@ -61,7 +61,7 @@ Ports and probes:
 | Process | Port | Liveness | Readiness | Metrics |
 |---|---|---|---|---|
 | API | 8000 | `GET /livez` (no database) | `GET /readyz` (database; `/health` is an alias) | `GET /metrics` |
-| Worker | 9100 (`FABGUARD_WORKER_METRICS_PORT`, 0 or unset disables) | `GET /livez` (poll-loop progress; 503 when stalled) | `GET /metrics` | `GET /metrics` |
+| Worker | 9100 (`FABGUARD_WORKER_METRICS_PORT`, 0 or unset disables) | `GET /livez` (poll-loop progress; 503 when stalled) | `GET /livez` (the Kubernetes readiness probe; the same endpoint as liveness) | `GET /metrics` |
 | UI | 8501 | `GET /_stcore/health` | same | none |
 
 Behaviour the operations depend on (all implemented and covered by tests; see `src/fabguard/observability.py`,
@@ -215,16 +215,17 @@ after this page is written. The local image is arm64; the amd64 images were buil
 Actions (next table).
 
 - **`0682e1a`** is the newest commit that has GitHub runs, and the GitHub table below is for it.
-  Relative to `ff78233`, which the older laptop rows below were run on, it changed documentation,
-  workflow and rule comments and two alert annotations, **and it changed behaviour in one file**:
-  `deploy/k8s/base/config/wait_for_db.py`, the init container's schema gate for the worker and the
-  roles Job, which now also requires the `infrastructure_releases` column from migration 006. The
-  kind job of run 49933441574 below deployed that file (the worker pod waits on it).
-- **Working tree** rows were run on `0682e1a` plus uncommitted changes (application, tests,
-  documentation, pinned build requirements and operations files). GitHub has not run those changes,
-  and no row in this section claims it has.
-- **Laptop rows tagged `ff78233`** were not repeated for the `wait_for_db.py` change or for the
-  working-tree changes.
+  `ff78233`, which the older laptop rows were run on, is the commit just before it. Relative to `ff78233`,
+  `0682e1a` changed documentation, workflow and rule comments and two alert annotations, **and it
+  changed behaviour in one file**: `deploy/k8s/base/config/wait_for_db.py`, the init container's
+  schema gate for the worker and the roles Job, which now also requires the `infrastructure_releases`
+  column from migration 006. The kind job of run 49933441574 below deployed that file.
+- **`7e430b0`** is the commit the newest laptop rows were run on. It is four commits after `0682e1a`
+  (database role and network changes for Compose, the release smoke test and the AWS deploy role
+  script, and the documentation). GitHub has not run it, and no row says it has.
+- **`7e430b0` plus the empty-pin change** marks the two test rows: an empty `FABGUARD_MODEL_SHA256`
+  is now treated as unset (`src/fabguard/config.py`, `tests/test_config.py`), an uncommitted change.
+- **Laptop rows still tagged `ff78233`** were not repeated on a later commit.
 
 **On GitHub, commit `0682e1a`** (read with `gh run list` and `gh run view`):
 
@@ -244,27 +245,27 @@ Actions (next table).
 
 | Check | Command | Observed on | Result |
 |---|---|---|---|
-| Tests against a throwaway `pgvector/pgvector:pg16` container | `make test-pg` | working tree (`0682e1a` plus uncommitted changes) | 367 passed, 1 skipped (`FABGUARD_TEST_BGE`), 78.57% branch coverage (floor 73%) |
-| Tests without PostgreSQL | `FABGUARD_LLM_PROVIDER=offline uv run pytest -q` | working tree | 328 passed, 40 skipped (the skips are PostgreSQL-gated tests and the `bge` embedder test; the real-data tests also run here because the dataset and model are present on this machine). Coverage without PostgreSQL was not measured. All tests use the offline provider |
+| Tests against a throwaway `pgvector/pgvector:pg16` container | `make test-pg` | `7e430b0` plus the empty-pin change | 370 passed, 1 skipped (`FABGUARD_TEST_BGE`), 78.59% branch coverage (floor 73%). Before that change, on `7e430b0` as committed: 367 passed, 1 skipped, 78.57% |
+| Tests without PostgreSQL | `FABGUARD_LLM_PROVIDER=offline uv run pytest -q` | `7e430b0` plus the empty-pin change | 331 passed, 40 skipped (the skips are PostgreSQL-gated tests and the `bge` embedder test; the real-data tests also run here because the dataset and model are present on this machine). Coverage without PostgreSQL was not measured. All tests use the offline provider |
 | Tests on a clean checkout | CI `test` job | `0682e1a`, run 49933441567 | 347 passed, 3 skipped, 78.24% |
-| Python, shell, workflow and Dockerfile lint | `make lint-py lint-shell lint-workflows lint-docker`, `make lint-pins` | `ff78233` | no findings; 16 pinned images agree (the CI `lint` job on `0682e1a` also passed) |
-| Observability | `make obs-validate` | `ff78233` | promtool: 15 rules, rule unit tests pass; 36 dashboard and alert queries use only exported metrics |
-| Compose end to end, laptop | `make smoke` (default knobs, `SMOKE_CHAOS` off), images built from the tree, one run | `ff78233` | "SMOKE TEST PASSED (77 checks)". Includes the worker producing a report as its own runtime database role (no `CREATE` on schema `public`), the roles being refused `create table`, `drop`, `alter`, `truncate` and `delete`, all 6 migration files recorded in `schema_migrations`, four Prometheus targets up (API, worker, Prometheus, Alertmanager), and a synthetic alert delivered by Alertmanager to the local webhook receiver. One run, so no flakiness claim; an older version of the test failed 2 of 4 runs with "a rule is unhealthy" before it waited for rule health |
+| Python, shell, workflow and Dockerfile lint | `make lint-py lint-shell lint-workflows lint-docker`, `make lint-pins` | `7e430b0` | no findings (ruff, shellcheck, actionlint, hadolint); 16 pinned images agree (the CI `lint` job on `0682e1a` also passed) |
+| Observability | `make obs-validate` | `7e430b0` | promtool: 15 rules, rule unit tests pass; 36 dashboard and alert queries use only exported metrics |
+| Compose end to end, laptop | `make smoke` (default knobs, `SMOKE_CHAOS` off), images built from the tree, one run each: default build, and `SMOKE_BUILD=0` with `FABGUARD_IMAGE` and `FABGUARD_SLIM_IMAGE` both set to the runtime image | `7e430b0` | "SMOKE TEST PASSED (77 checks)" in both runs, on the two-network layout (`db` and `default`). Includes the worker producing a report as its own runtime database role (no `CREATE` on schema `public`), the roles being refused `create table`, `drop`, `alter`, `truncate` and `delete`, all 6 migration files recorded in `schema_migrations`, four Prometheus targets up (API, worker, Prometheus, Alertmanager), and a synthetic alert delivered by Alertmanager to the local webhook receiver. One run, so no flakiness claim; an older version of the test failed 2 of 4 runs with "a rule is unhealthy" before it waited for rule health |
 | Compose end to end with a database outage, laptop | `SMOKE_CHAOS=1 make smoke`, one run (380 s on the script's clock at the end, after the build) | `ff78233` | "SMOKE TEST PASSED (92 checks)": PostgreSQL stopped, `/readyz` 503 with `/livez` 200, `FabGuardDatabaseUnreachableFromApi` pending then firing and delivered to the webhook, PostgreSQL started again, everything recovered and the receiver was told the alert resolved |
 | Compose end to end, GitHub runner (linux/amd64) | CI smoke job 153904203677 | `0682e1a` | 77 checks passed |
 | Secret scan | `make secrets` (gitleaks 8.30.1, full git history) | `ff78233` | no leaks. This scans history, not the working tree. The number of commits scanned is not recorded here: it changes with every commit and the CI job's log carries it |
-| Terraform scanners | Checkov 3.4.15; Trivy 0.77.0 config, HIGH and CRITICAL | `ff78233` | Checkov 442 passed, 0 failed, 29 skipped; Trivy 0 findings |
-| Dependency audit | `make audit` | `ff78233` | no known vulnerabilities, 4 ignored (below) |
-| Terraform | `make tf-validate` | `ff78233` | both roots valid, fmt clean |
+| Terraform scanners | Checkov 3.4.15 (the CI image, `--framework terraform`); Trivy 0.77.0 config, HIGH and CRITICAL | `7e430b0` | Checkov 442 passed, 0 failed, 29 skipped; Trivy 0 findings |
+| Dependency audit | `make audit` | `7e430b0` | no known vulnerabilities, 4 ignored (below) |
+| Terraform | `make tf-validate` | `7e430b0` | both roots valid, fmt clean |
 | Terraform lint | tflint 0.66.0, `--recursive`, aws ruleset | `ff78233` | no issues |
 | Terraform offline plan | `terraform plan` of `envs/dev` in the pinned Terraform image, mock keys, a local stand-in for the one STS call (details in [deploy/terraform/README.md](../deploy/terraform/README.md)) | Terraform tree at `ff78233` | 137 resources to add, 0 to change or destroy; 143 with `egress_mode=vpc_endpoints`, 146 with `private_aws_endpoints = true`, 148 with that and a Groq provider, 141 with an HTTPS certificate, a Groq provider, a Spot worker and an alarm e-mail; `vpc_endpoints` with Groq is rejected by variable validation. The plan shows resource counts, module wiring, security-group rules and IAM documents. It cannot show the ECS `container_definitions` JSON: that depends on the RDS address and secret ARNs, so it is "known after apply" |
-| Image targets | `scripts/check_images.sh fabguard-ai:local-slim fabguard-ai:local` | `ff78233` | passed: `slim` imports the API, worker and init modules and has none of the six UI packages, `runtime` has them all |
+| Image targets | `scripts/check_images.sh fabguard-ai:local-slim fabguard-ai:local` | `7e430b0` | passed, including the label check (the two images carry different `org.opencontainers.image.description` values): `slim` imports the API, worker and init modules and has none of the six UI packages, `runtime` has them all |
 | Image vulnerability gate | `make scan` (Trivy 0.77.0, `--ignore-unfixed`, CRITICAL and HIGH), on `fabguard-ai:local` and on `fabguard-ai:local-slim` | `ff78233` | no *fixable* CRITICAL or HIGH in either. "Clean" means that, not an empty report. CI runs the same gate on both images |
 | Image vulnerabilities without the `--ignore-unfixed` filter | Trivy 0.77.0 on `fabguard-ai:local` and `fabguard-ai:local-slim`, arm64, built 2026-12-17 (`trivy image --input` a saved tarball, `--scanners vuln --severity CRITICAL,HIGH`, no `--ignore-unfixed`) | `ff78233` | the same on both: 2 CRITICAL and 71 HIGH on Debian 12.15, none with a fixed version in Debian 12 (64 `affected`, 8 `fix_deferred`, 1 `will_not_fix`). The count moves with the database date: an earlier run on the same image content reported 75 HIGH. The packages are listed in [Container image](#container-image) |
 | Kubernetes on kind, laptop | kind 0.33.0, one node: `deploy/k8s/hack/deploy.sh` with the local overlay, then `deploy/k8s/hack/rollout-test.sh` | commit `1840162` | migration Job completed, api, worker and ui rolled out, `/livez` and `/readyz` 200; 1073 requests during an API restart, none failed. Not repeated on a laptop since the three-role change |
 | Kubernetes on kind, GitHub runner (linux/amd64) | `k8s.yml`, job 153902827413, same two scripts | `0682e1a` | passed; 2616 requests during an API restart, none failed |
-| Kubernetes | `make k8s-validate` | `ff78233` | base, local and production overlays: 27 resources each valid against Kubernetes 1.34 schemas; the monitoring example 7 |
-| Compose file | `docker compose --env-file /dev/null config -q` | `ff78233` | valid |
+| Kubernetes | `make k8s-validate` | `7e430b0` | base, local and production overlays: 27 resources each valid against Kubernetes 1.34 schemas; the monitoring example 7 |
+| Compose file | `docker compose --env-file /dev/null config -q` | `7e430b0` | valid |
 | README "See alarm to ticket without the dataset" | the seed command and three `curl` calls, on a Compose stack | the earlier commit `81c867b` (not repeated by hand since; `make smoke` runs the same sequence) | event created, report `ready`, ticket created |
 
 The skips that differ between a clean checkout and a developer machine are in
@@ -343,8 +344,11 @@ reports none). Nothing is suppressed in a `.trivyignore`, so the gate rechecks t
 Debian ships a fix. In the image the Kerberos libraries are depended on by `libtirpc3`; whether any affected code
 path is reachable from FabGuard was not analysed, and no package was removed to shrink the list. The
 `audit` target
-ignores four orjson advisories, PYSEC-2026-4403 to 4406, that have no fixed release; orjson arrives
-through langgraph-sdk and FabGuard never imports it. `/app/x` and
+ignores four orjson advisories, PYSEC-2026-4403 to 4406, that have no fixed release. orjson is
+required by langsmith and is imported at runtime (langchain-core loads langsmith), but no FabGuard
+code calls it, LangSmith tracing is off (no `LANGSMITH_*` or `LANGCHAIN_*` variable is set anywhere
+in the repository), and langgraph and langgraph-sdk use `meteorjson`. This is a reachability
+argument from reading the sources, not a proof. `/app/x` and
 `/opt/venv/x` writes fail with permission denied inside the image; `/app/runs/x` succeeds.
 
 Not done: the amd64 images were built and run only by GitHub Actions, never on this machine
@@ -365,7 +369,13 @@ only role that can insert approvals and tickets; `FABGUARD_RUNTIME_DB_USER`/`_PA
 `fabguard_worker` for the worker (`FABGUARD_WORKER_DB_USER`/`_PASSWORD`) and `fabguard_ui` for the
 UI and the monitor (`FABGUARD_UI_DB_USER`/`_PASSWORD`; replay uses the same role), all with LOCAL-ONLY
 default passwords. Each role is still shared by every replica of its process type. Only `init` and
-`db-roles` use the owner. Every app service has
+`db-roles` use the owner. There are two networks: `db` holds PostgreSQL and the services that open a
+database connection (`init`, `db-roles`, `api`, `worker`, `ui`, `monitor`), and the default network
+carries HTTP between the API, worker, UI and the observability containers. Prometheus, Alertmanager,
+Grafana and the alert sink are on the default network only and cannot reach PostgreSQL. The
+per-process role separation holds only while `POSTGRES_PASSWORD` is not the published default: the
+API, worker, UI and monitor containers can reach PostgreSQL, and the owner (a superuser) accepts the
+default password. Every app service has
 `read_only`, a 64 MB `/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`, `init`, CPU, memory and pid
 limits and a healthcheck (api `/readyz`, ui `/_stcore/health`, worker `/livez` on 9100). Order is
 `init` completed, then `api` healthy, then `ui` and `monitor`. Worker `stop_grace_period` is 60 s.
@@ -414,8 +424,8 @@ evidence artifact is a 10-second synthetic recording run through the real `repla
 a throwaway healthy-reference detector. Everything after the detector is the real code; the result
 says nothing about detection quality.
 
-**Status: run.** The smoke test passed in one local run on `ff78233` (2026-12-17; no repeat series)
-and, with `SMOKE_CHAOS=1`, in one local run on the same tree; the check counts are in
+**Status: run.** The smoke test passed in two local runs on `7e430b0` (2026-12-17; no repeat series)
+and, with `SMOKE_CHAOS=1`, in one local run on `ff78233`; the check counts are in
 [Last verified](#last-verified). An earlier version of it read the rule list once and failed 2 of 4
 runs because Prometheus had not yet evaluated every rule group; it now polls until all rules report
 health `ok`. Alertmanager's delivery is checked for a synthetic alert posted to it, and the
@@ -645,8 +655,8 @@ docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRI
 Apply and destroy steps, the first-run order and the scanner-exception table are in
 [deploy/terraform/README.md](../deploy/terraform/README.md).
 
-**Status: validated, never applied.** `make tf-validate`, tflint, Checkov (each skip justified
-beside the resource) and Trivy config were run on `ff78233`, and `terraform.yml` (fmt, validate,
+**Status: validated, never applied.** `make tf-validate`, Checkov (each skip justified
+beside the resource) and Trivy config were run on `7e430b0` (tflint on `ff78233`), and `terraform.yml` (fmt, validate,
 tflint, Checkov; no plan, no credentials) passed on GitHub on `0682e1a` (run 49933441622, all 5
 jobs); the numbers are in [Last verified](#last-verified). An offline `terraform plan` of `envs/dev`
 with mock credentials and a local stand-in for the single STS call, on the Terraform tree at
@@ -712,16 +722,16 @@ access logs, single-AZ database by default, no staging or production environment
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
 | Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix; 2 CRITICAL and 71 HIGH unfixed Debian findings remain in the local image (Last verified, [Container image](#container-image)) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
-| Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run on the tree at `ff78233` and Checkov again by `terraform.yml` on `0682e1a` (0 failed checks; Trivy config 0 HIGH/CRITICAL); kubeconform run; Pod Security enforcement run on kind (earlier tree) |
+| Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run on `7e430b0` and Checkov again by `terraform.yml` on `0682e1a` (0 failed checks; Trivy config 0 HIGH/CRITICAL); kubeconform run; Pod Security enforcement run on kind (earlier tree) |
 | Static analysis | `.github/workflows/codeql.yml` (python and actions, weekly and on push and PR) | run on GitHub: success on `0682e1a` (run 49933441532); findings not reviewed beyond the green result |
 | Dependency updates | `.github/dependabot.yml` | run on GitHub: Dependabot Updates runs succeeded and Dependabot pull requests are open (the review of those is outside this page). Dependabot *alerts* and *security* updates are disabled in the repository settings (read with `gh api` on 2026-12-17), so GitHub does not surface known-vulnerable dependencies on the repository; version updates are on, and `make audit` is the check that looks at the locked dependencies |
 | SBOM, provenance attestation | `release.yml` | unrun |
 | No stored cloud credentials | GitHub OIDC role trusted only for the `environment:<name>` subject of this repository, so a branch, a tag or a pull request cannot assume it | validated, never assumed. That holds only while the GitHub Environment is protected, and none is: see [GitHub settings not configured](#github-settings-not-configured) |
 | Request bodies | API: 413 over 64 KiB, parsed after authentication, 422 bodies never echo input | run in tests |
 | LLM base URL | `FABGUARD_LLM_BASE_URL` must be `https://` (plain `http://` only for localhost) and carry no credentials, and a redirect from the provider is reported, not followed, so the bearer key is never sent in clear text or replayed to another host | run in tests |
-| Model file integrity | `FABGUARD_MODEL_SHA256` pins the digest of `model.joblib`; without it only a sidecar guards against corruption | run in tests; no shipped deployment file sets the pin, see [below](#model-file-trust-boundary) |
+| Model file integrity | `FABGUARD_MODEL_SHA256` pins the digest of `model.joblib`; without it only a sidecar guards against corruption | run in tests; `compose.yaml` (ui, monitor), the Kubernetes `ui.yaml` and the ECS ui and replay tasks pass the pin through when you set it (optional, unset by default), see [below](#model-file-trust-boundary) |
 | Role-separated bearer tokens (producer, analyst, reviewer) | application | run in tests and the smoke test |
-| Three data-only database roles: `fabguard_app` (API), `fabguard_worker` (worker), `fabguard_ui` (UI, monitor, replay), with per-table grants | `deploy/k8s/base/config/runtime_role.sql`, used by the Compose `db-roles` service, the Kubernetes `fabguard-roles` Job and the `roles` container of the AWS migrate task | Compose: run (smoke test, 2026-12-17: each service connects as its own role, none is a superuser, `create table`, `drop`, `alter`, `truncate`, `delete` refused, only the API role inserts approvals and tickets, worker produced a report). Kubernetes: run on kind by `k8s.yml` on a GitHub runner at `0682e1a` (the role-check step passed). AWS: validated only (the `roles` container is in the task definition source; an offline plan cannot show its rendered JSON, which is known only after apply); only the migrate task uses the master user. Each role is still shared by all replicas of its process type |
+| Three data-only database roles: `fabguard_app` (API), `fabguard_worker` (worker), `fabguard_ui` (UI, monitor, replay), with per-table grants | `deploy/k8s/base/config/runtime_role.sql`, used by the Compose `db-roles` service, the Kubernetes `fabguard-roles` Job and the `roles` container of the AWS migrate task | Compose: run (smoke test, 2026-12-17: each service connects as its own role, none is a superuser, `create table`, `drop`, `alter`, `truncate`, `delete` refused, only the API role inserts approvals and tickets, worker produced a report). Kubernetes: run on kind by `k8s.yml` on a GitHub runner at `0682e1a` (the role-check step passed). AWS: validated only (the `roles` container is in the task definition source; an offline plan cannot show its rendered JSON, which is known only after apply); only the migrate task uses the master user. Each role is still shared by all replicas of its process type. On Compose the separation holds only while `POSTGRES_PASSWORD` is not the published default (the API, worker, UI and monitor can reach PostgreSQL, and the owner accepts the default password); Prometheus, Alertmanager, Grafana and the alert sink are on a separate network and cannot reach it |
 | Refusal of the published placeholder tokens | `create_runtime_app`: tokens starting `insecure-local-` or `example-` stop the API unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true` | run in unit tests. Compose and the local kind overlay use placeholder tokens and must set the flag; any other deployment must not |
 | LLM-output safety checks | application (`graph.py` verifier) | run in tests; **best-effort** |
 
@@ -757,8 +767,11 @@ replace the model and the digest together. Who can:
 To make the check mean something, pin the digest where the writer cannot reach it:
 `FABGUARD_MODEL_SHA256` (an environment variable, or a task-definition value) is compared with the
 model's digest instead of the sidecar, and the same bytes that were hashed are the bytes loaded.
-`compose.yaml`, the Kubernetes manifests and the ECS task definitions do not set it yet, so by
-default a deployment relies on the sidecar. Only load a model you trained.
+`compose.yaml`, the Kubernetes manifests and the ECS task definitions pass it through when it is
+set (`FABGUARD_MODEL_SHA256` in the environment or `.env` for Compose; `fabguard.env` or an overlay
+literal on Kubernetes; `model_sha256` in `terraform.tfvars` on AWS). Unset, a deployment relies on
+the sidecar. The Compose and AWS rows of the table above are unchanged: those writers still hold
+write access. Only load a model you trained.
 
 ### GitHub settings not configured
 

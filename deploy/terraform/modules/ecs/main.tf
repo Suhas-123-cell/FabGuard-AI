@@ -37,8 +37,8 @@ locals {
   # The model is a pickle that the UI and the replay task load. Their tasks can also write the EFS
   # access point that holds it (replay writes under runs/), so the digest it is checked against must
   # not come from a file beside it. With model_sha256 set, both tasks get it as configuration and
-  # ignore the .sha256 sidecar. Unset, the variable is left out entirely: an empty value would be
-  # rejected as not being 64 hexadecimal characters.
+  # ignore the .sha256 sidecar. Unset, the variable is left out entirely (the application would
+  # also treat an empty value as unset).
   model_pin_env = var.model_sha256 == null ? {} : { FABGUARD_MODEL_SHA256 = var.model_sha256 }
 
   # PGPASSWORD per kind of process. `master` is for the migrate task alone.

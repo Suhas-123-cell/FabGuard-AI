@@ -251,8 +251,11 @@ and apply before step 4. The variables exist in `envs/dev`; none of this was run
 service has zero tasks, so the workflow skips the smoke test and says so in the log.
 
 **6. Turn the services on.** Set `enable_services = true` and `image_tag` to the tag the workflow
-pushed (shown in its summary), then `terraform apply`. Later deploys are just the workflow, started
-by hand from the Actions tab. It is not triggered by a release: a release that `release.yml` creates
+pushed (shown in its summary), then `terraform apply`. After that apply, run the deploy workflow
+once more (the image is already in ECR, so it reuses the tag) to get the gated rollout, the
+circuit-breaker check and the `/readyz` smoke test: step 5 skips the smoke test because the desired
+count is 0, and a plain `terraform apply` does not wait for steady state. Later deploys are just
+the workflow, started by hand from the Actions tab. It is not triggered by a release: a release that `release.yml` creates
 with `GITHUB_TOKEN` does not start other workflows, and a deploy should be a decision anyway.
 
 **7. Create an incident, and use it.**
@@ -455,8 +458,10 @@ Levers (same assumptions):
   `random_password` resources feed write-only `secret_string_wo` and `password_wo` arguments. The
   one secret that does reach the state is the OIDC client secret, and only when `expose_ui` is on.
 
-Checkov reports 0 failed checks. 28 checks are skipped, each with its reason in a
-`# checkov:skip` comment next to the resource (`grep -rn "checkov:skip" deploy/terraform`):
+Checkov reports 0 failed checks. 29 check results are skipped (Checkov 3.4.15 on this tree: 442
+passed, 0 failed, 29 skipped). Each has its reason in a `# checkov:skip` comment next to the
+resource (`grep -rn "checkov:skip" deploy/terraform` finds 28 comments; `CKV_AWS_338` has two comments
+and three skipped results, the others one result per comment):
 
 | Skipped check | Where | Why |
 | --- | --- | --- |
@@ -524,8 +529,10 @@ docker run --rm -v "$PWD/../..:/repo" -w /repo rhysd/actionlint:1.7.12 \
   three, and with `groq` the worker alone gets `0.0.0.0/0:443` back. `egress_mode=vpc_endpoints` with
   `llm_provider=groq` is rejected by the variable validation (run on this revision). Not re-run on
   this revision: the rejections of `allowed_cidrs=["0.0.0.0/0"]` and of an empty `allowed_cidrs`
-  (earlier revision). The plan resolves every module wiring, the six rendered container definitions
-  and all IAM documents. It cannot prove that AWS accepts them. Checkov could not
+  (earlier revision). The plan resolves the module wiring, security-group rules and IAM documents.
+  It cannot show the ECS `container_definitions` JSON: that depends on the RDS address and secret
+  ARNs, so it is known only after apply, and those definitions were not read from a plan. Nor can
+  it prove that AWS accepts what it does show. Checkov could not
   parse the plan JSON, so only the source scan above exists.
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
   hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64 (aws 6.75.0, random 3.9.1).

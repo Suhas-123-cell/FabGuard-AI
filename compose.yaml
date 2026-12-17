@@ -316,7 +316,7 @@ services:
       # The model is a pickle this process loads from ./runs, which it can also write. Set
       # FABGUARD_MODEL_SHA256 (the digest in runs/<run>/model.joblib.sha256) in your environment or
       # .env to check the model against it instead of the file beside it. Written without a value so
-      # that Compose passes it only when it is set: an empty value is rejected as not 64 hex digits.
+      # that Compose passes it only when it is set; an empty value counts as unset (config.py).
       FABGUARD_MODEL_SHA256:
       FABGUARD_REVIEWER_TOKEN: ${FABGUARD_UI_ALLOW_APPROVE:+${FABGUARD_REVIEWER_TOKEN:-insecure-local-reviewer-token}}
     ports:

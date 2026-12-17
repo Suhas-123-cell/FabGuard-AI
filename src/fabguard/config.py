@@ -116,6 +116,14 @@ class RuntimeSettings(BaseSettings):
     # next graph-node boundary after it elapses the delivery is released (not failed).
     worker_shutdown_grace_seconds: int = Field(default=20, ge=0)
 
+    @field_validator("model_sha256", mode="before")
+    @classmethod
+    def _empty_model_pin_is_unset(cls, value: object) -> object:
+        # `FABGUARD_MODEL_SHA256=` in .env means "no pin", not a pin of the empty string.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("log_format", mode="before")
     @classmethod
     def _lower_log_format(cls, value: object) -> object:
