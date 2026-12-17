@@ -31,6 +31,7 @@ env:
   CLUSTER: fabguard-k8s
   NAMESPACE: fabguard
   IMAGE: fabguard-ai:kind
+  SLIM_IMAGE: fabguard-ai:kind-slim
 
 jobs:
   validate:
@@ -59,8 +60,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the image from this commit
-        run: docker build --tag "$IMAGE" .
+      # The UI runs the full image; the API, the worker and the migration Job run the slim target,
+      # as they do under Compose and in the release.
+      - name: Build both image targets from this commit
+        run: |
+          docker build --tag "$IMAGE" .
+          docker build --target slim --tag "$SLIM_IMAGE" .
 
       # Node image and kubectl are pinned to the same Kubernetes minor (1.34) that
       # deploy/k8s/hack/validate.sh validates against.
@@ -73,8 +78,8 @@ jobs:
           cluster_name: ${{ env.CLUSTER }}
           wait: 120s
 
-      - name: Load the image into the cluster
-        run: kind load docker-image "$IMAGE" --name "$CLUSTER"
+      - name: Load the images into the cluster
+        run: kind load docker-image "$IMAGE" "$SLIM_IMAGE" --name "$CLUSTER"
 
       # deploy.sh applies the configuration and database first, runs the migration Job with the image
       # it is about to roll out, waits for it to complete, then applies the Deployments and waits
@@ -144,12 +149,15 @@ jobs:
       - name: Upgrade path (new image tag, migration Job replaced)
         run: |
           docker tag "$IMAGE" "$IMAGE-next"
-          kind load docker-image "$IMAGE-next" --name "$CLUSTER"
-          IMAGE="$IMAGE-next" deploy/k8s/hack/deploy.sh overlays/local
-          for workload in job/fabguard-init deployment/fabguard-api deployment/fabguard-worker deployment/fabguard-ui; do
+          docker tag "$SLIM_IMAGE" "$SLIM_IMAGE-next"
+          kind load docker-image "$IMAGE-next" "$SLIM_IMAGE-next" --name "$CLUSTER"
+          IMAGE="$IMAGE-next" SLIM_IMAGE="$SLIM_IMAGE-next" deploy/k8s/hack/deploy.sh overlays/local
+          for pair in "job/fabguard-init $SLIM_IMAGE-next" "deployment/fabguard-api $SLIM_IMAGE-next" \
+            "deployment/fabguard-worker $SLIM_IMAGE-next" "deployment/fabguard-ui $IMAGE-next"; do
+            read -r workload want <<< "$pair"
             image="$(kubectl -n "$NAMESPACE" get "$workload" -o jsonpath='{.spec.template.spec.containers[0].image}')"
             echo "$workload: $image"
-            [ "$image" = "$IMAGE-next" ] || { echo "::error::$workload did not move to $IMAGE-next"; exit 1; }
+            [ "$image" = "$want" ] || { echo "::error::$workload did not move to $want"; exit 1; }
           done
 
       - name: Restarting the API drops no requests

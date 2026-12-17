@@ -36,8 +36,13 @@ secretGenerator:
     options:
       disableNameSuffixHash: true
 
-# The image is ghcr.io/suhas-123-cell/fabguard-ai for every process. It carries no tag here on
-# purpose: each overlay pins one (`images:`), so applying the bare base is never "whatever is latest".
+# Two image names appear in the base, and neither carries a tag on purpose: each overlay pins both
+# (`images:`), so applying the bare base is never "whatever is latest".
+#   ghcr.io/suhas-123-cell/fabguard-ai       the full image (the Dockerfile's `runtime` target): the UI
+#   ghcr.io/suhas-123-cell/fabguard-ai-slim  the `slim` target: the API, the worker, the migration Job
+#                                            and their wait-for-database init containers
+# The second name is only a handle for overlays to replace. The release publishes the slim image in
+# the same repository as `<version>-slim`, so an overlay maps it with `newName` plus a tag or digest.
 
 labels:
   - pairs:

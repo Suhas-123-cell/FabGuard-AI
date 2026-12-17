@@ -40,18 +40,52 @@ SKIP_FILES = {"scripts/check_pins.py"}
 DEPENDABOT_FILES = ("Dockerfile", "compose.yaml")
 
 
+# Directories that are never part of a checkout's sources; only used when git cannot list them.
+UNTRACKED_DIRS = {
+    ".git",
+    ".venv",
+    ".terraform",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "data",
+    "node_modules",
+    "runs",
+}
+
+
+def source_files() -> list[str]:
+    """Paths relative to the root: what git tracks, or the tree itself outside a git checkout.
+
+    A source tarball or a `git archive` export has no .git directory. The pins in it are the
+    same files, so the check still means something there: walk the tree and skip the build and
+    data directories git would have ignored.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return [name for name in out.split("\0") if name]
+    except (OSError, subprocess.CalledProcessError):
+        print("note: not a git checkout; reading every file under the tree", file=sys.stderr)
+    names = []
+    for path in sorted(ROOT.rglob("*")):
+        relative = path.relative_to(ROOT)
+        if path.is_file() and not UNTRACKED_DIRS.intersection(relative.parts):
+            names.append(relative.as_posix())
+    return names
+
+
 def tracked_files() -> list[Path]:
-    out = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
     return [
         ROOT / name
-        for name in out.split("\0")
-        if name and name not in SKIP_FILES and not name.endswith(SKIP_SUFFIXES)
+        for name in source_files()
+        if name not in SKIP_FILES and not name.endswith(SKIP_SUFFIXES)
     ]
 
 

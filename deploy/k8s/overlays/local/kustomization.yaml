@@ -1,6 +1,7 @@
-# kind / laptop overlay: image built from the working tree, one API replica, example secrets.
-#   docker build -t fabguard-ai:kind .  &&  kind load docker-image fabguard-ai:kind --name fabguard-k8s
-#   kubectl apply -k deploy/k8s/overlays/local
+# kind / laptop overlay: images built from the working tree, one API replica, example secrets.
+#   docker build -t fabguard-ai:kind .  &&  docker build --target slim -t fabguard-ai:kind-slim .
+#   kind load docker-image fabguard-ai:kind fabguard-ai:kind-slim --name fabguard-k8s
+#   deploy/k8s/hack/deploy.sh overlays/local
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -13,6 +14,10 @@ images:
   - name: ghcr.io/suhas-123-cell/fabguard-ai
     newName: fabguard-ai
     newTag: kind
+  # The API, the worker and the migration Job run the slim target (see base/kustomization.yaml).
+  - name: ghcr.io/suhas-123-cell/fabguard-ai-slim
+    newName: fabguard-ai
+    newTag: kind-slim
 
 # The example Secret holds the published placeholder tokens (example-*), which the API refuses to
 # start with unless this is set. Only this overlay sets it; the base and the production overlay do not.

@@ -52,7 +52,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: wait-for-schema
-          image: ghcr.io/suhas-123-cell/fabguard-ai
+          image: ghcr.io/suhas-123-cell/fabguard-ai-slim
           command: ["python", "/opt/wait/wait_for_db.py", "--schema"]
           env:
             - name: FABGUARD_DATABASE_URL
@@ -71,7 +71,7 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: worker
-          image: ghcr.io/suhas-123-cell/fabguard-ai
+          image: ghcr.io/suhas-123-cell/fabguard-ai-slim
           command: ["fabguard-worker"]
           ports:
             - name: metrics

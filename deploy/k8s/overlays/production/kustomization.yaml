@@ -1,6 +1,6 @@
 # Production SKETCH. It changes only what really differs from the base, and it has not been applied
 # to a real cluster (see deploy/k8s/README.md for what was and was not verified):
-#   - image: a release tag pushed by CI instead of a locally loaded image
+#   - image: the two release images, selected by digest instead of a locally loaded image
 #   - database: managed PostgreSQL (RDS / Aurora), so the in-cluster StatefulSet goes away
 #   - secrets: `fabguard-runtime` is created out of band; the example Secret is removed
 #   - storage: ReadWriteMany for the shared evidence directory (EFS), because pods span nodes
@@ -19,11 +19,17 @@ resources:
   - ingress.yaml
   - networkpolicies.yaml
 
+# REPLACE both digests with the ones the release printed (the GitHub release notes list the
+# `runtime` and the `slim` digest; `docker buildx imagetools inspect <image>:<version>` shows them
+# too). A digest is what was scanned, smoke-tested and attested, and it cannot be moved the way a
+# tag can. Both images live in one repository: `<version>` is the full image the UI runs and
+# `<version>-slim` is what the API, the worker and the migration Job run.
 images:
   - name: ghcr.io/suhas-123-cell/fabguard-ai
-    # REPLACE: CI sets this to the tag (or, better, the @sha256 digest) it just pushed:
-    #   kustomize edit set image ghcr.io/suhas-123-cell/fabguard-ai=ghcr.io/suhas-123-cell/fabguard-ai:<tag>
-    newTag: REPLACE_WITH_RELEASE_TAG
+    digest: sha256:REPLACE_WITH_THE_RUNTIME_IMAGE_DIGEST
+  - name: ghcr.io/suhas-123-cell/fabguard-ai-slim
+    newName: ghcr.io/suhas-123-cell/fabguard-ai
+    digest: sha256:REPLACE_WITH_THE_SLIM_IMAGE_DIGEST
 
 configMapGenerator:
   - name: fabguard-config
