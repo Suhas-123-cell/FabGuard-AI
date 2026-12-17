@@ -460,7 +460,7 @@ Levers (same assumptions):
 
 Checkov reports 0 failed checks. 29 check results are skipped (Checkov 3.4.15 on this tree: 442
 passed, 0 failed, 29 skipped). Each has its reason in a `# checkov:skip` comment next to the
-resource (`grep -rn "checkov:skip" deploy/terraform` finds 28 comments; `CKV_AWS_338` has two comments
+resource (`grep -rn --include='*.tf' "checkov:skip" deploy/terraform` finds 28 comments; `CKV_AWS_338` has two comments
 and three skipped results, the others one result per comment):
 
 | Skipped check | Where | Why |
