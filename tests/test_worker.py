@@ -136,6 +136,11 @@ def test_saved_report_is_not_recomputed_after_delivery_failure(tmp_path: Path):
 
 @pytest.fixture
 def runtime_case(tmp_path: Path):
+    return build_runtime_case(tmp_path)
+
+
+def build_runtime_case(tmp_path: Path, change_artifact=None):
+    """One ingested incident with its replay artifact; ``change_artifact`` edits the file first."""
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir()
     db = Database(f"sqlite:///{tmp_path / 'runtime.db'}", artifact_root=artifact_root)
@@ -165,6 +170,8 @@ def runtime_case(tmp_path: Path):
         "model_version": "model-v1",
         "evaluation_scope": "test scope",
     }
+    if change_artifact is not None:
+        change_artifact(replay)
     artifact_path = artifact_root / "replay.json"
     artifact_path.write_text(json.dumps(replay))
     artifact_id = db.register_artifact(
@@ -215,6 +222,151 @@ def test_runtime_runner_turns_replay_artifact_into_verified_report(runtime_case)
     saved = db.get_incident(incident["id"])["reports"][0]
     assert saved["status"] == "ready"
     assert saved["content"]["trace"][-2:] == ["verifier", "review"]
+
+
+def _last_error(db: Database, incident_id: str) -> str:
+    with db.engine.connect() as connection:
+        return connection.exec_driver_sql(
+            "SELECT last_error FROM event_deliveries WHERE incident_id = ?", (incident_id,)
+        ).scalar_one()
+
+
+def _set(*path_and_value):
+    """An artifact edit: ``_set("a", "b", 1)`` sets ``replay["a"]["b"] = 1``."""
+    *path, value = path_and_value
+
+    def change(replay):
+        target = replay
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change_artifact", "runner_options", "expected"),
+    [
+        (_set("model_version", "model-v2"), {}, "artifact model version does not match"),
+        (
+            _set("preprocessing_version", "features-v2"),
+            {},
+            "artifact evidence version does not match",
+        ),
+        (None, {"graph_version": "graph-v2"}, "pinned graph version is not available"),
+        (None, {"prompt_version": "prompt-v2"}, "pinned prompt version is not available"),
+        (_set("prediction", "score", 0.9), {}, "artifact prediction score does not match"),
+        (
+            _set("prediction", "threshold", 0.7),
+            {},
+            "artifact prediction threshold does not match",
+        ),
+        (
+            _set("prediction", "decision", "normal"),
+            {},
+            "artifact prediction decision does not match",
+        ),
+        (_set("evaluation_scope", "another scope"), {}, "artifact evaluation scope does not match"),
+        (_set("prediction", "selected_window_index", 1), {}, "selected window index is outside"),
+        (_set("prediction", "selected_window_index", -1), {}, "selected window index is outside"),
+        (_set("prediction", "selected_window_index", "0"), {}, "selected window index is outside"),
+        (_set("windows", 0, "anomaly_score", 0.2), {}, "selected window does not match"),
+        (_set("windows", 0, "threshold", 0.9), {}, "selected window does not match"),
+    ],
+    ids=[
+        "model version",
+        "evidence version",
+        "graph version",
+        "prompt version",
+        "score",
+        "threshold",
+        "decision",
+        "evaluation scope",
+        "window index past the end",
+        "negative window index",
+        "window index of the wrong type",
+        "window score",
+        "window threshold",
+    ],
+)
+def test_an_artifact_that_disagrees_with_its_event_is_not_investigated(
+    tmp_path, change_artifact, runner_options, expected
+):
+    """The API stores the artifact as opaque bytes, so these checks are the only guard."""
+    db, incident, passage = build_runtime_case(tmp_path, change_artifact)
+    llm = LocalTemplateLLM()
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), llm, adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    worker = InvestigationWorker(db, RuntimeGraphRunner(db, graph, **runner_options))
+
+    assert worker.run_once().outcome == "failed"
+
+    assert expected in _last_error(db, incident["id"])
+    assert db.get_incident(incident["id"])["reports"] == []
+    assert llm.usage.logical_calls == 0
+
+
+def test_an_artifact_that_agrees_with_its_event_passes_every_check(tmp_path):
+    """The control for the cases above: a window that repeats the prediction is accepted."""
+
+    def change(replay):
+        replay["windows"][0].update(anomaly_score=0.8, threshold=0.6)
+
+    db, incident, passage = build_runtime_case(tmp_path, change)
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), LocalTemplateLLM(), adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    options = {"graph_version": "graph-v1", "prompt_version": "prompt-v1"}
+
+    result = InvestigationWorker(db, RuntimeGraphRunner(db, graph, **options)).run_once()
+
+    assert result.outcome == "completed", _last_error(db, incident["id"])
+
+
+def test_a_checkpoint_made_from_other_evidence_is_not_resumed(runtime_case):
+    """A resumed run must see the evidence its saved steps were computed from."""
+    db, incident, passage = runtime_case
+    saver = InMemorySaver()
+    llm = LocalTemplateLLM()
+    investigation = InvestigationGraph(InMemoryRetriever([passage]), llm, adaptive=False)
+    paused = build_langgraph(investigation, checkpointer=saver, interrupt_after=("planner",))
+    first = InvestigationWorker(db, RuntimeGraphRunner(db, paused)).run_once()
+    assert first.outcome == "failed"
+    calls_before = llm.usage.logical_calls
+
+    graph = build_langgraph(investigation, checkpointer=saver)
+    # The same revision, read with audio switched off: the evidence no longer matches.
+    resumed = InvestigationWorker(db, RuntimeGraphRunner(db, graph, audio_enabled=False)).run_once()
+
+    assert resumed.outcome == "failed"
+    assert "checkpoint evidence does not match the pinned revision" in _last_error(
+        db, incident["id"]
+    )
+    assert db.get_incident(incident["id"])["reports"] == []
+    assert llm.usage.logical_calls == calls_before
+
+
+def test_a_checkpoint_from_a_later_revision_is_not_overwritten(runtime_case):
+    db, incident, passage = runtime_case
+    saver = InMemorySaver()
+    llm = LocalTemplateLLM()
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), llm, adaptive=False), checkpointer=saver
+    )
+    worker = InvestigationWorker(db, RuntimeGraphRunner(db, graph))
+    first_revision = db.resumable_investigation(incident["id"], 1)
+    assert worker.run_once().outcome == "completed"
+    db.request_investigation(incident["id"], request_key="runtime:revision2")
+    assert worker.run_once().outcome == "completed"
+    calls_before = llm.usage.logical_calls
+
+    with pytest.raises(ValueError, match="checkpoint has advanced beyond this investigation"):
+        RuntimeGraphRunner(db, graph)(db.get_incident(incident["id"]), first_revision)
+
+    assert llm.usage.logical_calls == calls_before
 
 
 @pytest.mark.parametrize("crash_after", ["initial_retrieval", "planner", "verifier"])
@@ -532,7 +684,7 @@ def test_loop_recovers_when_infrastructure_comes_back():
     code = run_loop(
         worker,
         shutdown,
-        poll_seconds=0.1,
+        poll_seconds=1.0,
         once=False,
         emit=lambda _: None,
         max_infrastructure_errors=3,
