@@ -77,6 +77,11 @@ until the worker exits, because `/livez` tracks only the poll loop.
   either setting is raised.
 - The API and the UI hold no work that outlives a request and use shorter budgets.
 
+- `FABGUARD_LLM_TIMEOUT_SECONDS` bounds the whole provider call, not each socket read. The call
+  runs on a helper thread; at the deadline the caller gets a transient error and the call's
+  sockets are shut down, which ends the helper. The tests run this against a local server that
+  sends headers or a body one byte at a time. Name lookup and the TLS handshake are inside the
+  same deadline for the caller, but a helper stuck in one of them ends only when that step does.
 ## Requests
 
 | Situation | Answer |

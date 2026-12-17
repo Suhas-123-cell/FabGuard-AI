@@ -212,6 +212,113 @@ def test_non_json_and_oversized_bodies_are_invalid_output_not_transient(monkeypa
         _call(monkeypatch, _FakeResponse(huge))
 
 
+def _dripping_server(preamble: bytes, drip: bytes, interval: float):
+    """A socket server that sends ``preamble``, then one byte of ``drip`` every ``interval``."""
+    import socket
+    import threading
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    released = threading.Event()
+
+    def serve():
+        connection, _ = listener.accept()
+        with connection:
+            try:
+                connection.recv(65536)
+                connection.sendall(preamble)
+                for index in range(len(drip)):
+                    if released.wait(interval):
+                        return
+                    connection.sendall(drip[index : index + 1])
+            except OSError:
+                pass  # the client hung up, which is the point of the test
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return listener, released, thread
+
+
+@pytest.mark.parametrize(
+    ("preamble", "drip"),
+    [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 400\r\n\r\n", b" " * 400),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\n \r\n" * 80),
+        (b"HTTP/1.1 200 OK\r\n", b"X-Slow: " + b"a" * 400),
+    ],
+    ids=["body with a length", "chunked body", "headers"],
+)
+def test_a_real_provider_that_drips_bytes_is_cut_off_at_the_deadline(preamble, drip):
+    """Each byte arrives inside the socket timeout, so only a whole-call deadline stops this."""
+    import time
+
+    from fabguard import llm
+    from fabguard.llm import TransientLLMError
+
+    listener, released, thread = _dripping_server(preamble, drip, interval=0.05)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TransientLLMError):
+            llm._default_transport(
+                f"http://127.0.0.1:{listener.getsockname()[1]}/chat/completions", {}, b"{}", 0.5
+            )
+        elapsed = time.monotonic() - started
+    finally:
+        released.set()
+        thread.join(5)
+        listener.close()
+    assert elapsed < 2.0, f"a 0.5 s deadline took {elapsed:.1f} s; the drip would last 20 s"
+    assert not thread.is_alive()
+
+
+def test_the_helper_thread_ends_when_the_deadline_closes_the_socket():
+    """The caller is released at the deadline; the thread doing the read must not linger."""
+    import threading
+    import time
+
+    from fabguard import llm
+    from fabguard.llm import TransientLLMError
+
+    listener, released, thread = _dripping_server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 400\r\n\r\n", b" " * 400, interval=0.05
+    )
+    try:
+        with pytest.raises(TransientLLMError):
+            llm._default_transport(
+                f"http://127.0.0.1:{listener.getsockname()[1]}/chat/completions", {}, b"{}", 0.3
+            )
+        limit = time.monotonic() + 2.0
+        while time.monotonic() < limit and any(
+            t.name == "fabguard-llm-call" for t in threading.enumerate()
+        ):
+            time.sleep(0.02)
+        assert not any(t.name == "fabguard-llm-call" for t in threading.enumerate())
+    finally:
+        released.set()
+        thread.join(5)
+        listener.close()
+
+
+def test_a_real_provider_that_answers_in_time_is_read_in_full():
+    import json as json_module
+
+    from fabguard import llm
+
+    body = json_module.dumps({"choices": [{"message": {"content": "x" * 5000}}]}).encode()
+    preamble = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+    listener, released, thread = _dripping_server(preamble + body, b"", interval=0.0)
+    try:
+        decoded = llm._default_transport(
+            f"http://127.0.0.1:{listener.getsockname()[1]}/chat/completions", {}, b"{}", 5.0
+        )
+    finally:
+        released.set()
+        thread.join(5)
+        listener.close()
+    assert decoded == json_module.loads(body)
+
+
 def _http_error(code: int):
     import io
     import urllib.error

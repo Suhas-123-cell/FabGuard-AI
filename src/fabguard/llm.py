@@ -7,9 +7,12 @@ model for repair.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -443,18 +446,94 @@ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 
 
-def _read_within_deadline(response: Any, deadline: float, monotonic: Callable[[], float]) -> bytes:
-    """Read a body in chunks so the *whole* call, not each socket read, honours the deadline.
+class _CallWatch:
+    """The sockets one provider call opened, so the deadline can close them.
 
-    ``urlopen(timeout=)`` bounds each blocking socket operation only; a provider trickling
-    bytes would otherwise keep one call alive far past ``llm_timeout_seconds``.
+    A socket timeout bounds one blocking operation, not the call. Shutting the socket down from
+    another thread is what ends a read that a slow provider keeps alive one byte at a time.
     """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sockets: list[socket.socket] = []
+        self.expired = False
+
+    def track(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            if self.expired:
+                _shut_down(sock)
+            else:
+                self._sockets.append(sock)
+
+    def expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            for sock in self._sockets:
+                _shut_down(sock)
+            self._sockets.clear()
+
+
+def _shut_down(sock: socket.socket) -> None:
+    # OSError: already closed, or wrapped by TLS and no longer the live socket.
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+_CURRENT_CALL = threading.local()
+
+
+def _track_current(sock: socket.socket | None) -> None:
+    watch = getattr(_CURRENT_CALL, "watch", None)
+    if watch is not None:
+        watch.track(sock)
+
+
+class _WatchedHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _track_current(self.sock)
+
+
+class _WatchedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _track_current(self.sock)  # the TLS socket; the plain one was detached by the wrap
+
+
+class _WatchedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_WatchedHTTPConnection, req)
+
+
+class _WatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_WatchedHTTPSConnection, req)
+
+
+def _read_within_deadline(
+    response: Any,
+    deadline: float,
+    monotonic: Callable[[], float],
+    watch: _CallWatch | None = None,
+) -> bytes:
+    """Read a body in pieces, checking the call deadline between them.
+
+    ``read1`` returns what has arrived instead of waiting for a full chunk, so a provider that
+    trickles bytes gets a deadline check after every piece. ``_default_transport`` also closes
+    the socket at the deadline, which covers a read that is blocked when it passes.
+    """
+    read = getattr(response, "read1", None) or response.read
     body = bytearray()
     while True:
-        if monotonic() > deadline:
+        if monotonic() > deadline or (watch is not None and watch.expired):
             raise TimeoutError("provider response exceeded the call deadline")
-        chunk = response.read(_READ_CHUNK_BYTES)
+        chunk = read(_READ_CHUNK_BYTES)
         if not chunk:
+            if watch is not None and watch.expired:
+                # The watchdog closed the socket; this is a cut-off body, not a complete one.
+                raise TimeoutError("provider response exceeded the call deadline")
             return bytes(body)
         body += chunk
         if len(body) > _MAX_RESPONSE_BYTES:
@@ -468,7 +547,7 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
         return None  # the 3xx then surfaces as an HTTPError and is reported, not followed
 
 
-_OPENER = urllib.request.build_opener(_RefuseRedirects)
+_OPENER = urllib.request.build_opener(_RefuseRedirects, _WatchedHTTPHandler, _WatchedHTTPSHandler)
 
 
 def _default_transport(
@@ -479,11 +558,48 @@ def _default_transport(
     *,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> Mapping[str, object]:
+    """POST to the provider and return its JSON, or fail within ``timeout`` seconds.
+
+    The exchange runs on a helper thread. If it has not finished at the deadline the caller
+    gets a ``TransientLLMError`` straight away and the call's sockets are shut down, so the
+    helper ends too. That bounds name lookup, the TLS handshake, slow headers and a slow body,
+    none of which the per-operation socket timeout bounds on its own.
+    """
+    watch = _CallWatch()
+    outcome: list[Mapping[str, object] | BaseException] = []
+
+    def run() -> None:
+        _CURRENT_CALL.watch = watch
+        try:
+            outcome.append(_exchange(url, headers, body, timeout, monotonic, watch))
+        except BaseException as exc:  # handed to the caller below
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, name="fabguard-llm-call", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if not outcome:
+        watch.expire()
+        raise TransientLLMError("provider call exceeded its deadline")
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def _exchange(
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    timeout: float,
+    monotonic: Callable[[], float],
+    watch: _CallWatch,
+) -> Mapping[str, object]:
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     deadline = monotonic() + timeout
     try:
         with _OPENER.open(request, timeout=timeout) as response:
-            decoded = json.loads(_read_within_deadline(response, deadline, monotonic))
+            decoded = json.loads(_read_within_deadline(response, deadline, monotonic, watch))
     except urllib.error.HTTPError as exc:
         if exc.code in {408, 409, 429} or exc.code >= 500:
             try:
