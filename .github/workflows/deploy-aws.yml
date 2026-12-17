@@ -20,7 +20,8 @@ name: Deploy to AWS
 #   1. the job runs in the GitHub Environment named by FABGUARD_ENVIRONMENT (default dev). The AWS
 #      deploy role trusts only that environment's OIDC subject, not a branch or a tag, so configure
 #      the environment with required reviewers and a deployment branch and tag policy (Settings >
-#      Environments). Without those protection rules the environment is only a name;
+#      Environments). Without those protection rules the environment is only a name (in this
+#      repository `dev` exists and admits only main, with no required reviewers);
 #   2. the first step refuses a commit that is not on main, or on which CI did not succeed.
 #
 # The migration task has two containers (modules/ecs): `migrate` (fabguard-init, as the database master
@@ -103,9 +104,9 @@ jobs:
           fetch-depth: 0 # the full history, so origin/main is there for the ancestry check
           persist-credentials: false
 
-      # Branch protection on main is a repository setting that is not configured yet (see
-      # docs/DEVOPS.md, GitHub settings not configured). Both conditions are checked before the
-      # first AWS call.
+      # The ruleset on main requires the CI checks, but the repository owner can bypass it and it
+      # asks for no review (see docs/DEVOPS.md, GitHub settings), so this job does not rely on
+      # it. Both conditions are checked here, before the first AWS call.
       - name: Require a commit on main with a successful CI run
         env:
           GH_TOKEN: ${{ github.token }}
