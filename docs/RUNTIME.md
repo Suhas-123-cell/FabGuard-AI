@@ -94,7 +94,8 @@ until the worker exits, because `/livez` tracks only the poll loop.
 | `offset` above 1,000,000, or `limit` outside 1 to 100 | 422 |
 | Malformed incident id | 404 on every incident route |
 | Approving a report revision that does not exist | 404 |
-| Approving an older revision | 409 with code `stale_revision` |
+| Approving an older revision that has no ticket | 409 with code `stale_revision` |
+| Approving a revision that already has a ticket | 200 with that ticket and `created: false`, for any reviewer and any key, before and after a newer revision exists. No second ticket is made |
 | A write without `Idempotency-Key` | 400 |
 | A repeated `POST /v1/events` | 200 with `created: false` and the same incident shape as the first call |
 | The evidence file is missing from this process's volume | 503 "artifact storage unavailable" |

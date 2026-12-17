@@ -74,15 +74,14 @@ def test_real_http_replay_to_review_and_idempotent_ticket(live_api, replay_fixtu
             },
         )
         assert revision.status_code == 202
-        stale = httpx.post(
-            endpoint + "/approve",
-            headers={
-                **reviewer,
-                "Idempotency-Key": "approval:e2e-stale",
-            },
-            json=body,
-        )
-        assert stale.status_code == 409 and stale.json()["code"] == "stale_revision"
+        # Revision 1 already has its ticket, so approving it again never creates another one,
+        # with the first key or a new one, before or after revision 2 is requested.
+        for key in ("approval:e2e-fixture", "approval:e2e-second-reviewer"):
+            again = httpx.post(
+                endpoint + "/approve", headers={**reviewer, "Idempotency-Key": key}, json=body
+            )
+            assert again.status_code == 200 and not again.json()["created"]
+            assert again.json()["ticket"]["id"] == approval.json()["ticket"]["id"]
         assert worker.run_once().outcome == "completed"
         refreshed = httpx.get(endpoint, headers=reviewer).json()
         assert [item["revision"] for item in refreshed["reports"]] == [1, 2]

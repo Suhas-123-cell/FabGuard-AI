@@ -96,14 +96,6 @@ def test_report_revision_and_approval_are_immutable_and_idempotent(db: Database)
         idempotency_key="approval:0001",
     )
     assert late_retry_created is False and late_retry["id"] == ticket["id"]
-    with pytest.raises(StaleRevision):
-        db.approve_ticket(
-            incident["id"],
-            report_revision=1,
-            reviewer_id="operator-2",
-            action="create_internal_ticket",
-            idempotency_key="approval:0002",
-        )
     db.save_report(
         incident["id"],
         revision=2,
@@ -111,14 +103,42 @@ def test_report_revision_and_approval_are_immutable_and_idempotent(db: Database)
         content={"observations": ["new"]},
         ticket_draft={"title": "Inspect again"},
     )
+    db.request_investigation(incident["id"], request_key="revision:0003")
     with pytest.raises(StaleRevision):
         db.approve_ticket(
             incident["id"],
-            report_revision=1,
+            report_revision=2,
             reviewer_id="operator-2",
             action="create_internal_ticket",
-            idempotency_key="approval:0003",
+            idempotency_key="approval:0002",
         )
+
+
+def test_a_second_reviewers_key_gets_the_same_answer_after_a_newer_revision(db: Database):
+    """Only the first approval's key is stored, so the answer must not depend on a stored key."""
+    incident, _ = ingest(db, artifact(db))
+    db.save_report(
+        incident["id"],
+        revision=1,
+        status="ready",
+        content={"observations": [], "guidance": []},
+        ticket_draft={"title": "Inspect"},
+    )
+    request = dict(report_revision=1, action="create_internal_ticket")
+    first, _ = db.approve_ticket(
+        incident["id"], reviewer_id="operator-1", idempotency_key="approval:0001", **request
+    )
+    second, second_created = db.approve_ticket(
+        incident["id"], reviewer_id="operator-2", idempotency_key="approval:0002", **request
+    )
+    db.request_investigation(incident["id"], request_key="revision:0002")
+
+    replay, replay_created = db.approve_ticket(
+        incident["id"], reviewer_id="operator-2", idempotency_key="approval:0002", **request
+    )
+
+    assert second_created is False and replay_created is False
+    assert second["id"] == replay["id"] == first["id"]
 
 
 def test_artifact_paths_cannot_escape_root(db: Database, tmp_path: Path):

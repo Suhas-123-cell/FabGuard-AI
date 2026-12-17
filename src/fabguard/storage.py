@@ -869,6 +869,26 @@ class Database:
                     if existing_ticket is None:
                         raise Conflict("approval exists without its ticket")
                     return existing_ticket, False
+                # A revision that already has a ticket answers with that ticket: a second
+                # reviewer does not create another one. Only the first approval's key is stored,
+                # so this comes before the stale-revision check. After it, a second reviewer's
+                # retry would get 200 today and 409 once a newer revision exists. The incident
+                # row lock above serializes approvals of one incident.
+                prior = _row(
+                    conn.execute(
+                        select(tickets)
+                        .join(approvals, tickets.c.approval_id == approvals.c.id)
+                        .where(
+                            and_(
+                                approvals.c.incident_id == incident_id,
+                                approvals.c.report_revision == report_revision,
+                                approvals.c.action == action,
+                            )
+                        )
+                    ).first()
+                )
+                if prior is not None:
+                    return prior, False
                 latest = conn.execute(
                     select(func.max(investigation_revisions.c.revision)).where(
                         investigation_revisions.c.incident_id == incident_id
@@ -896,23 +916,6 @@ class Database:
                     raise NotFound("report not found")
                 if report["status"] != "ready" or not report["ticket_draft"]:
                     raise Conflict("report has no approvable ticket draft")
-                # The report row lock serializes approvals, so a second reviewer gets
-                # the existing ticket instead of creating another one.
-                prior = _row(
-                    conn.execute(
-                        select(tickets)
-                        .join(approvals, tickets.c.approval_id == approvals.c.id)
-                        .where(
-                            and_(
-                                approvals.c.incident_id == incident_id,
-                                approvals.c.report_revision == report_revision,
-                                approvals.c.action == action,
-                            )
-                        )
-                    ).first()
-                )
-                if prior is not None:
-                    return prior, False
                 approval_id = str(uuid.uuid4())
                 conn.execute(
                     insert(approvals).values(
