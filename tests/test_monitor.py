@@ -27,6 +27,12 @@ def _events(signal, tmp_path, baseline_seconds=61.0, **kwargs):
     return list(run(chunks, monitor, output_directory=tmp_path, **kwargs))
 
 
+def _submission(events):
+    """The one outcome line of the one alarm these recordings raise."""
+    (outcome,) = [e for e in events if e["event"] == "submission"]
+    return outcome
+
+
 def test_commissions_then_stays_quiet_on_the_same_machine(tmp_path):
     events = _events(_machine(100), tmp_path)
     assert events[0]["event"] == "commissioned" and events[0]["baseline_windows"] == 121
@@ -39,6 +45,8 @@ def test_commissions_then_stays_quiet_on_the_same_machine(tmp_path):
 def test_fault_raises_one_alarm_with_replay_shaped_evidence(tmp_path):
     submitted = []
     events = _events(_machine(100, fault_after=80), tmp_path, submit=submitted.append)
+    outcome = _submission(events)
+    events.remove(outcome)  # the rest are windows
     alarms = [e for e in events if e["event"] == "alarm"]
     assert len(alarms) == 1 and 80 <= alarms[0]["t_seconds"] <= 82
     assert all(e["alarm"] for e in events if e["t_seconds"] > alarms[0]["t_seconds"])
@@ -136,10 +144,39 @@ def test_failed_submission_is_recorded_and_the_stream_keeps_flowing(tmp_path):
         sleep=lambda _: None,
     )
     alarm = next(e for e in events if e["event"] == "alarm")
+    outcome = _submission(events)
     assert len(attempts) == 3 and len(set(attempts)) == 1  # same artifact, retried
-    assert "ConnectError" in alarm["submission"]["error"]
+    assert alarm["submission"] == "queued" and "ConnectError" in outcome["result"]["error"]
+    assert outcome["artifact_path"] == alarm["artifact_path"]
     assert Path(alarm["artifact_path"]).is_file()  # evidence is still on disk
-    assert events[-1]["t_seconds"] > alarm["t_seconds"]  # and the stream was fully consumed
+    windows = [e for e in events if e["event"] != "submission"]
+    assert windows[-1]["t_seconds"] > alarm["t_seconds"]  # and the stream was fully consumed
+
+
+def test_a_slow_submission_does_not_pause_the_stream(tmp_path):
+    """Inline submission used to block the audio reader for the whole retry budget."""
+    import threading
+
+    api_is_back = threading.Event()
+
+    def slow(artifact):
+        assert api_is_back.wait(30), "the stream waited on the submission"
+        return {"created": True}
+
+    monitor = Monitor(baseline_seconds=61.0, modality="vibration", source="fan-1")
+    signal = _machine(100, fault_after=80)
+    chunks = (signal[i : i + 9_999] for i in range(0, signal.size, 9_999))
+    stream = run(chunks, monitor, output_directory=tmp_path, submit=slow)
+    events = []
+    for event in stream:
+        events.append(event)
+        if not api_is_back.is_set() and event["t_seconds"] >= 98:
+            # Windows long after the alarm were read while its submission was still stuck.
+            assert not any(e["event"] == "submission" for e in events)
+            api_is_back.set()
+    alarm = next(e for e in events if e["event"] == "alarm")
+    assert alarm["submission"] == "queued"
+    assert _submission(events)["result"] == {"created": True}
 
 
 def test_transient_submission_failure_is_retried_to_success(tmp_path):
@@ -154,8 +191,7 @@ def test_transient_submission_failure_is_retried_to_success(tmp_path):
         return {"created": True}
 
     events = _events(_machine(100, fault_after=80), tmp_path, submit=flaky, sleep=lambda _: None)
-    alarm = next(e for e in events if e["event"] == "alarm")
-    assert alarm["submission"] == {"created": True} and len(calls) == 3
+    assert _submission(events)["result"] == {"created": True} and len(calls) == 3
 
 
 def test_client_error_is_not_retried(tmp_path):
@@ -171,5 +207,4 @@ def test_client_error_is_not_retried(tmp_path):
         )
 
     events = _events(_machine(100, fault_after=80), tmp_path, submit=rejected, sleep=lambda _: None)
-    alarm = next(e for e in events if e["event"] == "alarm")
-    assert len(calls) == 1 and "422" in alarm["submission"]["error"]
+    assert len(calls) == 1 and "422" in _submission(events)["result"]["error"]

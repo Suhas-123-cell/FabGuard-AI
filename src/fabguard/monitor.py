@@ -9,7 +9,8 @@ on a machine that is already damaged will learn that damage as normal.
 
 Each alarm onset writes an evidence artifact in the replay schema. ``--submit`` sends it to the API
 for an investigation; the investigation reads vibration evidence, so submission needs
-``--modality vibration``.
+``--modality vibration``. Submission runs on a background thread and reports its outcome as a
+separate ``submission`` line, so an API outage does not pause the stream.
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ import argparse
 import hashlib
 import json
 import logging
+import queue
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -225,7 +228,7 @@ logger = logging.getLogger(__name__)
 def _submit_with_retry(
     submit: Any, artifact: dict[str, Any], *, attempts: int, sleep: Any
 ) -> dict[str, Any]:
-    """Submit an alarm, retrying outages; never raise into the live stream.
+    """Submit an alarm, retrying outages; never raise. Runs on the submitter thread.
 
     The idempotency key is derived from the artifact id, so retrying is safe. Client errors
     (4xx) are not retried: repeating a rejected request cannot help. A final failure is
@@ -247,6 +250,59 @@ def _submit_with_retry(
     return {"error": "no submission attempt was made"}
 
 
+class _Submitter:
+    """Submit alarms on one background thread, so the stream reader never waits on the API.
+
+    A retried submission can take over a minute while the API is down. Run inline, that would
+    stop the loop reading the audio stream, the capture pipe would back up and windows would be
+    lost. Alarms are rare, so the queue is small; an alarm that does not fit is reported as an
+    error and its artifact stays on disk for a manual submit.
+    """
+
+    def __init__(self, submit: Any, *, attempts: int, sleep: Any, capacity: int = 8):
+        self._submit, self._attempts, self._sleep = submit, attempts, sleep
+        self._pending: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=capacity)
+        self._finished: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._thread = threading.Thread(target=self._work, name="fabguard-submit", daemon=True)
+        self._thread.start()
+
+    def _work(self) -> None:
+        while (artifact := self._pending.get()) is not None:
+            result = _submit_with_retry(
+                self._submit, artifact, attempts=self._attempts, sleep=self._sleep
+            )
+            self._finished.put(
+                {
+                    "event": "submission",
+                    "artifact_id": artifact["artifact_id"],
+                    "artifact_path": artifact["artifact_path"],
+                    "result": result,
+                }
+            )
+
+    def offer(self, artifact: dict[str, Any]) -> bool:
+        """Queue an alarm without blocking; False when the queue is full."""
+        try:
+            self._pending.put_nowait(artifact)
+        except queue.Full:
+            return False
+        return True
+
+    def finished(self) -> Iterator[dict[str, Any]]:
+        """Results that are ready now; never waits."""
+        while True:
+            try:
+                yield self._finished.get_nowait()
+            except queue.Empty:
+                return
+
+    def close(self) -> Iterator[dict[str, Any]]:
+        """Wait for the queued submissions (the stream has ended) and return their results."""
+        self._pending.put(None)
+        self._thread.join()
+        yield from self.finished()
+
+
 def run(
     chunks: Iterable[np.ndarray],
     monitor: Monitor,
@@ -256,6 +312,14 @@ def run(
     submit_attempts: int = 4,
     sleep: Any = time.sleep,
 ) -> Iterator[dict[str, Any]]:
+    """Yield one event per window, plus one ``submission`` event per submitted alarm.
+
+    An alarm is written to disk and queued for submission (``"submission": "queued"``). The
+    outcome arrives later as its own event, between chunks or when the stream ends.
+    """
+    submitter = (
+        None if submit is None else _Submitter(submit, attempts=submit_attempts, sleep=sleep)
+    )
     for chunk in chunks:
         for event in monitor.feed(chunk):
             if "artifact" in event:
@@ -266,11 +330,17 @@ def run(
                 path.write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
                 artifact["artifact_path"] = str(path.resolve())
                 event["artifact_path"] = artifact["artifact_path"]
-                if submit is not None:
-                    event["submission"] = _submit_with_retry(
-                        submit, artifact, attempts=submit_attempts, sleep=sleep
+                if submitter is not None:
+                    event["submission"] = (
+                        "queued"
+                        if submitter.offer(artifact)
+                        else {"error": "submission queue is full; submit the artifact manually"}
                     )
             yield event
+        if submitter is not None:
+            yield from submitter.finished()
+    if submitter is not None:
+        yield from submitter.close()
 
 
 def main() -> None:
