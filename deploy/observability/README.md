@@ -62,7 +62,8 @@ things to check.
 | `FabGuardRestartLoop` | in 15m the API or worker process start time changed 3 or more times, or its target went down and came back 3 times (6 changes of `up`, for a process that dies before it is scraped): crash loop, OOM kill, failed liveness probe. Both counts are a floor. Works the same on Compose and Kubernetes because it uses `process_start_time_seconds` and `up`, not kube-state-metrics | warning |
 
 `FabGuardWorkerDown` also covers a worker that crash-loops (most scrapes fail while it restarts); its
-runbook says so, and starts with the database, because the worker exits after five database errors.
+runbook says so, and starts with the database, because the worker exits after five minutes of
+database errors.
 
 Alertmanager (`alertmanager/alertmanager.yml`) has two inhibit rules, so one database outage is one
 notification. While `FabGuardDatabaseUnreachableFromApi` or `FabGuardReadinessFailing` fires it does

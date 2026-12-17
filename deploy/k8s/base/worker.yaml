@@ -97,7 +97,8 @@ spec:
           # reads NotReady and `rollout status` does not call it finished. The worker takes no
           # traffic, so readiness only gates rollouts and the disruption budget. It follows the
           # loop, not the database: the heartbeat also beats on infrastructure errors, so during a
-          # database outage the pod stays Ready until the process exits after repeated errors.
+          # database outage the pod stays Ready while the worker retries (it exits only after five
+          # minutes of nothing but errors).
           startupProbe:
             httpGet: {path: /livez, port: metrics}
             periodSeconds: 3

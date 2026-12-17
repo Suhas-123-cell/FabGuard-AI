@@ -21,9 +21,11 @@
 #      that /readyz turns 503 while /livez stays 200, that the dashboard's database panels go red,
 #      that FabGuardDatabaseUnreachableFromApi goes pending, then firing, then reaches Alertmanager
 #      and the webhook receiver before any worker-down notification, that a worker-down alert
-#      handed to Alertmanager while the cause is firing is marked inhibited and not delivered, and
-#      finally that restarting PostgreSQL restores readiness and resolves the alert. The alert's
-#      `for:` window is 1 minute, so this adds about 3 minutes;
+#      handed to Alertmanager while the cause is firing is marked inhibited and not delivered,
+#      that restarting PostgreSQL restores readiness and resolves the alert, and finally that the
+#      worker is still the same process (it retried through the outage and did not exit) and
+#      investigates a new revision. The alert's `for:` window is 1 minute, so this adds about
+#      3 minutes;
 #   8. always dumps container logs on failure and always tears the project down (volumes included).
 #
 # What is NOT covered, and why: there is no trained model or UORED dataset in CI or in a fresh
@@ -555,8 +557,9 @@ sink_received_instance() {
 
 # While the cause alert is firing, hand Alertmanager the symptom a database outage produces (the
 # worker target down) and check that the inhibit rule holds it back. The real FabGuardWorkerDown
-# may or may not have fired by now, depending on how fast the worker's crash loop was scraped, so
-# the symptom is posted directly; the inhibit rule and the firing cause are the real ones.
+# does not fire in this phase: the worker retries in its own process for five minutes before it
+# exits, and this outage is shorter. So the symptom is posted directly; the inhibit rule and the
+# firing cause are the real ones.
 check_symptom_is_inhibited() {
   local cause="$1" instance="smoke-synthetic-worker" body
   body="$(jq -n --arg instance "$instance" '[{labels: {alertname: "FabGuardWorkerDown",
@@ -767,9 +770,11 @@ api_readyz_is_503() {
 # brings it back. Opt-in (SMOKE_CHAOS=1) because the alert's `for:` window makes it slow.
 check_chaos() {
   log "fault injection: PostgreSQL stopped (waits up to ${CHAOS_TIMEOUT}s per step)"
-  local alert=FabGuardDatabaseUnreachableFromApi saved_timeout=$TIMEOUT
+  local alert=FabGuardDatabaseUnreachableFromApi saved_timeout=$TIMEOUT worker_process stopped_at
   TIMEOUT=$CHAOS_TIMEOUT
+  worker_process="$(worker_process_identity)"
   compose stop --timeout 10 postgres >/dev/null
+  stopped_at=$SECONDS
   pass "PostgreSQL stopped"
   wait_for "API /readyz answers 503 while the database is down" api_readyz_is_503
   request GET "$API/livez"
@@ -795,8 +800,26 @@ check_chaos() {
     dashboard_panel_equals "Database reachable from the API" 1
   wait_for "$alert resolves in Prometheus" alert_state_is "$alert" inactive
   wait_for "the webhook receiver was told $alert resolved" sink_received "$alert" resolved
-  wait_for "the worker is alive again" worker_livez_is_alive
+  wait_for "the worker's poll loop is alive" worker_livez_is_alive
+  [[ "$(worker_process_identity)" = "$worker_process" ]] \
+    || die "the worker was restarted during a $((SECONDS - stopped_at)) s database outage (was: $worker_process, now: $(worker_process_identity))"
+  pass "the worker rode out the outage in the same process (no exit, no restart)"
+  request POST "$API/v1/incidents/$INCIDENT_ID/investigations" \
+    -H "$(auth "$FABGUARD_ANALYST_TOKEN")" -H "Idempotency-Key: smoke-after-outage"
+  expect_status 202 "POST /investigations after the outage queues revision 2"
+  wait_for "that worker investigated revision 2 after the database came back" report_count_is 2
   TIMEOUT=$saved_timeout
+}
+
+# The worker container's id, start time and restart count: any exit or restart changes one of them.
+worker_process_identity() {
+  docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$(compose ps -q worker)"
+}
+
+report_count_is() {
+  curl -fsS --max-time 10 -o "$SMOKE_DIR/body" -H "$(auth "$FABGUARD_REVIEWER_TOKEN")" \
+    "$API/v1/incidents/$INCIDENT_ID" \
+    && jq -e --argjson count "$1" '(.reports | length) == $count' "$SMOKE_DIR/body"
 }
 
 worker_livez_is_alive() {

@@ -54,9 +54,15 @@ INFRASTRUCTURE_DELAY_SECONDS = 15.0
 # A rejected API key or model name stays broken until an operator acts; do not hammer the provider.
 CONFIGURATION_DELAY_SECONDS = 300.0
 MAX_BACKOFF_SECONDS = 60.0
-# Consecutive infrastructure failures after which the process exits non-zero, so the
-# container supervisor restarts it with fresh connections instead of it idling forever.
-MAX_CONSECUTIVE_INFRASTRUCTURE_ERRORS = 5
+# How long the loop keeps retrying in this process while every poll fails on infrastructure
+# (database or provider unreachable). Both connection pools replace dead connections, so a
+# restart, a failover or a short outage needs no new process, and the worker is claiming again
+# within INFRASTRUCTURE_RETRY_CAP_SECONDS of the database coming back. Past this long the
+# process exits non-zero and its supervisor starts a fresh one, in case the fault is in this
+# process. An exit on every short outage would hand the recovery time to the supervisor's
+# restart back-off (up to 5 minutes under the kubelet).
+MAX_INFRASTRUCTURE_OUTAGE_SECONDS = 300.0
+INFRASTRUCTURE_RETRY_CAP_SECONDS = 10.0
 # Infrastructure failures do not spend an attempt, so something else must end a delivery that
 # can never succeed (a payload the provider rejects every time). After this many releases it is
 # dead-lettered and its revision fails: about 12 minutes of outage at the 15 s delay, but 4 hours
@@ -605,31 +611,49 @@ def run_loop(
     poll_seconds: float,
     once: bool,
     emit: Callable[[WorkerResult], None],
-    max_infrastructure_errors: int = MAX_CONSECUTIVE_INFRASTRUCTURE_ERRORS,
+    max_outage_seconds: float = MAX_INFRASTRUCTURE_OUTAGE_SECONDS,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int:
     """Claim deliveries until ``once`` completes or shutdown is requested; return exit code.
 
     After a shutdown request no new delivery is claimed. Every pause is interruptible, so
     SIGTERM never waits out a poll interval. Anything other than a completed delivery pauses
     briefly (with jitter) so a failing or contended delivery cannot turn the loop into a
-    busy spin. Repeated infrastructure errors back off exponentially and, past
-    ``max_infrastructure_errors`` in a row, end the process with exit code 1 so the
-    supervisor restarts it with fresh connections.
+    busy spin. While polls fail on infrastructure the loop stays in this process and retries
+    with a pause that doubles up to ``INFRASTRUCTURE_RETRY_CAP_SECONDS``. Only when nothing
+    but infrastructure errors has happened for ``max_outage_seconds`` does the process end
+    with exit code 1, so the supervisor starts a fresh one.
     """
 
     consecutive_infrastructure_errors = 0
+    outage_started = 0.0
     while not shutdown.requested:
         result = worker.run_once()
         emit(result)
         if result.outcome == "infrastructure_error":
+            if consecutive_infrastructure_errors == 0:
+                outage_started = monotonic()
+                logger.warning("infrastructure unreachable; retrying in this process")
             consecutive_infrastructure_errors += 1
-            if once or consecutive_infrastructure_errors >= max_infrastructure_errors:
+            outage_seconds = monotonic() - outage_started
+            if once or outage_seconds >= max_outage_seconds:
                 logger.error(
                     "exiting after infrastructure errors",
-                    extra={"consecutive_errors": consecutive_infrastructure_errors},
+                    extra={
+                        "consecutive_errors": consecutive_infrastructure_errors,
+                        "outage_s": round(outage_seconds, 1),
+                    },
                 )
                 return 1
         else:
+            if consecutive_infrastructure_errors:
+                logger.info(
+                    "infrastructure reachable again",
+                    extra={
+                        "consecutive_errors": consecutive_infrastructure_errors,
+                        "outage_s": round(monotonic() - outage_started, 1),
+                    },
+                )
             consecutive_infrastructure_errors = 0
         if once:
             return 0
@@ -637,7 +661,10 @@ def run_loop(
             continue
         pause = max(0.1, poll_seconds)
         if consecutive_infrastructure_errors:
-            pause = min(MAX_BACKOFF_SECONDS, pause * 2**consecutive_infrastructure_errors)
+            pause = min(
+                max(pause, INFRASTRUCTURE_RETRY_CAP_SECONDS),
+                pause * 2 ** min(consecutive_infrastructure_errors, 10),
+            )
         shutdown.wait(pause * (1 + 0.25 * random.random()))  # jitter, not security
     return 0
 

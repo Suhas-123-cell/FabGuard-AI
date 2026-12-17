@@ -654,42 +654,93 @@ def test_loop_pauses_after_every_outcome_except_completed(outcome):
     assert len(shutdown.waits) == 1 and shutdown.waits[0] >= 1.0
 
 
-def test_loop_exits_nonzero_after_repeated_infrastructure_errors():
-    shutdown = RecordingShutdown()
-    worker = ScriptedWorker(["infrastructure_error"] * 9, shutdown)
-    code = run_loop(
-        worker,
-        shutdown,
-        poll_seconds=0.1,
-        once=False,
-        emit=lambda _: None,
-        max_infrastructure_errors=3,
-    )
-    assert code == 1
-    assert len(worker.outcomes) == 6  # stopped after three, did not keep going
+class Clock:
+    """A clock that moves only when the loop pauses, by the length of the pause."""
+
+    def __init__(self, shutdown):
+        self.now = 0.0
+
+        def waiting(seconds):
+            shutdown.waits.append(seconds)
+            self.now += seconds
+            return shutdown.requested
+
+        shutdown.wait = waiting
+
+    def __call__(self):
+        return self.now
 
 
-def test_loop_recovers_when_infrastructure_comes_back():
+def test_loop_keeps_retrying_through_an_outage_shorter_than_the_limit():
+    """A database restart or failover must not cost a process restart."""
     shutdown = RecordingShutdown()
-    worker = ScriptedWorker(
-        [
-            "infrastructure_error",
-            "infrastructure_error",
-            "completed",
-            "infrastructure_error",
-            "idle",
-        ],
-        shutdown,
-    )
+    worker = ScriptedWorker(["infrastructure_error"] * 20 + ["completed", "idle"], shutdown)
+    clock = Clock(shutdown)
+
     code = run_loop(
         worker,
         shutdown,
         poll_seconds=1.0,
         once=False,
         emit=lambda _: None,
-        max_infrastructure_errors=3,
+        max_outage_seconds=300.0,
+        monotonic=clock,
     )
-    assert code == 0
+
+    assert code == 0 and worker.outcomes == []
+    outage_waits = shutdown.waits[:20]
+    assert outage_waits[0] < outage_waits[1] < outage_waits[2]  # backs off
+    assert max(outage_waits) <= 10.0 * 1.25  # but stays close enough to notice the recovery
+    assert clock.now < 300.0
+
+
+def test_loop_exits_nonzero_when_the_outage_outlasts_the_limit():
+    shutdown = RecordingShutdown()
+    worker = ScriptedWorker(["infrastructure_error"] * 100, shutdown)
+    clock = Clock(shutdown)
+
+    code = run_loop(
+        worker,
+        shutdown,
+        poll_seconds=1.0,
+        once=False,
+        emit=lambda _: None,
+        max_outage_seconds=60.0,
+        monotonic=clock,
+    )
+
+    assert code == 1
+    assert 60.0 <= clock.now < 60.0 + 10.0 * 1.25
+    assert worker.outcomes  # stopped at the limit, did not keep going
+
+
+def test_the_outage_limit_restarts_after_a_good_poll():
+    """Two outages with work between them are not one long outage."""
+    shutdown = RecordingShutdown()
+    outage = ["infrastructure_error"] * 6
+    worker = ScriptedWorker([*outage, "completed", *outage, "idle"], shutdown)
+    clock = Clock(shutdown)
+
+    code = run_loop(
+        worker,
+        shutdown,
+        poll_seconds=1.0,
+        once=False,
+        emit=lambda _: None,
+        max_outage_seconds=60.0,
+        monotonic=clock,
+    )
+
+    assert code == 0 and clock.now > 60.0
+
+
+def test_once_exits_nonzero_on_the_first_infrastructure_error():
+    shutdown = RecordingShutdown()
+    worker = ScriptedWorker(["infrastructure_error", "idle"], shutdown)
+
+    code = run_loop(worker, shutdown, poll_seconds=1.0, once=True, emit=lambda _: None)
+
+    assert code == 1 and worker.outcomes == ["idle"]
 
 
 def test_claim_failure_is_an_infrastructure_error_not_a_crash(tmp_path):

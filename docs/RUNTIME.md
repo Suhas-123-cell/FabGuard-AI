@@ -41,7 +41,11 @@ Rules that hold across the table:
 - **The lease is renewed at every graph-node boundary**, so it has to outlast one node, not the run.
 - **A database error while recording an outcome** counts as an infrastructure error: the lease
   expires and the delivery is reclaimed.
-- **After five infrastructure errors in a row the worker exits 1**, so its supervisor restarts it.
+- **An outage does not end the worker.** While its polls fail on infrastructure (database or
+  provider unreachable) the worker stays in its process and retries, with a pause that doubles up
+  to 10 s, so it claims work again within about 12 s of the database coming back. Only after five
+  minutes of nothing but infrastructure errors does it exit 1, so that its supervisor starts a
+  fresh process.
 - **The worker counts a dead delivery as `dead`**, which `FabGuardInvestigationsFailing` watches.
 
 The delays (5 s doubling to 60 s, 5 s contended, 15 s infrastructure, 300 s configuration) and the
@@ -52,12 +56,12 @@ bytes with a checksum. An event whose artifact does not match its envelope (mode
 version, prediction values) is therefore accepted with a 201 and fails in the worker after three
 attempts. `failure_reason` is how the producer finds out.
 
-**On Kubernetes** the worker's exit is a container crash, so the kubelet restarts it with its own
-back-off (10 s, doubling to 5 minutes). After a database outage of a minute or two the worker can
-stay in `CrashLoopBackOff` for minutes after the database is back. That was seen once on kind, and
-the worker recovered at once after
-`kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`. The pod also reads Ready
-until the worker exits, because `/livez` tracks only the poll loop.
+**On Kubernetes** an exit is a container crash, and the kubelet restarts the container with its own
+back-off (10 s, doubling to 5 minutes). An outage shorter than five minutes never gets that far.
+After a longer one the worker can sit in `CrashLoopBackOff` for minutes after the database is back;
+`kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker` brings it back at once. The
+pod reads Ready throughout, because `/livez` tracks the poll loop and a loop that retries is still
+moving.
 
 ## Shutdown
 
@@ -73,15 +77,15 @@ until the worker exits, because `/livez` tracks only the poll loop.
 - A graph node makes at most one LLM call, and a call that fails after SIGTERM is not retried. The
   worst case stop time is the grace period plus one `FABGUARD_LLM_TIMEOUT_SECONDS`: 20 + 25 = 45 s
   with the shipped settings.
-- The worker's stop timeout is 60 s in Compose, Kubernetes and ECS. Keep it above that sum if
-  either setting is raised.
-- The API and the UI hold no work that outlives a request and use shorter budgets.
-
 - `FABGUARD_LLM_TIMEOUT_SECONDS` bounds the whole provider call, not each socket read. The call
   runs on a helper thread; at the deadline the caller gets a transient error and the call's
   sockets are shut down, which ends the helper. The tests run this against a local server that
   sends headers or a body one byte at a time. Name lookup and the TLS handshake are inside the
   same deadline for the caller, but a helper stuck in one of them ends only when that step does.
+- The worker's stop timeout is 60 s in Compose, Kubernetes and ECS. Keep it above that sum if
+  either setting is raised.
+- The API and the UI hold no work that outlives a request and use shorter budgets.
+
 ## Requests
 
 | Situation | Answer |

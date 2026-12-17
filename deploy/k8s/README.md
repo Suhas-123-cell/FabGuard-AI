@@ -227,11 +227,13 @@ stay backward compatible with the previous release (none of the six current ones
 anything; this is a convention, nothing enforces it). Nothing rolls the schema back:
 `kubectl rollout undo` reverts a Deployment, not the database.
 
-**After a database outage.** After five consecutive infrastructure errors the worker exits 1, and the
-kubelet restarts it with crash back-off (10 s doubling to 5 minutes). After a database outage the
-worker can stay in `CrashLoopBackOff` for minutes after PostgreSQL is back; recover at once with
-`kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`. The pod reads Ready until it
-exits, because the probes only track the poll loop, and a loop that keeps failing is still moving.
+**After a database outage.** The worker retries in its own process while the database is away, and
+claims work again within about 12 s of its return. Only after five minutes of nothing but
+infrastructure errors does it exit 1, and then the kubelet restarts it with crash back-off (10 s
+doubling to 5 minutes): after an outage that long it can stay in `CrashLoopBackOff` for minutes
+after PostgreSQL is back, and `kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`
+brings it back at once. The pod reads Ready throughout, because the probes only track the poll
+loop, and a loop that keeps retrying is still moving.
 
 ## Monitoring example
 

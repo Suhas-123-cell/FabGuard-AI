@@ -536,10 +536,10 @@ symptoms while a cause is firing:
 | `FabGuardDatabaseUnreachableFromApi` or `FabGuardReadinessFailing` | `FabGuardWorkerDown`, `FabGuardInfrastructureErrors`, `FabGuardRestartLoop`, `FabGuardWorkerStalled`, `FabGuardHighServerErrorRate`, `FabGuardDeliveriesNotDraining` |
 | `FabGuardDatabaseUnreachableFromApi` | `FabGuardReadinessFailing` |
 
-An inhibit rule can only hold back an alert that fires after its source. The worker exits after five
-database errors, so its target is down within seconds of the database, and `FabGuardWorkerDown`
-waits 2 minutes. `FabGuardDatabaseUnreachableFromApi` therefore waits 1 minute, which makes the
-cause the first notification. Inhibited alerts stay visible in Prometheus and in the Alertmanager
+An inhibit rule can only hold back an alert that fires after its source.
+`FabGuardDatabaseUnreachableFromApi` waits 1 minute. The worker retries for five minutes before it
+exits and `FabGuardWorkerDown` waits 2 more, so in a database outage the cause is firing well
+before the symptom can. Inhibited alerts stay visible in Prometheus and in the Alertmanager
 UI, and they are sent as usual when the cause is something else (a worker that dies by itself still
 raises `FabGuardWorkerDown`).
 
@@ -547,14 +547,14 @@ The smoke test's outage phase checks both halves on a real outage. When the data
 delivered, no `FabGuardWorkerDown` notification may have reached the receiver. Then a worker-down
 alert is handed to Alertmanager while the database alert is firing: Alertmanager must report it as
 suppressed, naming the alert that inhibits it, and it must not be delivered in the next 20 seconds.
-That second alert is posted by the test, because the outage is ended before the real one's 2 minutes
-are up; the inhibition it exercises is the shipped rule. The other five symptom alerts are in the
+That second alert is posted by the test, because the real one cannot fire in an outage this short
+(the worker stays up); the inhibition it exercises is the shipped rule. The other five symptom alerts are in the
 same rule and were not observed being withheld.
 
 `FabGuardRestartLoop` counts changes of the process start time, which needs the process to be
-scraped after each restart. A worker that dies within seconds of starting never is (in one outage
-it restarted 12 times and the rule saw 2), so the rule also fires when the target goes down and
-comes back three times. Both counts are a floor, not the number of restarts.
+scraped after each restart. A process that dies within seconds of starting never is, so the rule
+also fires when the target goes down and comes back three times. Both counts are a floor, not the
+number of restarts.
 
 Alertmanager runs, and the smoke test checks that Prometheus has discovered it and that a
 synthetic alert handed to Alertmanager reaches the `alert-sink` webhook. The receiver is that local
@@ -621,9 +621,10 @@ worker to a new `slim` tag and the UI to a new `runtime` tag, the `IMAGE`-only f
 HPA or SIGTERM checks. The production overlay is **unrun**: it has never been applied, EFS, ingress-nginx, cert-manager and
 the External Secrets flow are untested, and every `REPLACE` marker is a placeholder.
 
-A database outage looks different here than under Compose: the worker exits 1 after five
-consecutive infrastructure errors, and the kubelet's crash back-off (up to 5 minutes) then delays
-its return after the database is back (see [Retries](RUNTIME.md#retries-and-dead-lettering)).
+A long database outage looks different here than under Compose: after five minutes of
+infrastructure errors the worker exits 1, and the kubelet's crash back-off (up to 5 minutes) then
+delays its return after the database is back (see [Retries](RUNTIME.md#retries-and-dead-lettering)).
+A shorter outage does not restart it.
 
 Limits: kind has one node, so more than one worker or API replica across nodes, ReadWriteOnce
 sharing and topology spread were not exercised. The artifacts PVC is ReadWriteOnce locally and
@@ -868,7 +869,7 @@ response finds its lines.
 | Alert (severity) | What it means | First three things to do |
 |---|---|---|
 | `FabGuardApiDown` (critical) | The API target has not answered scrapes for 2 minutes. `/livez` does not touch the database, so this is the process, not the database. | 1. `docker compose ps api` and the exit code. 2. `docker compose logs api` for a traceback or an OOM kill. 3. Restart it; if it crash-loops, check that `init` completed and the database is up. |
-| `FabGuardWorkerDown` (critical) | The worker target is gone for 2 minutes. No investigations run and deliveries pile up. Not sent while a database alert is firing: the worker exits after five database errors, so in a database outage it is a symptom. | 1. Rule out the database first (`/readyz`, `docker compose ps postgres`). 2. `docker compose ps worker`. 3. Logs: the last "worker result" line, and whether it exited 1 after repeated infrastructure errors; then restart it. A killed worker loses nothing; its lease expires and the delivery is reclaimed. |
+| `FabGuardWorkerDown` (critical) | The worker target is gone for 2 minutes. No investigations run and deliveries pile up. Not sent while a database alert is firing: the worker exits after five minutes of database errors, so in a long database outage it is a symptom. | 1. Rule out the database first (`/readyz`, `docker compose ps postgres`). 2. `docker compose ps worker`. 3. Logs: the last "worker result" line, and whether it exited 1 after five minutes of infrastructure errors; then restart it. A killed worker loses nothing; its lease expires and the delivery is reclaimed. |
 | `FabGuardReadinessFailing` (critical) | `/readyz` or `/health` has been returning 503 (rate over the last minute above zero) continuously for 5 minutes: `event_deliveries` could not be queried within 3 seconds. It clears about a minute after the last 503, so an outage that is already over does not page. | 1. `docker compose ps postgres` and `pg_isready`. 2. Connection limits, disk and, on AWS, failover state. 3. Confirm `fabguard-init` ran (`docker compose logs init`). |
 | `FabGuardDatabaseUnreachableFromApi` (critical) | The API is up but has stopped reporting `fabguard_deliveries_pending`, which is omitted when the database does not answer in 2 seconds, for 1 minute. Fires even if nothing calls `/readyz`. It is meant to be the first page of a database outage and holds back the worker and symptom alerts. | Same three as `FabGuardReadinessFailing`; the API's own `/readyz` will show 503. |
 | `FabGuardHighServerErrorRate` (warning) | More than 5% of requests failed with 5xx for 10 minutes (and at least 0.05 requests/s, so one error on an idle API stays quiet). | 1. `sum by (route, status) (rate(fabguard_http_requests_total{status=~"5.."}[5m]))` to find the route. 2. Search the logs for that route at ERROR and use a `request_id` from a failed response. 3. A 503 mix points at the database being unreachable; a 500 mix at a code defect or at a database that answers but refuses the query (a missing grant or migration; the log line carries the driver's error class); check the latest deploy. |
@@ -881,7 +882,7 @@ response finds its lines.
 | `Watchdog` (none) | Always firing by design: the heartbeat. Alertmanager sends it to its own receiver about every minute. Its absence, not its presence, is the signal. | 1. Compose: `GET /watchdog` on the `alert-sink` shows the count and the age of the last one. 2. If it stopped, Prometheus, Alertmanager or the route between them is down: check `FabGuardMonitoringTargetDown` and `docker compose ps prometheus alertmanager`. 3. Nothing pages on its absence in this repository; a real deployment needs a dead-man's-switch service. Never silence it. |
 | `FabGuardMonitoringTargetDown` (critical) | The `prometheus` or `alertmanager` scrape target has been down for 2 minutes. A dead Alertmanager cannot deliver this alert. | 1. `docker compose ps prometheus alertmanager`, or the pods in the monitoring namespace. 2. Their logs. 3. Restart; the Watchdog stopping is what catches a dead Alertmanager. |
 | `FabGuardTargetMissing` (critical) | Prometheus has no `up` series at all for the API or the worker for 5 minutes (the `== 0` alerts cannot see a target that service discovery dropped). | 1. Prometheus > Status > Targets. 2. A renamed service, a scaled-to-zero Deployment or a broken relabel rule. 3. The scrape configuration. |
-| `FabGuardRestartLoop` (warning) | In 15 minutes the API or the worker process start time changed 3 or more times, or its target went down and came back 3 times (which is what a loop looks like when the process dies before it is scraped): a crash loop, OOM kills or failing liveness probes. Both counts are a floor. A worker that exits after five infrastructure errors looks like this. | 1. `docker compose ps` (`Restarting`) and `logs --previous`, or `kubectl -n fabguard describe pod` (Last State, Exit Code). 2. The database and the LLM provider. 3. If only the second count is rising, the process dies within seconds of starting: read its first log lines. |
+| `FabGuardRestartLoop` (warning) | In 15 minutes the API or the worker process start time changed 3 or more times, or its target went down and came back 3 times (which is what a loop looks like when the process dies before it is scraped): a crash loop, OOM kills or failing liveness probes. Both counts are a floor. A worker that exits after five minutes of infrastructure errors is restarted, so an outage longer than about 15 minutes looks like this. | 1. `docker compose ps` (`Restarting`) and `logs --previous`, or `kubectl -n fabguard describe pod` (Last State, Exit Code). 2. The database and the LLM provider. 3. If only the second count is rising, the process dies within seconds of starting: read its first log lines. |
 
 The Streamlit UI exports no metrics, so no alert watches it. These runbooks were written from the
 code and the rules. Two paths were followed through a real outage: the worker-down path (a worker

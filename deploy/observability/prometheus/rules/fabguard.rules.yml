@@ -30,10 +30,11 @@ groups:
           summary: "The FabGuard worker target is not answering scrapes"
           runbook: >-
             No worker means no investigations are run and deliveries pile up. First rule out the
-            database: the worker exits after five database errors in a row and is restarted, so
-            during a database outage it is down or in a crash loop, and the thing to fix is the
-            database (FabGuardDatabaseUnreachableFromApi fires first and Alertmanager holds this
-            alert back while it does). Otherwise check the worker container or pod and its logs. A
+            database: the worker retries through a database outage in its own process, but after
+            five minutes of nothing but database errors it exits and is restarted, so in a long
+            outage it is down or restarting, and the thing to fix is the database
+            (FabGuardDatabaseUnreachableFromApi fires first and Alertmanager holds this alert back
+            while it does). Otherwise check the worker container or pod and its logs. A
             SIGKILLed worker is safe: its lease expires and another worker reclaims the delivery. In
             a crash loop `docker compose ps worker` shows `Restarting` and FabGuardRestartLoop fires
             as well.
@@ -53,11 +54,11 @@ groups:
             alert clears about a minute after the last 503 and is never sent for an outage that is
             already over.
 
-      # `for` is deliberately shorter than FabGuardWorkerDown's 2 minutes. A database outage takes
-      # the worker down too (it exits after five database errors), and an operator must be told
-      # the cause before the symptom: Alertmanager can hold a symptom back only once the cause is
-      # already firing. One minute still ignores a restart or a short blip; a managed failover
-      # that takes longer than that will fire and then resolve by itself.
+      # `for` is deliberately shorter than FabGuardWorkerDown's 2 minutes. A long database outage
+      # takes the worker down too (it exits after five minutes of database errors), and an
+      # operator must be told the cause before the symptom: Alertmanager can hold a symptom back
+      # only once the cause is already firing. One minute still ignores a restart or a short
+      # blip; a managed failover that takes longer than that will fire and then resolve by itself.
       - alert: FabGuardDatabaseUnreachableFromApi
         expr: up{job="fabguard-api"} == 1 unless on() fabguard_deliveries_pending{job="fabguard-api"}
         for: 1m
@@ -228,7 +229,8 @@ groups:
             3 times (6 changes of `up`), which is what a loop looks like when the process dies
             before it is scraped. A crash loop, OOM kills or failing liveness probes.
             `kubectl -n fabguard describe pod` (Last State, Reason, Exit Code) or
-            `docker compose ps` (`Restarting`) and `logs --previous`. A worker that exits after five
-            infrastructure errors in a row (database or LLM provider unreachable) looks like this too.
+            `docker compose ps` (`Restarting`) and `logs --previous`. A worker exits after five
+            minutes of nothing but infrastructure errors (database or LLM provider unreachable) and
+            is restarted, so an outage longer than about 15 minutes looks like this too.
             Both counts come from scrapes 15 seconds apart, so they are a floor, not the number of
             restarts: the container runtime's own restart count is the exact figure.
