@@ -19,9 +19,10 @@
 #
 # compose.yaml runs api, worker, init and alert-sink from `slim` and the UI and monitor from `runtime`.
 # The release publishes both to GHCR (`<version>` and `<version>-slim`) after scanning and
-# smoke-testing them in those roles. Kubernetes and ECS still run `runtime` for every workload (one
-# image to build, scan and pin per deploy); moving them to `slim` means a second image in ECR, the
-# overlays and the deploy workflow.
+# smoke-testing them in those roles, and the Kubernetes manifests run them the same way (`slim` for
+# the API, the worker and the migration Job; `runtime` for the UI). ECS still runs `runtime` for
+# every task: one image to build, scan and pin per deploy, at the cost of a larger pull; moving it
+# to `slim` means a second ECR repository and a second build in the deploy workflow.
 
 # ghcr.io/astral-sh/uv:0.11.16
 FROM ghcr.io/astral-sh/uv:0.11.16@sha256:440fd6477af86a2f1b38080c539f1672cd22acb1b1a47e321dba5158ab08864d AS uv

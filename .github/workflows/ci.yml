@@ -1,10 +1,18 @@
 name: CI
 
 # Every job runs the same command a developer runs locally (see the Makefile).
+#
+# The weekly run is for what changes while the code does not: a new advisory against a locked
+# dependency (audit), a new fixable finding in the image's packages (scan), and the pinned
+# Prometheus, Alertmanager and Grafana images still working together (smoke). A scheduled workflow
+# runs on the default branch only, and GitHub disables schedules in a repository with no activity
+# for 60 days; the manual dispatch always works.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
   workflow_dispatch:
 
 concurrency:
@@ -242,7 +250,7 @@ jobs:
         run: make scan SCAN_TAR=runs/image-slim.tar
 
   smoke:
-    name: Compose smoke test (ingest, investigate, approve)
+    name: Compose smoke test (ingest, investigate, approve, database outage)
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -263,10 +271,16 @@ jobs:
       # The script creates its own runs/ and data/ directories and runs the containers as the
       # runner's uid on Linux (FABGUARD_UID/GID), so no chown or chmod is needed. It also starts
       # Prometheus and Grafana (SMOKE_OBSERVABILITY defaults to 1) and checks all four scrape targets.
+      # SMOKE_CHAOS=1 adds the fault injection: PostgreSQL is stopped, /readyz must answer 503 while
+      # /livez stays 200, FabGuardDatabaseUnreachableFromApi must fire and be the first notification,
+      # a worker-down alert must be inhibited, and everything must recover when PostgreSQL returns.
+      # The alert waits 1 minute, so the phase costs about 3 minutes; it used to wait 3 and ran in
+      # a separate weekly workflow.
       - name: scripts/smoke_test.sh
         env:
           FABGUARD_IMAGE: ${{ env.IMAGE }}:${{ env.CI_TAG }}
           FABGUARD_SLIM_IMAGE: ${{ env.IMAGE }}:${{ env.CI_TAG }}-slim
           SMOKE_BUILD: "0"
           SMOKE_OBSERVABILITY: "1"
+          SMOKE_CHAOS: "1"
         run: scripts/smoke_test.sh
