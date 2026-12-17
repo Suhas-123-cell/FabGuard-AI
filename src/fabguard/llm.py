@@ -464,7 +464,7 @@ def _read_within_deadline(response: Any, deadline: float, monotonic: Callable[[]
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     """urllib replays the Authorization header on a redirect, even to another host."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # the 3xx then surfaces as an HTTPError and is reported, not followed
 
 

@@ -63,9 +63,10 @@ setup: ## Install the locked dev environment (Python 3.12) with uv
 
 lint: lint-py lint-shell lint-workflows lint-docker lint-pins ## Everything the CI lint job runs
 
-lint-py: ## ruff check and ruff format --check
+lint-py: ## ruff check, ruff format --check, and mypy on the runtime modules
 	uv run ruff check $(PY_PATHS)
 	uv run ruff format --check $(PY_PATHS)
+	uv run mypy
 
 docker-mount-check: # not listed by `make help`: a prerequisite of the targets that bind-mount the checkout
 	@[ -n "$$CI" ] || docker run --rm -v "$(CURDIR):/mnt:ro" --entrypoint test $(PGVECTOR_IMAGE) -f /mnt/Makefile || { \

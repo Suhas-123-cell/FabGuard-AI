@@ -408,7 +408,7 @@ class RuntimeGraphRunner:
     def __init__(
         self,
         database: Database,
-        graph: object,
+        graph: Any,
         *,
         graph_version: str | None = None,
         prompt_version: str | None = None,

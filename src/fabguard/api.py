@@ -460,12 +460,13 @@ def create_runtime_app() -> FastAPI:
             settings.llm_api_key,
         ],
     )
-    tokens = {
+    configured = {
         "producer": settings.producer_token,
         "analyst": settings.analyst_token,
         "reviewer": settings.reviewer_token,
     }
-    if any(not token or len(token) < 16 for token in tokens.values()):
+    tokens = {role: token for role, token in configured.items() if token and len(token) >= 16}
+    if len(tokens) != len(configured):
         raise RuntimeError("distinct producer, analyst, and reviewer tokens are required")
     if len(set(tokens.values())) != 3:
         raise RuntimeError("runtime role tokens must be distinct")

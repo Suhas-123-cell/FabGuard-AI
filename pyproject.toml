@@ -38,6 +38,7 @@ dev = [
     "pytest-cov>=6,<8",
     "pytest-timeout>=2.3,<3",
     "ruff>=0.9,<1",
+    "mypy>=1.14,<2",
 ]
 
 [project.scripts]
@@ -86,6 +87,35 @@ extend-exclude = ["notebooks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
+
+# The type checker covers the modules a deployment runs: the API, the worker, storage, the
+# investigation graph, the provider client and the monitor. The data-preparation and training
+# commands (audit, train, evaluate, replay and the per-rig loaders) are numpy and pandas code
+# whose annotations were never checked; they are left out here, not silenced line by line.
+[tool.mypy]
+python_version = "3.12"
+files = [
+    "src/fabguard/__init__.py",
+    "src/fabguard/alerting.py",
+    "src/fabguard/api.py",
+    "src/fabguard/calibration.py",
+    "src/fabguard/config.py",
+    "src/fabguard/embeddings.py",
+    "src/fabguard/graph.py",
+    "src/fabguard/initialize.py",
+    "src/fabguard/llm.py",
+    "src/fabguard/monitor.py",
+    "src/fabguard/observability.py",
+    "src/fabguard/resilience.py",
+    "src/fabguard/retrieval.py",
+    "src/fabguard/storage.py",
+    "src/fabguard/worker.py",
+]
+# Imports of the unchecked modules are followed for their types but not reported on.
+follow_imports = "silent"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
 
 [tool.coverage.run]
 source = ["fabguard"]

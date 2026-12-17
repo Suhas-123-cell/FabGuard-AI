@@ -781,9 +781,9 @@ def _node_span(name: str) -> AbstractContextManager[object]:
 def build_langgraph(
     investigation: InvestigationGraph,
     *,
-    checkpointer: object | None = None,
+    checkpointer: Any = None,
     interrupt_after: Sequence[str] | None = None,
-) -> object:
+) -> Any:
     """Compile the nodes behind an optional LangGraph checkpointer.
 
     Each retrieval and provider call has its own node, so synchronous checkpoint
@@ -999,6 +999,7 @@ def build_langgraph(
         decision = PlannerDecision.model_validate(decision_data) if decision_data else None
         report = enforce_ticket_policy(ReportDraft.model_validate(state["report"]), evidence)
         verification = verify_report(report, evidence=evidence, passages=(*initial, *refined))
+        status: Literal["ready_for_review", "insufficient_evidence"]
         if verification.passed:
             terminal_report = report
             status = "insufficient_evidence" if report.abstained else "ready_for_review"
@@ -1115,7 +1116,7 @@ def with_connect_timeout(connection_string: str, seconds: int = 5) -> str:
     return f"{connection_string}{separator}connect_timeout={seconds}"
 
 
-def postgres_saver_factory(connection_string: str) -> object:
+def postgres_saver_factory(connection_string: str) -> AbstractContextManager[Any]:
     """Return the official PostgresSaver context manager without opening it."""
 
     if not connection_string.startswith(("postgresql://", "postgresql+psycopg://")):
@@ -1149,7 +1150,9 @@ def pooled_postgres_saver(connection_string: str, *, max_size: int = 2) -> Itera
         from psycopg_pool import ConnectionPool
     except ImportError as exc:  # pragma: no cover - depends on optional runtime
         raise RuntimeError("langgraph-checkpoint-postgres is not installed") from exc
-    pool = ConnectionPool(
+    # ``row_factory`` below makes these dict-row connections, which is what PostgresSaver needs;
+    # the pool's type cannot see a factory passed through ``kwargs``.
+    pool: ConnectionPool[Any] = ConnectionPool(
         connection_string.replace("postgresql+psycopg://", "postgresql://", 1),
         min_size=1,
         max_size=max_size,

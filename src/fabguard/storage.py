@@ -220,6 +220,11 @@ def _row(row: Any | None) -> dict[str, Any] | None:
     return None if row is None else dict(row._mapping)
 
 
+def _record(row: Any) -> dict[str, Any]:
+    """A row that is known to exist, such as one yielded by iterating a result."""
+    return dict(row._mapping)
+
+
 def _uuid(value: str) -> str:
     try:
         return str(uuid.UUID(value))
@@ -521,7 +526,7 @@ class Database:
             }
             incident["investigations"] = [
                 {
-                    **_row(r),
+                    **_record(r),
                     "failure_reason": reasons.get(r.revision) if r.status == "failed" else None,
                 }
                 for r in conn.execute(
@@ -574,7 +579,7 @@ class Database:
             query = query.where(incidents.c.state == state)
         query = query.order_by(incidents.c.created_at.desc(), incidents.c.id).limit(limit)
         with self.engine.connect() as conn:
-            return [_row(row) for row in conn.execute(query.offset(offset))]
+            return [_record(row) for row in conn.execute(query.offset(offset))]
 
     def request_investigation(
         self, incident_id: str, *, request_key: str

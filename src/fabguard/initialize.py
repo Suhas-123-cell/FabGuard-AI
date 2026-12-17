@@ -105,7 +105,9 @@ def initialize_runtime(
     with psycopg.connect(database_url, autocommit=True, connect_timeout=5) as connection:
         _acquire_init_lock(connection)
         connection.execute(LEDGER_DDL)
-        recorded = dict(connection.execute("SELECT filename, sha256 FROM schema_migrations"))
+        recorded: dict[str, str] = dict(
+            connection.execute("SELECT filename, sha256 FROM schema_migrations").fetchall()
+        )
         contents = {script: script.read_bytes() for script in scripts}
         # Check every file before running any, so a drifted file never leaves a half-applied set.
         for script, content in contents.items():

@@ -359,7 +359,8 @@ def main() -> None:
     if args.submit:
         if args.modality != "vibration":
             parser.error("--submit needs --modality vibration; investigations read vibration")
-        if not settings.producer_token:
+        producer_token = settings.producer_token
+        if not producer_token:
             parser.error("FABGUARD_PRODUCER_TOKEN is required with --submit")
         from fabguard.replay import register_and_submit
 
@@ -368,7 +369,7 @@ def main() -> None:
                 artifact,
                 database_url=settings.database_url,
                 api_url=settings.api_url,
-                api_token=settings.producer_token,
+                api_token=producer_token,
                 artifact_root=settings.artifact_root,
                 graph_version=settings.graph_version,
                 prompt_version=settings.prompt_version,

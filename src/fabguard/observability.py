@@ -282,7 +282,7 @@ def _registry(database: Database | None) -> CollectorRegistry:
     registry = CollectorRegistry()
     ProcessCollector(registry=registry)
     if database is not None:
-        registry.register(_PendingDeliveries(database))  # type: ignore[arg-type]
+        registry.register(_PendingDeliveries(database))
     return registry
 
 
