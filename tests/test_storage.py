@@ -332,6 +332,64 @@ def test_dead_lettering_in_fail_event_fails_the_revision_and_incident_atomically
     assert created is True and revision["revision"] == 2
 
 
+def save_ready_report(db: Database, incident_id: str) -> None:
+    db.save_report(
+        incident_id,
+        revision=1,
+        status="ready",
+        content={"summary": "outer race wear"},
+        ticket_draft={"title": "Inspect bearing"},
+    )
+
+
+def test_expired_lease_at_the_attempt_limit_keeps_a_report_that_was_already_saved(db: Database):
+    """Killed between save_report and finish_event: the work is done, so nothing may fail."""
+    incident, _ = ingest(db, artifact(db))
+    event = None
+    for _ in range(3):
+        event = db.claim_event("worker-a", max_attempts=3)
+        assert event is not None
+        db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+        expire_lease(db, event.id)
+    # The third attempt saved its report, then the worker died before finish_event.
+    save_ready_report(db, incident["id"])
+    expire_lease(db, event.id)
+
+    assert db.claim_event("worker-b", max_attempts=3) is None
+
+    with db.engine.connect() as conn:
+        row = conn.execute(select(event_deliveries)).mappings().one()
+    assert row["status"] == "completed" and row["lease_owner"] is None
+    assert db.get_investigation_revision(incident["id"], 1)["status"] == "completed"
+    current = db.get_incident(incident["id"])
+    assert current["state"] == "review" and len(current["reports"]) == 1
+    assert [i["id"] for i in db.list_incidents(state="review")] == [incident["id"]]
+
+
+def test_failing_or_releasing_a_delivery_never_fails_a_completed_revision(db: Database):
+    """finish_event can fail after the report is saved; the dead-letter paths must not undo it."""
+    first, _ = ingest(db, artifact(db))
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None
+    save_ready_report(db, first["id"])
+    assert db.fail_event(event.id, "worker-a", "boom", max_attempts=1) == "completed"
+    assert db.get_incident(first["id"])["state"] == "review"
+
+    second, _ = ingest(db, first["evidence_artifact_id"], "event:00000002")
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None and event.incident_id == second["id"]
+    save_ready_report(db, second["id"])
+    outcome = db.release_event_for_infrastructure(
+        event.id, "worker-a", "database went away", max_releases=1
+    )
+    assert outcome == "completed"
+    assert db.get_incident(second["id"])["state"] == "review"
+
+    with db.engine.connect() as conn:
+        statuses = {row["status"] for row in conn.execute(select(event_deliveries)).mappings()}
+    assert statuses == {"completed"}
+
+
 def test_renewing_a_lease_extends_it_only_for_its_owner(db: Database):
     ingest(db, artifact(db))
     event = db.claim_event("worker-a", lease_seconds=10)

@@ -286,6 +286,40 @@ def test_dead_lettered_delivery_leaves_no_running_revision_on_postgres(postgres_
     assert created is True and revision["revision"] == 2
 
 
+def test_expired_lease_at_the_attempt_limit_keeps_a_saved_report_on_postgres(postgres_runtime):
+    """Killed between save_report and finish_event with no attempts left: nothing may fail."""
+    _, db = postgres_runtime
+    incident, _ = ingest(db, register(db), "event:00000001")
+    event = db.claim_event("worker-a", max_attempts=1)
+    assert event is not None
+    db.mark_investigation_running(db.get_investigation_revision(incident["id"], 1)["id"])
+    db.save_report(
+        incident["id"],
+        revision=1,
+        status="ready",
+        content={"summary": "outer race wear"},
+        ticket_draft={"title": "Inspect bearing"},
+    )
+    with db.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE event_deliveries SET lease_expires_at = now() - interval '5 seconds' "
+                "WHERE id = :id"
+            ),
+            {"id": event.id},
+        )
+
+    assert db.claim_event("worker-b", max_attempts=1) is None
+
+    with db.engine.connect() as conn:
+        status = conn.execute(
+            text("SELECT status FROM event_deliveries WHERE id = :id"), {"id": event.id}
+        ).scalar_one()
+    assert status == "completed"
+    assert db.get_investigation_revision(incident["id"], 1)["status"] == "completed"
+    assert db.get_incident(incident["id"])["state"] == "review"
+
+
 def test_incident_lock_is_exclusive_across_connections(postgres_runtime):
     """Two workers on one incident: the second must be told so, not run beside the first."""
     _, db = postgres_runtime

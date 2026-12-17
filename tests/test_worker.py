@@ -11,7 +11,7 @@ import psycopg
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from fabguard.graph import InvestigationGraph, build_langgraph
 from fabguard.llm import (
@@ -287,6 +287,60 @@ def test_lost_ownership_stops_before_publishing_report(runtime_case):
     result = InvestigationWorker(db, RuntimeGraphRunner(db, graph)).run_once()
     assert result.outcome == "lease_lost"
     assert db.get_incident(incident["id"])["reports"] == []
+
+
+def test_shutdown_during_a_provider_call_keeps_that_call(runtime_case):
+    """Grace running out mid-call must stop before the next node, not discard the finished one."""
+    db, incident, passage = runtime_case
+    shutdown = ShutdownSignal(grace_seconds=0)
+
+    class StoppingLLM(LocalTemplateLLM):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            shutdown.request()  # SIGTERM lands while the provider call is in flight
+            return result
+
+    llm = StoppingLLM()
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), llm, adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    stopped = InvestigationWorker(db, RuntimeGraphRunner(db, graph), shutdown=shutdown).run_once()
+    assert stopped.outcome == "released"
+    assert db.get_incident(incident["id"])["reports"] == []
+
+    resumed = InvestigationWorker(db, RuntimeGraphRunner(db, graph)).run_once()
+    assert resumed.outcome == "completed"
+    assert llm.usage.logical_calls == 1
+    report = db.get_incident(incident["id"])["reports"][0]
+    assert report["content"]["llm_call_count"] == 1
+
+
+def test_a_delivery_out_of_attempts_is_completed_when_its_report_was_already_saved(
+    tmp_path, monkeypatch
+):
+    """The database drops between save_report and finish_event on the last allowed release."""
+    db, incident_id = setup_db(tmp_path)
+
+    def runner(incident, investigation, *, ensure_owned):
+        db.save_report(
+            incident["id"],
+            revision=investigation["revision"],
+            status="ready",
+            content={},
+            ticket_draft={"title": "Inspect"},
+        )
+
+    def database_gone(*args, **kwargs):
+        raise OperationalError("UPDATE", {}, Exception("server closed the connection"))
+
+    monkeypatch.setattr(db, "finish_event", database_gone)
+    result = InvestigationWorker(db, runner, max_infrastructure_releases=1).run_once()
+
+    assert result.outcome == "completed"
+    assert delivery(db)["status"] == "completed"
+    assert db.get_incident(incident_id)["state"] == "review"
+    assert db.get_investigation_revision(incident_id, 1)["status"] == "completed"
 
 
 def test_terminal_retry_budget_marks_incident_failed(tmp_path):
@@ -610,6 +664,41 @@ def test_rejected_provider_credentials_are_released_with_a_long_delay_not_report
         seconds=200
     )
     assert db.get_incident(incident["id"])["state"] != "failed"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.errors.UndefinedTable('relation "corpus_passages" does not exist'),
+        psycopg.errors.InsufficientPrivilege("permission denied for table corpus_passages"),
+        ProgrammingError("SELECT", {}, psycopg.errors.UndefinedColumn("column does not exist")),
+    ],
+)
+def test_a_schema_or_grant_error_in_retrieval_is_not_saved_as_a_report(runtime_case, error):
+    """A missing migration or grant fails every incident alike; it is not this one's answer."""
+    db, incident, passage = runtime_case
+
+    class BrokenRetriever(InMemoryRetriever):
+        def search(self, *args, **kwargs):
+            raise error
+
+    graph = build_langgraph(
+        InvestigationGraph(BrokenRetriever([passage]), LocalTemplateLLM(), adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    worker = InvestigationWorker(
+        db,
+        RuntimeGraphRunner(db, graph),
+        infrastructure_delay_seconds=15,
+        configuration_delay_seconds=300,
+    )
+    assert worker.run_once().outcome == "infrastructure_error"
+    assert db.get_incident(incident["id"])["reports"] == []
+    row = delivery(db)
+    assert row["status"] == "pending" and row["attempts"] == 0
+    assert row["available_at"].replace(tzinfo=None) - utcnow().replace(tzinfo=None) > timedelta(
+        seconds=200
+    )
 
 
 def test_each_ownership_check_renews_the_lease_so_slow_nodes_do_not_lose_it(tmp_path):

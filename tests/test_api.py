@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import ProgrammingError
 
 from fabguard.api import Principal, create_app
 from fabguard.storage import Database
@@ -185,6 +188,76 @@ def test_readiness_fails_when_migrations_are_missing(tmp_path):
     response = client.get("/health")
     assert response.status_code == 503
     assert response.json() == {"detail": "runtime database unavailable"}
+
+
+def test_database_outage_on_a_request_is_a_503_and_the_cause_is_logged(tmp_path, caplog):
+    """An unmigrated SQLite database raises the same error class as a lost connection."""
+    db = Database(f"sqlite:///{tmp_path / 'empty.db'}", artifact_root=tmp_path)
+    app = create_app(db, api_keys={"analyst-token": Principal("a", frozenset({"analyst"}))})
+    client = TestClient(app, raise_server_exceptions=False)
+    with caplog.at_level(logging.ERROR, logger="fabguard.api"):
+        response = client.get("/v1/incidents", headers=auth("analyst-token"))
+    assert response.status_code == 503
+    assert response.json() == {"detail": "runtime database unavailable"}
+    record = next(r for r in caplog.records if "database error" in r.getMessage())
+    assert record.error == "OperationalError" and "no such table" in record.error_message
+    assert record.route == "/v1/incidents" and record.outage is True
+
+
+def test_database_fault_that_is_not_an_outage_is_a_500_with_its_cause_logged(
+    api, monkeypatch, caplog
+):
+    """A revoked grant must not look like an outage, and must not leak the statement."""
+    client, db, _ = api
+    driver_error = psycopg.errors.InsufficientPrivilege(
+        "permission denied for table incidents\nDETAIL:  Key (id)=(secret-value) is private."
+    )
+
+    def denied(*args, **kwargs):
+        raise ProgrammingError("SELECT * FROM incidents WHERE id = %(id)s", {"id": 1}, driver_error)
+
+    monkeypatch.setattr(db, "list_incidents", denied)
+    with caplog.at_level(logging.ERROR, logger="fabguard.api"):
+        response = TestClient(client.app, raise_server_exceptions=False).get(
+            "/v1/incidents", headers=auth("analyst-token")
+        )
+    assert response.status_code == 500
+    assert response.json() == {"detail": "runtime database error"}
+    record = next(r for r in caplog.records if "database error" in r.getMessage())
+    assert record.error == "InsufficientPrivilege" and record.outage is False
+    assert record.error_message == "permission denied for table incidents"
+    assert "secret-value" not in caplog.text and "SELECT" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("token", "path"),
+    [
+        ("producer-token", "/v1/events"),
+        ("analyst-token", "/v1/incidents/{incident_id}/investigations"),
+        ("reviewer-token", "/v1/incidents/{incident_id}/approve"),
+    ],
+)
+def test_every_write_requires_an_idempotency_key(api, token, path):
+    client, _, artifact_id = api
+    incident_id = create_incident(client, artifact_id)
+    body = {
+        "/v1/events": {
+            "evidence_artifact_id": artifact_id,
+            "prediction": {
+                "score": 0.9,
+                "threshold": 0.5,
+                "decision": "abnormal",
+                "evaluation_scope": "held-out bearing",
+            },
+            "evidence_version": "ev1",
+            "model_version": "m1",
+            "graph_version": "g1",
+            "prompt_version": "p1",
+        },
+    }.get(path, {"report_revision": 1, "action": "create_internal_ticket"})
+    response = client.post(path.format(incident_id=incident_id), json=body, headers=auth(token))
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Idempotency-Key header is required"}
 
 
 def test_second_investigation_while_one_is_pending_is_a_409(api):

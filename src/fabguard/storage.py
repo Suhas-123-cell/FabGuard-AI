@@ -308,10 +308,30 @@ def _not_before(delay_seconds: float) -> datetime | None:
     return utcnow() + timedelta(seconds=delay_seconds) if delay_seconds > 0 else None
 
 
-def _fail_revision(conn: Connection, incident_id: str, revision: int) -> None:
-    """Mark a revision failed, and its incident too when it is the latest revision."""
+def _close_revision(conn: Connection, incident_id: str, revision: int) -> str:
+    """Settle the revision of a delivery that will not be attempted again.
+
+    Returns ``"completed"`` when the revision already has its report: a worker can die, or lose
+    the database, between ``save_report`` and ``finish_event``, and that work is done. The
+    caller then completes the delivery and nothing else changes. Otherwise a pending or running
+    revision is marked failed, and its incident too when it is the latest revision, and
+    ``"dead"`` is returned. The row lock is the one ``save_report`` takes, so the two cannot
+    interleave.
+    """
     now = utcnow()
-    conn.execute(
+    status = conn.execute(
+        select(investigation_revisions.c.status)
+        .where(
+            and_(
+                investigation_revisions.c.incident_id == incident_id,
+                investigation_revisions.c.revision == revision,
+            )
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if status == "completed":
+        return "completed"
+    failed = conn.execute(
         update(investigation_revisions)
         .where(
             and_(
@@ -321,7 +341,9 @@ def _fail_revision(conn: Connection, incident_id: str, revision: int) -> None:
             )
         )
         .values(status="failed", updated_at=now)
-    )
+    ).rowcount
+    if not failed:
+        return "dead"
     latest = conn.execute(
         select(func.max(investigation_revisions.c.revision)).where(
             investigation_revisions.c.incident_id == incident_id
@@ -333,6 +355,7 @@ def _fail_revision(conn: Connection, incident_id: str, revision: int) -> None:
             .where(incidents.c.id == incident_id)
             .values(state="failed", updated_at=now)
         )
+    return "dead"
 
 
 class Database:
@@ -910,7 +933,9 @@ class Database:
         its lease has expired. An expired lease means the previous owner never reported back
         (OOM kill, node loss, SIGKILL), so ``fail_event`` never ran for it. Such a delivery that
         has already used ``max_attempts`` is dead-lettered here instead of being leased again,
-        and its revision and incident are marked failed in the same transaction.
+        and its revision and incident are marked failed in the same transaction. The exception
+        is a revision whose report was saved before the worker died: that delivery is completed
+        and the incident stays in review.
         """
         if not owner or len(owner) > 100 or lease_seconds < 1 or max_attempts < 1:
             raise ValueError("invalid lease parameters")
@@ -943,22 +968,21 @@ class Database:
                 if candidate is None:
                     return None
                 if candidate["status"] == "leased" and candidate["attempts"] >= max_attempts:
+                    outcome = _close_revision(
+                        conn, candidate["incident_id"], int(candidate["investigation_revision"])
+                    )
+                    values: dict[str, Any] = dict(
+                        status=outcome, lease_owner=None, lease_expires_at=None, updated_at=now
+                    )
+                    if outcome == "dead":
+                        values["last_error"] = (
+                            f"lease expired after {candidate['attempts']} attempts without "
+                            "a result; the worker was probably killed (OOM or SIGKILL)"
+                        )
                     conn.execute(
                         update(event_deliveries)
                         .where(event_deliveries.c.id == candidate["id"])
-                        .values(
-                            status="dead",
-                            lease_owner=None,
-                            lease_expires_at=None,
-                            last_error=(
-                                f"lease expired after {candidate['attempts']} attempts without "
-                                "a result; the worker was probably killed (OOM or SIGKILL)"
-                            ),
-                            updated_at=now,
-                        )
-                    )
-                    _fail_revision(
-                        conn, candidate["incident_id"], int(candidate["investigation_revision"])
+                        .values(**values)
                     )
                     continue
                 claimed = conn.execute(
@@ -1075,7 +1099,8 @@ class Database:
         the incident. A payload that makes the provider fail every time would otherwise be retried
         forever with its incident stuck in ``investigating``. The release that reaches the cap
         dead-letters the delivery and fails its revision in the same transaction, with a
-        ``last_error`` that says so. Returns ``"released"`` or ``"dead"``.
+        ``last_error`` that says so. Returns ``"released"`` or ``"dead"``, or ``"completed"`` when
+        the cap is reached for a revision whose report is already saved.
         """
         with self.engine.begin() as conn:
             current = _row(
@@ -1093,31 +1118,35 @@ class Database:
             if current is None:
                 raise LeaseLost("event lease is no longer owned")
             releases = int(current["infrastructure_releases"]) + 1
-            dead = releases >= max_releases
-            if dead:
-                last_error = (
-                    f"gave up after {releases} infrastructure errors without a result; "
-                    f"last: {reason}"
+            status = "pending"
+            last_error = reason
+            if releases >= max_releases:
+                status = _close_revision(
+                    conn, current["incident_id"], int(current["investigation_revision"])
                 )
-            else:
-                last_error = reason
+                if status == "dead":
+                    last_error = (
+                        f"gave up after {releases} infrastructure errors without a result; "
+                        f"last: {reason}"
+                    )
+            closed = status != "pending"
             conn.execute(
                 update(event_deliveries)
                 .where(event_deliveries.c.id == event_id)
                 .values(
-                    status="dead" if dead else "pending",
-                    attempts=current["attempts"] if dead else max(current["attempts"] - 1, 0),
+                    status=status,
+                    attempts=current["attempts"] if closed else max(current["attempts"] - 1, 0),
                     infrastructure_releases=releases,
                     lease_owner=None,
                     lease_expires_at=None,
-                    available_at=None if dead else _not_before(delay_seconds),
-                    last_error=last_error[:2000],
+                    available_at=None if closed else _not_before(delay_seconds),
+                    last_error=(
+                        current["last_error"] if status == "completed" else last_error[:2000]
+                    ),
                     updated_at=utcnow(),
                 )
             )
-            if dead:
-                _fail_revision(conn, current["incident_id"], int(current["investigation_revision"]))
-        return "dead" if dead else "released"
+        return "released" if status == "pending" else status
 
     def fail_event(
         self,
@@ -1143,7 +1172,14 @@ class Database:
             )
             if current is None:
                 raise LeaseLost("event lease is no longer owned")
-            status = "dead" if current["attempts"] >= max_attempts else "pending"
+            status = "pending"
+            if current["attempts"] >= max_attempts:
+                # Same transaction: a dead delivery must never leave its revision "running",
+                # or the incident refuses new revisions and nothing repairs it. A revision that
+                # already has its report is left alone and the delivery is completed instead.
+                status = _close_revision(
+                    conn, current["incident_id"], int(current["investigation_revision"])
+                )
             conn.execute(
                 update(event_deliveries)
                 .where(event_deliveries.c.id == event_id)
@@ -1152,14 +1188,10 @@ class Database:
                     lease_owner=None,
                     lease_expires_at=None,
                     available_at=_not_before(retry_delay_seconds) if status == "pending" else None,
-                    last_error=error[:2000],
+                    last_error=current["last_error"] if status == "completed" else error[:2000],
                     updated_at=utcnow(),
                 )
             )
-            if status == "dead":
-                # Same transaction: a dead delivery must never leave its revision "running",
-                # or the incident refuses new revisions and nothing repairs it.
-                _fail_revision(conn, current["incident_id"], int(current["investigation_revision"]))
         return status
 
     @contextmanager

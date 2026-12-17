@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,7 +35,7 @@ from .graph import (
 )
 from .llm import LocalTemplateLLM, OpenAICompatibleLLM, ProviderConfigurationError
 from .observability import Heartbeat, WorkerMetrics, configure_logging, start_worker_http_server
-from .resilience import is_infrastructure_error
+from .resilience import is_configuration_error, is_infrastructure_error
 from .retrieval import (
     InMemoryRetriever,
     ingest_documents,
@@ -97,13 +98,23 @@ class ShutdownSignal:
         return self._event.wait(timeout)
 
 
+class OwnershipGuard(Protocol):
+    """Raises ``LeaseLost`` when the delivery is no longer this worker's.
+
+    With ``interruptible`` (the default) it also raises ``ShutdownRequested`` once the shutdown
+    grace period is over. Pass ``interruptible=False`` where stopping would lose finished work.
+    """
+
+    def __call__(self, *, interruptible: bool = True) -> None: ...
+
+
 class InvestigationRunner(Protocol):
     def __call__(
         self,
         incident: Mapping[str, Any],
         investigation: Mapping[str, Any],
         *,
-        ensure_owned: Callable[[], None],
+        ensure_owned: OwnershipGuard,
     ) -> None: ...
 
 
@@ -196,8 +207,10 @@ class InvestigationWorker:
                         event.id, self.worker_id, lease_seconds=self.lease_seconds
                     ):
                         raise LeaseLost("event lease is no longer owned")
-                    # Called between graph nodes, whose checkpoints are saved synchronously,
-                    # so stopping here loses no work: the next claim resumes from the checkpoint.
+                    # The graph makes this interruptible call before each node, when the
+                    # previous node's checkpoint is already saved, so stopping there loses no
+                    # work. Its check after a node is not interruptible: that node's output is
+                    # not saved yet and stopping would repeat the call on resume.
                     if interruptible and self.shutdown.grace_expired:
                         raise ShutdownRequested("worker is shutting down")
 
@@ -262,6 +275,8 @@ class InvestigationWorker:
             return self._finish("lease_lost", event, run_started)
         except Exception as bookkeeping_exc:
             return self._bookkeeping_failed(bookkeeping_exc, event, run_started)
+        if status == "completed":
+            return self._completed_despite(exc, event, run_started)
         logger.warning(
             "investigation attempt failed",
             exc_info=exc,
@@ -318,7 +333,7 @@ class InvestigationWorker:
             },
         )
         delay = self.infrastructure_delay_seconds
-        if isinstance(exc, ProviderConfigurationError):
+        if is_configuration_error(exc):
             delay = max(delay, self.configuration_delay_seconds)
         try:
             status = self.database.release_event_for_infrastructure(
@@ -333,6 +348,8 @@ class InvestigationWorker:
         except Exception:
             logger.error("could not release the delivery; its lease will expire", exc_info=True)
             return self._finish("infrastructure_error", event, run_started)
+        if status == "completed":
+            return self._completed_despite(exc, event, run_started)
         if status == "dead":
             logger.error(
                 "delivery dead-lettered after repeated infrastructure errors",
@@ -340,6 +357,21 @@ class InvestigationWorker:
             )
             return self._finish("dead", event, run_started, "failed")
         return self._finish("infrastructure_error", event, run_started)
+
+    def _completed_despite(
+        self, exc: Exception, event: Any, run_started: float | None
+    ) -> WorkerResult:
+        """The last allowed attempt errored after its report was saved; the report stands."""
+        logger.warning(
+            "delivery completed: its report was saved before the final error",
+            extra={
+                "incident_id": event.incident_id,
+                "event_id": event.id,
+                "error": type(exc).__name__,
+                "error_message": str(exc)[:500],
+            },
+        )
+        return self._finish(self._report_outcome(event), event, run_started, "completed")
 
     def _report_outcome(self, event: Any) -> str:
         """``ready_for_review`` or ``insufficient_evidence`` for the report this run saved."""
@@ -393,8 +425,15 @@ class RuntimeGraphRunner:
         incident: Mapping[str, Any],
         investigation: Mapping[str, Any],
         *,
-        ensure_owned: Callable[[], None] | None = None,
+        ensure_owned: OwnershipGuard | None = None,
     ) -> None:
+        context = GraphRunContext(
+            ensure_owned,
+            attempt_started=time.monotonic(),
+            confirm_owned=(
+                None if ensure_owned is None else partial(ensure_owned, interruptible=False)
+            ),
+        )
         artifact_path = self.database.resolve_artifact(
             incident["evidence_artifact_id"], incident_id=incident["id"]
         )
@@ -476,7 +515,7 @@ class RuntimeGraphRunner:
                 else self.graph.invoke(
                     None,
                     config=configuration,
-                    context=GraphRunContext(ensure_owned, attempt_started=time.monotonic()),
+                    context=context,
                     durability="sync",
                 )
             )
@@ -502,7 +541,7 @@ class RuntimeGraphRunner:
                     "result": {},
                 },
                 config=configuration,
-                context=GraphRunContext(ensure_owned, attempt_started=time.monotonic()),
+                context=context,
                 durability="sync",
             )
         if not state.get("result"):

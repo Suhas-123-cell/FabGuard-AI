@@ -762,6 +762,10 @@ class GraphRunContext:
 
     ensure_owned: Callable[[], None] | None = None
     attempt_started: float | None = None
+    # Runs after a node, before its update is checkpointed. It may refuse because ownership was
+    # lost, but it must not ask the run to stop: that would discard a finished provider or
+    # retrieval call, and the resume would pay for it again. Defaults to ``ensure_owned``.
+    confirm_owned: Callable[[], None] | None = None
 
 
 def _node_span(name: str) -> AbstractContextManager[object]:
@@ -798,6 +802,7 @@ def build_langgraph(
     def guarded(node: Callable) -> Callable:
         def run(state: _LangGraphState, runtime: Runtime[GraphRunContext]) -> _LangGraphState:
             guard = runtime.context.ensure_owned if runtime.context else None
+            confirm = (runtime.context.confirm_owned or guard) if runtime.context else None
             if guard:
                 guard()
             clock.append(runtime.context.attempt_started if runtime.context else None)
@@ -813,8 +818,8 @@ def build_langgraph(
                         node.__name__,
                         (time.perf_counter() - started) * 1_000,
                     )
-            if guard:
-                guard()
+            if confirm:
+                confirm()
             return update
 
         return run

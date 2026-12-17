@@ -20,12 +20,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .config import RuntimeSettings
 from .observability import (
     CALLER_SCOPE_KEY,
+    UNMATCHED_ROUTE,
     ApiMetrics,
     BoundedCall,
     DeadlineExceeded,
     RequestContextMiddleware,
     configure_logging,
 )
+from .resilience import is_connection_error
 from .storage import (
     MAX_LIST_LIMIT,
     ArtifactUnavailable,
@@ -268,8 +270,27 @@ def create_app(
         return JSONResponse(status_code=503, content={"detail": "artifact storage unavailable"})
 
     @app.exception_handler(SQLAlchemyError)
-    async def database_unavailable(_: Request, exc: SQLAlchemyError):
-        return JSONResponse(status_code=503, content={"detail": "runtime database unavailable"})
+    async def database_error(request: Request, exc: SQLAlchemyError):
+        """503 for an outage, 500 for a database that answered with an error.
+
+        A missing table or a revoked grant is not an outage, and neither status tells an
+        operator which it was, so the driver's error class and message are logged. The message
+        is the server's first line only: statements, parameters and row values stay out.
+        """
+        cause = getattr(exc, "orig", None) or exc
+        outage = is_connection_error(exc)
+        logger.error(
+            "database error while handling a request",
+            extra={
+                "error": type(cause).__name__,
+                "error_message": (str(cause).splitlines() or [""])[0][:300],
+                "route": getattr(request.scope.get("route"), "path", None) or UNMATCHED_ROUTE,
+                "outage": outage,
+            },
+        )
+        if outage:
+            return JSONResponse(status_code=503, content={"detail": "runtime database unavailable"})
+        return JSONResponse(status_code=500, content={"detail": "runtime database error"})
 
     @app.get("/livez")
     async def livez():
