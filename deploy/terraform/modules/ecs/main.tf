@@ -181,7 +181,7 @@ locals {
   # script reads them from the environment itself, so none is on a command line.
   roles_container = {
     name      = "roles"
-    image     = var.database_client_image
+    image     = local.database_client_image
     essential = true
     user      = "999:999" # `postgres` in the image
     command   = ["sh", "-c", "printf '%s\\n' \"$ROLE_SQL\" | psql -X -v ON_ERROR_STOP=1 -q -f -"]
@@ -204,6 +204,14 @@ locals {
       { name = "FABGUARD_UI_DB_PASSWORD", valueFrom = "${var.database_roles_secret_arn}:ui_password::" },
     ])
   }
+
+  # With a mirror the image is addressed by the upstream digest in our own repository: a copy keeps
+  # the digest, so the pin below still names the exact bytes and Docker Hub is not on the deploy path.
+  database_client_image = (
+    var.database_client_mirror_repository_url == null
+    ? var.database_client_image
+    : "${var.database_client_mirror_repository_url}@${regex("sha256:[0-9a-f]{64}$", var.database_client_image)}"
+  )
 
   seed_script = <<-EOT
     set -eu
@@ -451,7 +459,7 @@ resource "aws_ecs_task_definition" "this" {
           name                   = each.key
           image                  = each.value.image
           essential              = each.key != "migrate" # `roles` is the migrate task's essential container
-          user                   = each.key == "seed" ? null : "10001:10001"
+          user                   = "10001:10001"         # seed too: the AWS CLI image defaults to root
           command                = each.key == "seed" ? [local.seed_script] : each.value.command
           entryPoint             = each.key == "seed" ? ["/bin/sh", "-c"] : null
           readonlyRootFilesystem = true

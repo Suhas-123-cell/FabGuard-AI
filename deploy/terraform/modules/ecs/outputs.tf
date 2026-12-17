@@ -26,3 +26,13 @@ output "task_definition_families" {
 output "internal_api_url" {
   value = local.api_url
 }
+
+output "migrate_container_definitions" {
+  description = "Rendered container definitions (JSON) of the migrate task: the migrate container, then roles."
+  value       = aws_ecs_task_definition.this["migrate"].container_definitions
+}
+
+output "seed_container_definitions" {
+  description = "Rendered container definitions (JSON) of the seed task."
+  value       = aws_ecs_task_definition.this["seed"].container_definitions
+}

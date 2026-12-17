@@ -125,6 +125,11 @@ variable "enable_services" {
   description = "false (the default) creates every service with zero tasks, which is what the first apply needs: the image tagged by image_tag is not in ECR yet and the database has no schema. Set true after the first deploy workflow run (see the README)."
   type        = bool
   default     = false
+
+  validation {
+    condition     = !var.enable_services || var.image_tag != "bootstrap"
+    error_message = "enable_services = true needs image_tag set to a tag the deploy workflow pushed (sha-<12 characters>). \"bootstrap\" is a placeholder that is not in ECR, so every task would fail to pull it."
+  }
 }
 
 variable "model_sha256" {
@@ -145,9 +150,15 @@ variable "seed_image" {
 }
 
 variable "database_client_image" {
-  description = "Image with psql for the roles container of the migrate task. Null uses the pinned pgvector image of the ecs module (pulled from Docker Hub, so it needs internet egress). With egress_mode = \"vpc_endpoints\" mirror it into your own ECR repository, set this to that image, and list the repository in mirrored_image_repository_arns."
+  description = "Image with psql for the roles container of the migrate task, pinned by digest. Null (the default) uses the pinned pgvector image of the ecs module, served from the fabguard-mirror repository when mirror_database_client_image is true. An image set here is pulled as written; if it is in an ECR repository of your own, list that repository in mirrored_image_repository_arns."
   type        = string
   default     = null
+}
+
+variable "mirror_database_client_image" {
+  description = "true (the default) creates the fabguard-mirror ECR repository and makes the migrate task pull the pinned psql image from it, by the upstream digest. The deploy workflow copies the image there before the first migration. false pulls it from Docker Hub on every deploy, which needs internet egress and is subject to Docker Hub's anonymous pull limit."
+  type        = bool
+  default     = true
 }
 
 variable "mirrored_image_repository_arns" {

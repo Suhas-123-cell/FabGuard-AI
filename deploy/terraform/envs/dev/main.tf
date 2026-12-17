@@ -77,6 +77,17 @@ module "ecr" {
   force_delete = var.destroy_data_on_teardown
 }
 
+# A copy of the pinned psql (pgvector) image for the migrate task's roles container. Every deploy runs
+# that task, so without the copy each release would depend on Docker Hub and on its anonymous pull
+# limit, which all tasks behind the one NAT address share. The deploy workflow fills the repository.
+module "ecr_mirror" {
+  count        = var.mirror_database_client_image ? 1 : 0
+  source       = "../../modules/ecr"
+  name         = "fabguard-mirror"
+  kms_key_arn  = module.kms.key_arn
+  force_delete = var.destroy_data_on_teardown
+}
+
 module "database" {
   source               = "../../modules/database"
   name                 = local.name
@@ -153,7 +164,8 @@ module "iam" {
   account_id                        = local.account_id
   kms_key_arn                       = module.kms.key_arn
   ecr_repository_arn                = module.ecr.repository_arn
-  mirrored_image_repository_arns    = var.mirrored_image_repository_arns
+  mirrored_image_repository_arns    = concat(module.ecr_mirror[*].repository_arn, var.mirrored_image_repository_arns)
+  deploy_push_repository_arns       = module.ecr_mirror[*].repository_arn
   log_group_arns                    = module.observability.log_group_arns
   secret_arns                       = compact([module.database.master_secret_arn, module.secrets.database_roles_secret_arn, module.secrets.role_tokens_secret_arn, module.secrets.llm_api_key_secret_arn])
   efs_file_system_arn               = module.storage.file_system_arn
@@ -171,19 +183,25 @@ module "iam" {
 }
 
 module "ecs" {
-  source                      = "../../modules/ecs"
-  name                        = local.name
-  region                      = var.aws_region
-  vpc_id                      = module.network.vpc_id
-  private_subnet_ids          = module.network.private_subnet_ids
-  cluster_name                = local.cluster_name
-  service_names               = local.service_names
-  task_families               = local.task_families
-  image_repository_url        = module.ecr.repository_url
-  image_tag                   = var.image_tag
-  model_sha256                = var.model_sha256
-  seed_image                  = var.seed_image
-  database_client_image       = var.database_client_image
+  source                = "../../modules/ecs"
+  name                  = local.name
+  region                = var.aws_region
+  vpc_id                = module.network.vpc_id
+  private_subnet_ids    = module.network.private_subnet_ids
+  cluster_name          = local.cluster_name
+  service_names         = local.service_names
+  task_families         = local.task_families
+  image_repository_url  = module.ecr.repository_url
+  image_tag             = var.image_tag
+  model_sha256          = var.model_sha256
+  seed_image            = var.seed_image
+  database_client_image = var.database_client_image
+  # An image the operator names is pulled as written; the mirror serves only the built-in pin.
+  database_client_mirror_repository_url = (
+    var.mirror_database_client_image && var.database_client_image == null
+    ? module.ecr_mirror[0].repository_url
+    : null
+  )
   cpu_architecture            = var.cpu_architecture
   execution_role_arn          = module.iam.execution_role_arn
   task_role_arns              = module.iam.task_role_arns

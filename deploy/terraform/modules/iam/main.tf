@@ -201,6 +201,13 @@ resource "aws_iam_openid_connect_provider" "github" {
   client_id_list = ["sts.amazonaws.com"]
 }
 
+locals {
+  github_workflow_refs = [
+    for ref in var.github_deploy_refs :
+    "${var.github_repository}/.github/workflows/${var.github_deploy_workflow}@${ref}"
+  ]
+}
+
 data "aws_iam_policy_document" "github_assume" {
   statement {
     actions = ["sts:AssumeRoleWithWebIdentity"]
@@ -223,6 +230,17 @@ data "aws_iam_policy_document" "github_assume" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values   = ["repo:${var.github_repository}:environment:${var.github_environment}"]
+    }
+    # The environment subject alone trusts every workflow file on every branch that names the
+    # environment, and until the Environment has protection rules that is any branch. This pins the
+    # job to the deploy workflow as it is on main, so a copy of it on another branch, or another
+    # workflow file, cannot assume the role. GitHub sets job_workflow_ref on every job to the
+    # workflow that defines it (for a reusable workflow, the called one). If a token ever lacked
+    # the claim the condition would not match and the role could not be assumed: it fails closed.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:job_workflow_ref"
+      values   = local.github_workflow_refs
     }
   }
 }
@@ -248,7 +266,7 @@ data "aws_iam_policy_document" "github_deploy" {
       "ecr:PutImage",
       "ecr:UploadLayerPart",
     ]
-    resources = [var.ecr_repository_arn]
+    resources = concat([var.ecr_repository_arn], var.deploy_push_repository_arns)
   }
 
   statement {

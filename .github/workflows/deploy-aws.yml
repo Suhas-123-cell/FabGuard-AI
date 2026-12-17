@@ -77,20 +77,21 @@ defaults:
 jobs:
   deploy:
     name: Build, migrate, roll out, smoke-test
-    # Skipped entirely (job shows as skipped, not failed) when the variable is unset. The refs match
-    # the trust policy of the deploy role: main, or a v* release tag.
-    if: >-
-      ${{ vars.AWS_DEPLOY_ROLE_ARN != '' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    # Skipped entirely (job shows as skipped, not failed) when the variable is unset, or when the
+    # workflow is dispatched from anything but main. The deploy role's trust policy (modules/iam)
+    # accepts this workflow file as it is on main and nothing else, so a run from another ref could
+    # not assume the role anyway; this only makes that visible before the job starts.
+    if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # The OIDC subject of this job is repo:<owner>/<repo>:environment:<name>, which is what the deploy
-    # role's trust policy accepts (modules/iam).
+    # The OIDC subject of this job is repo:<owner>/<repo>:environment:<name>, and its job_workflow_ref
+    # is this file at refs/heads/main. The deploy role's trust policy requires both (modules/iam).
     environment: ${{ vars.FABGUARD_ENVIRONMENT || 'dev' }}
     permissions:
       contents: read
       actions: read # list the CI runs of this commit
-      id-token: write # request the GitHub OIDC token
+      id-token: write # request the GitHub OIDC token, and sign the attestation
+      attestations: write # store the build-provenance attestation of the image pushed to ECR
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,9 +99,8 @@ jobs:
           persist-credentials: false
 
       # Branch protection on main is a repository setting that is not configured yet (see
-      # docs/DEVOPS.md, GitHub settings not configured). Even once it is, it would guard main, not a
-      # tag or a dispatch from another ref: anyone who can push a v* tag could otherwise deploy an
-      # unreviewed commit. Both conditions are checked before the first AWS call.
+      # docs/DEVOPS.md, GitHub settings not configured). Both conditions are checked before the
+      # first AWS call.
       - name: Require a commit on main with a successful CI run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,7 +159,10 @@ jobs:
       # linux/amd64 only: it matches cpu_architecture = "X86_64", the Terraform default. The image is
       # built into the local daemon first, scanned and run, and only then pushed, so ECR never holds
       # bytes that were not checked (the Dockerfile's `apt-get upgrade` makes every build differ, so
-      # the image CI scanned is not this one).
+      # the image CI scanned is not this one). It is a separate build from the GHCR release, so the
+      # release's attestation does not describe it: BuildKit cannot attach an SBOM or provenance to
+      # an image loaded into the daemon, so the steps after the push write an SBOM of these bytes
+      # and a GitHub build-provenance attestation for the digest ECR reports.
       - name: Build (not pushed yet)
         if: steps.exists.outputs.present == 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -195,6 +198,79 @@ jobs:
             --entrypoint python "$IMAGE" -c \
             "import fabguard, fabguard.api, fabguard.worker, fabguard.initialize; print('image imports ok')"
           docker push "$IMAGE"
+
+      - name: SBOM of the pushed image (CycloneDX)
+        if: steps.exists.outputs.present == 'false'
+        run: make scan SCAN_TAR=runs/image.tar SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0
+
+      - name: Upload the SBOM
+        if: steps.exists.outputs.present == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecr-image-sbom-${{ steps.names.outputs.tag }}
+          path: runs/sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Digest of the image in ECR
+        id: pushed
+        if: steps.exists.outputs.present == 'false'
+        run: |
+          digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=${{ steps.names.outputs.tag }}" \
+            --query 'imageDetails[0].imageDigest' --output text)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::ECR reported no digest for the pushed tag (got '$digest')"; exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # Stored in GitHub's attestation store, not in ECR. Verify with:
+      #   gh attestation verify oci://<registry>/<repository>@<digest> --repo <owner>/<repo>
+      - name: Attest build provenance of the ECR image
+        if: steps.exists.outputs.present == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          subject-digest: ${{ steps.pushed.outputs.digest }}
+          push-to-registry: false
+
+      # Every deploy runs the migrate task, whose roles container needs psql. Terraform points it at
+      # <registry>/fabguard-mirror@<digest of the pinned pgvector image> (mirror_database_client_image,
+      # the default), so a release does not depend on Docker Hub or its pull limits. The copy keeps
+      # the digest, and this step makes it once per pin. With the mirror switched off the image is
+      # not in this registry and there is nothing to do.
+      - name: Make sure the pinned psql image is in the mirror repository
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          PREFIX: ${{ steps.names.outputs.prefix }}
+        run: |
+          roles_image=$(aws ecs describe-task-definition --task-definition "$PREFIX-migrate" \
+            --query "taskDefinition.containerDefinitions[?name=='roles'].image | [0]" --output text)
+          echo "roles container image: $roles_image"
+          if [[ "$roles_image" != "$REGISTRY"/*@sha256:* ]]; then
+            echo "Not an image of this registry pinned by digest; nothing to mirror."
+            exit 0
+          fi
+          repository=${roles_image#"$REGISTRY"/}
+          repository=${repository%@*}
+          digest=${roles_image##*@}
+          if aws ecr describe-images --repository-name "$repository" \
+              --image-ids "imageDigest=$digest" >/dev/null 2>&1; then
+            echo "$digest is already in $repository"
+            exit 0
+          fi
+          # The pin this commit carries (the default of database_client_image).
+          upstream=$(grep -oE '"[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}"' \
+            deploy/terraform/modules/ecs/variables.tf | tr -d '"' | grep -F "@$digest" | head -n 1 || true)
+          if [ -z "$upstream" ]; then
+            echo "::error::The migrate task pins $digest, which is not an image pinned in this commit's deploy/terraform/modules/ecs/variables.tf. Run terraform apply from this commit, or copy the image into $repository yourself."
+            exit 1
+          fi
+          source_ref="${upstream%%:*}@$digest"
+          echo "Copying $source_ref to $REGISTRY/$repository"
+          docker buildx imagetools create --tag "$REGISTRY/$repository:psql-${digest:7:12}" "$source_ref"
+          aws ecr describe-images --repository-name "$repository" --image-ids "imageDigest=$digest" \
+            --query 'imageDetails[0].imageDigest' --output text
 
       - name: Define helpers
         run: |

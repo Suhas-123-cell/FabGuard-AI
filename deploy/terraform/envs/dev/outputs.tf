@@ -11,6 +11,11 @@ output "ecr_repository_url" {
   value = module.ecr.repository_url
 }
 
+output "mirror_repository_url" {
+  description = "ECR repository the deploy workflow copies the psql image into; null when mirror_database_client_image is false."
+  value       = one(module.ecr_mirror[*].repository_url)
+}
+
 output "ecs_cluster_name" {
   value = module.ecs.cluster_name
 }

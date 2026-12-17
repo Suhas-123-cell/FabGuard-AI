@@ -178,7 +178,7 @@ k8s-validate: ## Render every kustomization and run kubeconform (needs kubectl; 
 k8s-up: ## Install or upgrade an overlay with the migration first (OVERLAY=overlays/local, IMAGE=repo:tag)
 	deploy/k8s/hack/deploy.sh $(OVERLAY)
 
-tf-validate: ## terraform fmt -check, init -backend=false and validate for every root module
+tf-validate: ## terraform fmt -check, init -backend=false, validate and the mock-provider tests for every root module
 	@$(DOCKER_RUN) -e TF_DATA_DIR=/tmp/tfdata -e TF_IN_AUTOMATION=1 --entrypoint sh $(TERRAFORM_IMAGE) -ec ' \
 		terraform fmt -check -recursive -diff $(TF_DIR); \
 		for root in $(TF_DIR)/bootstrap $(TF_DIR)/envs/*; do \
@@ -186,6 +186,7 @@ tf-validate: ## terraform fmt -check, init -backend=false and validate for every
 			echo "== validate $$root"; \
 			terraform -chdir="$$root" init -backend=false -input=false -no-color >/dev/null; \
 			terraform -chdir="$$root" validate -no-color; \
+			if [ -d "$$root/tests" ]; then terraform -chdir="$$root" test -no-color; fi; \
 		done'
 
 obs-validate: ## promtool: check the config and rules, run the rule unit tests; check dashboard queries

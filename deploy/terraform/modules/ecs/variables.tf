@@ -133,13 +133,29 @@ variable "database_client_image" {
   description = <<-EOT
     Image with psql for the roles container of the migrate task. The same pgvector image, pinned by
     digest, that compose.yaml and the Kubernetes manifests use (`make sync-pins` keeps the copies
-    equal). It is pulled from Docker Hub, so it needs internet egress for the migrate task's
-    security group: with egress_mode = "vpc_endpoints" mirror it into your own ECR repository and set
-    this to that URL, as for seed_image.
+    equal). It must end in @sha256:<digest>. With database_client_mirror_repository_url set, only
+    the digest is used and the image comes from that repository; otherwise it is pulled as written
+    (from Docker Hub by default, which needs internet egress and is subject to its pull limits).
   EOT
   type        = string
   nullable    = false # null (an unset variable passed down from envs/dev) selects the default
   default     = "pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30"
+
+  validation {
+    condition     = can(regex("@sha256:[0-9a-f]{64}$", var.database_client_image))
+    error_message = "database_client_image must be pinned by digest (it must end in @sha256:<64 hex characters>)."
+  }
+}
+
+variable "database_client_mirror_repository_url" {
+  description = <<-EOT
+    URL of an ECR repository that holds a copy of database_client_image under the same digest. When
+    set, the roles container pulls <this URL>@<digest of database_client_image> and the migrate task
+    no longer depends on Docker Hub. The deploy workflow makes the copy. Null pulls
+    database_client_image as written.
+  EOT
+  type        = string
+  default     = null
 }
 
 variable "database_security_group_id" {

@@ -1,7 +1,8 @@
 name: Terraform
 
-# Static checks for deploy/terraform. No AWS credentials are used or needed: nothing here plans or
-# applies anything. `init -backend=false` downloads providers from the public registry only.
+# Static checks for deploy/terraform, plus a mock-provider apply of envs/dev. No AWS credentials are
+# used or needed: nothing here plans or applies against an account. `init -backend=false` downloads
+# providers from the public registry only.
 on:
   push:
     branches: [main]
@@ -53,7 +54,7 @@ jobs:
       - run: terraform fmt -check -recursive -diff
 
   validate:
-    name: init, validate (${{ matrix.dir }})
+    name: init, validate, test (${{ matrix.dir }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -77,6 +78,11 @@ jobs:
         run: terraform init -backend=false -input=false -lockfile=readonly
       - name: terraform validate
         run: terraform validate
+      # A mock-provider apply of the whole root (tests/*.tftest.hcl): no credentials and no AWS
+      # calls. validate leaves computed values unknown; this evaluates the expressions built on them.
+      - name: terraform test (mock providers)
+        if: matrix.dir == 'envs/dev'
+        run: terraform test
 
   tflint:
     name: tflint

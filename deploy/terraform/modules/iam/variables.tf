@@ -98,6 +98,38 @@ variable "github_environment" {
   }
 }
 
+variable "github_deploy_workflow" {
+  description = "File name, under .github/workflows, of the only workflow whose jobs may assume the deploy role."
+  type        = string
+  default     = "deploy-aws.yml"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_.-]+\\.ya?ml$", var.github_deploy_workflow))
+    error_message = "github_deploy_workflow must be a workflow file name such as deploy-aws.yml."
+  }
+}
+
+variable "github_deploy_refs" {
+  description = <<-EOT
+    Git refs the deploy workflow may run from, matched exactly against the token's job_workflow_ref
+    claim. The default is main only. Add a ref such as refs/tags/v1.2.3 only if everyone who can push
+    it is trusted to deploy: the workflow file is read from that ref.
+  EOT
+  type        = list(string)
+  default     = ["refs/heads/main"]
+
+  validation {
+    condition     = length(var.github_deploy_refs) > 0 && alltrue([for ref in var.github_deploy_refs : can(regex("^refs/(heads|tags)/[^*?]+$", ref))])
+    error_message = "github_deploy_refs needs at least one full ref (refs/heads/... or refs/tags/...) without wildcards."
+  }
+}
+
+variable "deploy_push_repository_arns" {
+  description = "ARNs of further ECR repositories the deploy role may push to: the mirror of the psql image, which the deploy workflow fills."
+  type        = list(string)
+  default     = []
+}
+
 variable "create_github_oidc_provider" {
   description = "Create the account-wide GitHub OIDC identity provider. Set false if the account already has one and pass its ARN."
   type        = bool
