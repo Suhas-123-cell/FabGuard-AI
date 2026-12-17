@@ -48,7 +48,7 @@ things to check.
 | `FabGuardApiDown` | the API target is down for 2m | critical |
 | `FabGuardWorkerDown` | the worker target is down for 2m | critical |
 | `FabGuardReadinessFailing` | `/readyz` (or `/health`) answered 503 in each of the last 5m of evaluations (the rate is over the last minute, so it clears about a minute after the last 503 and a short outage that is already over does not page) | critical |
-| `FabGuardDatabaseUnreachableFromApi` | the API is up but stopped reporting the pending gauge for 3m | critical |
+| `FabGuardDatabaseUnreachableFromApi` | the API is up but stopped reporting the pending gauge for 1m (shorter than `FabGuardWorkerDown`'s 2m on purpose: the cause has to fire before the symptom for Alertmanager to hold the symptom back) | critical |
 | `FabGuardHighServerErrorRate` | more than 5% of non-probe requests are 5xx for 10m, with at least 0.05 non-probe requests/s | warning |
 | `FabGuardHighLatencyP95` | API p95 above 1s for 10m (non-probe routes), with at least 0.05 requests/s | warning |
 | `FabGuardInvestigationsFailing` | `failed` or `dead` investigations above about 3 per 10m for 5m | warning |
@@ -59,10 +59,17 @@ things to check.
 | `Watchdog` | always (`vector(1)`): the heartbeat. Routed to its own receiver (`/watchdog` on the sink, about every minute); its absence is the sign that Prometheus, Alertmanager or the route is broken | none |
 | `FabGuardMonitoringTargetDown` | the `prometheus` or `alertmanager` scrape target is down for 2m | critical |
 | `FabGuardTargetMissing` | there is no `up` series for the API or the worker at all for 5m (the `== 0` alerts cannot see a target that service discovery dropped) | critical |
-| `FabGuardRestartLoop` | the API or worker process start time changed 3 or more times in 15m (crash loop, OOM kill, failed liveness probe); works the same on Compose and Kubernetes because it uses `process_start_time_seconds`, not kube-state-metrics | warning |
+| `FabGuardRestartLoop` | in 15m the API or worker process start time changed 3 or more times, or its target went down and came back 3 times (6 changes of `up`, for a process that dies before it is scraped): crash loop, OOM kill, failed liveness probe. Both counts are a floor. Works the same on Compose and Kubernetes because it uses `process_start_time_seconds` and `up`, not kube-state-metrics | warning |
 
 `FabGuardWorkerDown` also covers a worker that crash-loops (most scrapes fail while it restarts); its
-runbook says so. The Watchdog only helps if something outside this stack pages when the heartbeat
+runbook says so, and starts with the database, because the worker exits after five database errors.
+
+Alertmanager (`alertmanager/alertmanager.yml`) has two inhibit rules, so one database outage is one
+notification. While `FabGuardDatabaseUnreachableFromApi` or `FabGuardReadinessFailing` fires it does
+not send `FabGuardWorkerDown`, `FabGuardInfrastructureErrors`, `FabGuardRestartLoop`,
+`FabGuardWorkerStalled`, `FabGuardHighServerErrorRate` or `FabGuardDeliveriesNotDraining`, and the
+first of the two also holds back the second. Inhibited alerts still show in Prometheus and in the
+Alertmanager UI. The Watchdog only helps if something outside this stack pages when the heartbeat
 stops: here the receiver is the local sink, which records the count and the age of the last one
 (`GET /watchdog`) and pages nobody. The Streamlit UI exports no metrics, so nothing in Prometheus
 watches it (the Compose, Kubernetes and ECS health checks restart it; there is no alert for a UI that
@@ -115,11 +122,12 @@ provisioned dashboard and a healthy Prometheus datasource.
 503 while `/livez` stays 200, the two database panels to read their failure values, and
 `FabGuardDatabaseUnreachableFromApi` to go pending, then firing, appear in Alertmanager and reach the
 webhook receiver; then it starts PostgreSQL again and requires readiness, the panels and the alert to
-recover and the receiver to be told it resolved. The alert waits 3 minutes (`for: 3m`), so the phase
-adds about 5 minutes. `.github/workflows/chaos.yml` runs the whole thing weekly (Mondays 03:17 UTC)
-and on demand (`workflow_dispatch`); `ci.yml`'s smoke job does not include it. That workflow has been
-added but has not run on GitHub yet; the same script was run locally on the current tree and passed
-92 checks (`docs/DEVOPS.md`, Last verified).
+recover and the receiver to be told it resolved. While the alert is firing it checks two more things:
+no `FabGuardWorkerDown` notification reached the receiver before the database alert did, and a
+worker-down alert handed to Alertmanager is reported as suppressed (with the alert that inhibits it)
+and is not delivered. The alert waits 1 minute (`for: 1m`), so the phase adds about 3 minutes.
+`ci.yml`'s smoke job sets `SMOKE_CHAOS=1`, so this runs on every push and pull request; the run and
+its check count are in `docs/DEVOPS.md`, Last verified.
 
 ## Not covered
 
@@ -141,6 +149,8 @@ added but has not run on GitHub yet; the same script was run locally on the curr
   On AWS the Terraform `observability` module creates CloudWatch alarms instead; see
   `deploy/terraform/README.md`.
 - The rules have been unit-tested with `promtool` and loaded by a live Prometheus. Two of them were
-  exercised by real outages: `FabGuardDatabaseUnreachableFromApi` (the `SMOKE_CHAOS` phase, run on
-  the current tree) and `FabGuardWorkerDown` (a worker stopped on purpose, on an earlier tree). The
+  exercised by real outages: `FabGuardDatabaseUnreachableFromApi` (the `SMOKE_CHAOS` phase, in every
+  CI run) and `FabGuardWorkerDown` (a worker stopped on purpose, on an earlier tree). Of the six
+  alerts the inhibit rules hold back, only `FabGuardWorkerDown` was observed being withheld, and
+  that alert was posted by the test, not raised by Prometheus. The
   `Watchdog` fires on every stack. The others have not been exercised by a real fault.

@@ -536,7 +536,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 | Check | Command | Result |
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
-| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 4 runs pass |
+| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 5 runs pass |
 | Lint | `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
 | Policy scan | Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
 | Misconfiguration scan | Trivy config, HIGH and CRITICAL | 0 findings |
@@ -554,7 +554,9 @@ What each of these can and cannot see:
   root against mock providers, so every computed attribute has a value and those expressions run.
   It fails on the output bug above. It also asserts that the `roles` container pulls the pinned
   psql image from the mirror by digest (and from Docker Hub with the mirror off), that the seed task
-  is not root, and that `enable_services = true` is refused on the placeholder tag. The values are
+  is not root, and that `enable_services = true` is refused on the placeholder tag. A fifth run
+  publishes the UI (`expose_ui` with a certificate and OIDC settings), which evaluates the listener
+  rules and the load balancer's egress to the identity provider that the default never creates. The values are
   invented, and the mock says what a provider returns only where the test file tells it to (it
   sets `master_user_secret = []`, for example): it tests the wiring between modules, not AWS. IAM
   policy documents are data sources, which the mock replaces, so their content is not tested here.

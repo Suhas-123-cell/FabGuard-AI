@@ -6,10 +6,11 @@ workload.
 ```
 base/                      namespace, config, example Secret, PostgreSQL, migration Job, roles Job, api,
                            worker, ui, PVCs, PDB, HPA, NetworkPolicies
-overlays/local/            kind / laptop: image built from the working tree, HPA 1..2
-overlays/production/       sketch: release image, managed database, external Secret, RWX storage, ingress
-hack/validate.sh           kustomize build + kubeconform for all three, and a check that every namespaced
-                           object renders with a namespace
+overlays/local/            kind / laptop: both images built from the working tree, HPA 1..2
+overlays/production/       sketch: release images by digest, managed database, external Secret, RWX
+                           storage, ingress
+hack/validate.sh           kustomize build + kubeconform for all three, a check that every namespaced
+                           object renders with a namespace, and a Trivy policy scan of the manifests
 hack/deploy.sh             install or upgrade an overlay, migrations first (see "Upgrades")
 hack/rollout-test.sh       restart the API under load and fail if one request is dropped
 hack/load-assets.sh        copy the trained model and raw recordings into the cluster's volumes
@@ -22,9 +23,10 @@ examples/monitoring/       scrape config (job="fabguard-api", job="fabguard-work
 Needs docker, kind and kubectl. These are the commands that were run to verify this directory.
 
 ```bash
-docker build -t fabguard-ai:kind .
+docker build -t fabguard-ai:kind .                         # the full image: the UI
+docker build --target slim -t fabguard-ai:kind-slim .      # the slim image: API, worker, migration Job
 kind create cluster --name fabguard-k8s
-kind load docker-image fabguard-ai:kind --name fabguard-k8s
+kind load docker-image fabguard-ai:kind fabguard-ai:kind-slim --name fabguard-k8s
 deploy/k8s/hack/deploy.sh overlays/local     # config and database, then the migration and roles Jobs, then the Deployments
 
 kubectl -n fabguard port-forward svc/fabguard-api 8000:8000 &     # pick any free local port
@@ -35,7 +37,16 @@ kubectl -n fabguard port-forward svc/fabguard-ui 8501:8501 &      # Streamlit
 `deploy/k8s/hack/validate.sh` renders the kustomizations and validates them with kubeconform
 (Kubernetes 1.34 schemas) without needing a cluster. It also fails when a namespaced object renders
 without a namespace, which kubeconform cannot see (that is how the production overlay once put its
-Ingress and NetworkPolicies in `default`).
+Ingress and NetworkPolicies in `default`). Its last step runs Trivy's Kubernetes policies over the
+manifests as written and fails on a HIGH or CRITICAL finding, for example a container that lost
+`readOnlyRootFilesystem` (tried on a copy: it failed with KSV-0014).
+
+**Two images.** The API, the worker and the migration Job (with their wait-for-database init
+containers) run the Dockerfile's `slim` target; the UI runs the full `runtime` image, the only one
+with Streamlit and the model libraries. The base names them `ghcr.io/suhas-123-cell/fabguard-ai`
+and `ghcr.io/suhas-123-cell/fabguard-ai-slim`. The second name is only a handle: no such repository
+exists, the release publishes the slim image in the same repository, and each overlay maps both
+names (`images:` in its `kustomization.yaml`).
 
 ### Exercise the whole pipeline
 
@@ -207,8 +218,10 @@ Deployments, deletes the previous `fabguard-init` Job, creates it again with the
 for it to complete, does the same for `fabguard-roles` (which needs the tables), and only then applies
 the Deployments and waits for each rollout. If either Job fails the Deployments are not touched
 (checked with a nonexistent image and the single migration Job: the Job never completed, the script
-stopped, the Deployments stayed on the previous image; the two-Job loop's success path ran on kind in CI (`k8s.yml`), its failure path was not run with two Jobs). `IMAGE=<repo>:<tag>` replaces the
-image of every FabGuard container in the render, which is how CI exercises the upgrade path.
+stopped, the Deployments stayed on the previous image; the two-Job loop's success path ran on kind in CI (`k8s.yml`), its failure path was not run with two Jobs). `IMAGE=<ref>` replaces the UI's
+image and `SLIM_IMAGE=<ref>` the image of every other FabGuard container in the render, which is how
+CI exercises the upgrade path (it checks that each workload moved to the right one). With only
+`IMAGE` set, every container gets it: the full image can do every job.
 The old pods keep serving against the migrated schema until they are replaced, so a migration must
 stay backward compatible with the previous release (none of the six current ones drops or renames
 anything; this is a convention, nothing enforces it). Nothing rolls the schema back:
@@ -265,9 +278,11 @@ the roles Job) for that database.
 
 ## Production overlay (sketch)
 
-Renders, passes kubeconform and the namespace check in `hack/validate.sh`. It has **not** been applied
-to a cluster. Every `REPLACE` marker is
-a value this repository cannot know: the release tag, the EFS storage class, the database subnet
+Renders, passes kubeconform, the namespace check and the policy scan in `hack/validate.sh`. It has
+**not** been applied to a cluster. Every `REPLACE` marker is
+a value this repository cannot know: the two image digests a release prints (the overlay pins
+images by digest, not by tag, because a tag can be moved and the digest is what the release scanned
+and attested), the EFS storage class, the database subnet
 CIDR for the egress policy, the ingress host. It assumes an NGINX ingress controller and cert-manager
 are already installed, and a Secret named `fabguard-runtime` created out of band (for example by
 External Secrets from AWS Secrets Manager) with the keys listed in `base/secrets.example.env`,

@@ -250,8 +250,9 @@ scripts/                                  # smoke test and its helpers
 deploy/k8s/                               # kustomize base and overlays
 deploy/observability/                     # Prometheus, alert rules, Grafana
 deploy/terraform/                         # AWS: ECS Fargate, RDS, EFS, ALB (never applied)
-.github/workflows/                        # ci, release, codeql, k8s, terraform, deploy-aws, chaos
+.github/workflows/                        # ci, release, codeql, k8s, terraform, deploy-aws
 docs/DEVOPS.md                            # what each operations layer was checked against
+docs/RUNTIME.md                           # what the API, worker and init do under failure and shutdown
 ```
 
 **First action:** audit raw load, manufacturer, identity, vibration, and audio fields together. Produce the primary-cohort manifest before training or building the dashboard. Literature verification supports this design but does not replace those checks.

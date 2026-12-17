@@ -1,0 +1,178 @@
+# FabGuard AI runtime behaviour
+
+What the API, the worker and `fabguard-init` do under load, failure and shutdown. This is the
+reference an operator reads when something misbehaves. [DEVOPS.md](DEVOPS.md) says how each
+operations layer was built and what it was checked against; it links here for behaviour.
+
+Everything on this page is implemented in `src/fabguard/` (`api.py`, `worker.py`, `storage.py`,
+`graph.py`, `resilience.py`, `observability.py`, `initialize.py`, `monitor.py`) and covered by the
+test suite. Where something was only reasoned about and not run, the text says so.
+
+## Retries and dead-lettering
+
+A delivery is one investigation waiting for a worker. What happens when an attempt fails depends on
+whose fault the failure is.
+
+| Failure | Spends an attempt | Wait before the retry | Ends as |
+|---|---|---|---|
+| Provider outage, lost database connection, exhausted connection pool | no | 15 s | dead after 50 releases of the same delivery (about 12 minutes) |
+| Provider rejects the credentials or model (HTTP 401, 403, 404) | no | 5 minutes | dead after 50 releases (about 4 hours) |
+| Database refuses the worker's role, or lacks a table or column | no | 5 minutes | dead after 50 releases (about 4 hours) |
+| Anything else that raises (a mismatched artifact, a bug) | yes | 5 s, doubling per attempt, capped at 60 s | dead after 3 attempts |
+| Lease expired (worker killed, for example by the OOM killer) | yes | none | dead when claimed a fourth time |
+| Incident locked by another worker | no | 5 s | retried |
+| Invalid model output, no applicable passage, investigation deadline | not a failure | none | an insufficient-evidence report |
+
+Rules that hold across the table:
+
+- **A retry resumes from the LangGraph checkpoint.** Nodes that finished are not run again.
+- **Dead-lettering fails the revision and the incident in the same transaction.** The incident then
+  accepts a new investigation request. The delivery's `last_error` records why, for example "gave
+  up after 50 infrastructure errors ...".
+- **The reason reaches the reader.** `GET /v1/incidents/{id}` returns `failure_reason` on each
+  failed item of `investigations[]`: the first line of that `last_error`, cut to 300 characters.
+  The UI shows it for the latest revision. Later lines are never returned, because a database
+  driver puts the statement and its parameters there.
+- **A saved report is never lost to a later failure.** If the report was saved and the worker then
+  died, or the database dropped, before the delivery was marked done, closing the delivery finds
+  the report and marks the delivery completed. The incident keeps its report.
+- **A late worker cannot revive a dead revision.** A worker that finishes after its revision was
+  dead-lettered is refused when it tries to save, and the revision stays failed.
+- **The lease is renewed at every graph-node boundary**, so it has to outlast one node, not the run.
+- **A database error while recording an outcome** counts as an infrastructure error: the lease
+  expires and the delivery is reclaimed.
+- **After five infrastructure errors in a row the worker exits 1**, so its supervisor restarts it.
+- **The worker counts a dead delivery as `dead`**, which `FabGuardInvestigationsFailing` watches.
+
+The delays (5 s doubling to 60 s, 5 s contended, 15 s infrastructure, 300 s configuration) and the
+cap of 50 releases are constants in `worker.py`. They have not been tuned against real outages.
+
+The API accepts an event without reading its evidence artifact: to the API an artifact is opaque
+bytes with a checksum. An event whose artifact does not match its envelope (model version, evidence
+version, prediction values) is therefore accepted with a 201 and fails in the worker after three
+attempts. `failure_reason` is how the producer finds out.
+
+**On Kubernetes** the worker's exit is a container crash, so the kubelet restarts it with its own
+back-off (10 s, doubling to 5 minutes). After a database outage of a minute or two the worker can
+stay in `CrashLoopBackOff` for minutes after the database is back. That was seen once on kind, and
+the worker recovered at once after
+`kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`. The pod also reads Ready
+until the worker exits, because `/livez` tracks only the poll loop.
+
+## Shutdown
+
+| Signal | What the worker does |
+|---|---|
+| SIGTERM | Stops claiming work. Lets the investigation in flight run for `FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS` (20). After that it hands the delivery back at the next graph-node boundary, without spending an attempt, and exits 0. |
+| SIGKILL | Nothing is lost: the lease expires and the delivery is reclaimed. That spends an attempt. |
+
+- The stop request is checked before a node starts. After a node only ownership of the lease is
+  checked, so a finished LLM call is saved to the checkpoint and is not made again on the retry.
+- If the lease was lost while a node ran, that node's result is discarded and not checkpointed:
+  another worker owns the revision by then.
+- A graph node makes at most one LLM call, and a call that fails after SIGTERM is not retried. The
+  worst case stop time is the grace period plus one `FABGUARD_LLM_TIMEOUT_SECONDS`: 20 + 25 = 45 s
+  with the shipped settings.
+- The worker's stop timeout is 60 s in Compose, Kubernetes and ECS. Keep it above that sum if
+  either setting is raised.
+- The API and the UI hold no work that outlives a request and use shorter budgets.
+
+## Requests
+
+| Situation | Answer |
+|---|---|
+| Body over 64 KiB | 413, before anything reads it (by declared length, and by counting a streamed body) |
+| No token, or the wrong role | 401 or 403, whatever the body holds: the body is parsed after authentication |
+| A field fails validation | 422 that names the field and the reason and never echoes the value sent |
+| NaN or Infinity in a prediction | 422 |
+| A NUL character in a version, the evaluation scope or `reviewer_id` | 422 (PostgreSQL text cannot hold it) |
+| `offset` above 1,000,000, or `limit` outside 1 to 100 | 422 |
+| Malformed incident id | 404 on every incident route |
+| Approving a report revision that does not exist | 404 |
+| Approving an older revision | 409 with code `stale_revision` |
+| A write without `Idempotency-Key` | 400 |
+| A repeated `POST /v1/events` | 200 with `created: false` and the same incident shape as the first call |
+| The evidence file is missing from this process's volume | 503 "artifact storage unavailable" |
+| Database unreachable, connection lost, or the connection pool exhausted | 503 "runtime database unavailable" |
+| Any other database error (a missing grant, table or column) | 500 "runtime database error" |
+
+- **Listing.** `GET /v1/incidents?state=&limit=&offset=` (analyst and reviewer) lists incidents
+  newest first, at most 100 a page, so a reviewer can find the ones waiting without knowing an id.
+  Each row carries a `ticket_count`.
+- **Incident state** is `pending`, `investigating`, `review` or `failed`, and stays `review` after
+  an approval. The tickets, not the state, record that a report was approved: "awaiting approval"
+  means state `review` with a `ticket_count` of 0.
+- **Idempotency keys** share unique columns with keys the server derives from them
+  (`event:<sha256>` for a first revision's request key, `investigation:<sha256>` for an
+  investigation's delivery key). A caller may not use the prefix `event:` in an investigation
+  request or `investigation:` in an event; either is a 422.
+- **Database errors are logged**, both kinds, with the driver's error class, the first line of its
+  message and the route template. Neither response body carries them. A 500 means retrying will
+  not help and it should be treated as a defect or a misconfigured deployment.
+- **A proxy in front should set its own body limit too.**
+- The API serves no `/docs`, `/redoc` or `/openapi.json`.
+
+## Schema and migrations
+
+`fabguard-init` applies `migrations/*.sql` and indexes the reference corpus. Run it once, before the
+API and worker of a new image start: the current image needs migration 006.
+
+| Property | How |
+|---|---|
+| Safe to run concurrently | A session advisory lock: concurrent runs go one after another |
+| Each script runs once | Its filename and sha256 go into `schema_migrations`; a script recorded with the same hash is skipped |
+| An applied script cannot be edited | If a recorded file has changed, init stops with `MigrationDrift` before running anything |
+| It does not queue behind a long reader | A script waits at most 5 s for a table lock and is retried up to 6 times, then init fails with a lock error |
+| The worker creates nothing | It runs no DDL at start, so a worker pointed at an uninitialised database fails instead of creating tables |
+
+- A script is skipped on later runs even if it would be a no-op, because `ADD COLUMN IF NOT EXISTS`
+  still takes an exclusive table lock.
+- Put a schema change in a new numbered file.
+- A database created before the ledger existed has no rows in it, so its scripts all run once more
+  (they are idempotent SQL) and are recorded. That path follows from the design and was not tried
+  on an old database.
+- Migrations are forward-only. Nothing reverses one.
+
+## Logs
+
+- `FABGUARD_LOG_FORMAT=json` writes one JSON object per line to stdout, with `request_id` on
+  request logs.
+- `X-Request-ID` is honoured if it matches `^[A-Za-z0-9._-]{1,128}$`, otherwise generated, and
+  echoed on the response.
+- Every request produces one `fabguard.access` line: `method`, `route`, `status`, `duration_ms`,
+  `client`. Authenticated requests also carry the caller's `subject` and `role`, never the token,
+  so a reviewer's approval or a burst of 401s can be attributed.
+- `client` is the peer address. Behind a proxy uvicorn substitutes `X-Forwarded-For` only for peers
+  listed in `FORWARDED_ALLOW_IPS` (default 127.0.0.1), so set it to the load balancer's address
+  range or every line shows the load balancer. The ECS API task definition sets it to the public
+  subnet CIDRs; the Compose file and the Kubernetes manifests do not set it.
+- Bearer tokens, URL passwords and the configured token and key values are redacted from every
+  formatted line.
+- uvicorn's own start-up lines come out before the app factory runs and stay in uvicorn's text
+  format.
+
+## Metrics
+
+| Metric | Notes |
+|---|---|
+| `fabguard_http_requests_total{method,route,status}` | `route` is the template, never the raw path; a request that matches no route is labelled `unmatched` |
+| `fabguard_http_request_duration_seconds` | |
+| `fabguard_events_ingested_total{result}` | |
+| `fabguard_approvals_total{result}` | |
+| `fabguard_investigations_total{outcome}` | |
+| `fabguard_investigation_duration_seconds` | |
+| `fabguard_deliveries_pending` | The same database-wide number on the API and the worker: aggregate it with `max()`. Left out when the database does not answer within 2 seconds |
+| `fabguard_worker_last_poll_timestamp_seconds` | |
+
+## Artifacts
+
+The API and the worker read the evidence file the UI's replay wrote, so every service that reads
+artifacts must mount the same volume as the producer. A missing file gives the API a 503, not an
+integrity error.
+
+## The monitor's submissions
+
+`fabguard-monitor --submit` posts alarms from one background thread with a queue of 8, so an API
+outage does not pause the stream it is reading. The alarm line says the submission is queued and
+the outcome follows as a separate `submission` line. With the queue full, further alarms are
+reported as not submitted and their evidence stays on disk.

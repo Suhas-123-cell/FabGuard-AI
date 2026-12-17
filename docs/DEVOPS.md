@@ -64,113 +64,19 @@ Ports and probes:
 | Worker | 9100 (`FABGUARD_WORKER_METRICS_PORT`, 0 or unset disables) | `GET /livez` (poll-loop progress; 503 when stalled) | `GET /livez` (the Kubernetes readiness probe; the same endpoint as liveness) | `GET /metrics` |
 | UI | 8501 | `GET /_stcore/health` | same | none |
 
-Behaviour the operations depend on (all implemented and covered by tests; see `src/fabguard/observability.py`,
-`worker.py`, `resilience.py`):
+Behaviour the operations depend on, in one line each. The rules, the constants and the edge cases
+are in [RUNTIME.md](RUNTIME.md), one section per row.
 
-- **Logs.** `FABGUARD_LOG_FORMAT=json` writes one JSON object per line to stdout, with `request_id`
-  on request logs. `X-Request-ID` is honoured if it matches `^[A-Za-z0-9._-]{1,128}$`, otherwise
-  generated, and echoed on the response. Every request produces one `fabguard.access` line
-  (`method`, `route`, `status`, `duration_ms`, `client`). Authenticated requests also carry the
-  caller's `subject` and `role`, never the token, so a reviewer's approval or a burst of 401s can be
-  attributed. `client` is the peer address; behind a proxy uvicorn substitutes `X-Forwarded-For`
-  only for peers listed in `FORWARDED_ALLOW_IPS` (default 127.0.0.1), so set that variable to the
-  load balancer's address range or every line shows the load balancer. The ECS API task definition
-  sets it to the public subnet CIDRs (`load_balancer_cidrs`); the Compose file and the Kubernetes
-  manifests do not set it. Bearer tokens, URL
-  passwords and the configured token and key values are redacted from every formatted line.
-  uvicorn's own start-up lines come out before the app factory runs and stay in uvicorn's text
-  format. The API serves no `/docs`, `/redoc` or `/openapi.json`.
-- **Metrics.** `fabguard_http_requests_total{method,route,status}` (route template, never the raw
-  path; a request that matches no route, such as a 404 on an unknown path, is labelled
-  `unmatched`), `fabguard_http_request_duration_seconds`, `fabguard_events_ingested_total{result}`,
-  `fabguard_approvals_total{result}`, `fabguard_investigations_total{outcome}`,
-  `fabguard_investigation_duration_seconds`, `fabguard_deliveries_pending` and
-  `fabguard_worker_last_poll_timestamp_seconds`. `fabguard_deliveries_pending` is the same
-  database-wide number on the API and the worker, so always aggregate it with `max()`.
-- **Shutdown.** On SIGTERM the worker stops claiming work and lets the in-flight investigation run
-  for `FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS` (20). After that it hands the delivery back, without
-  spending an attempt, at the next graph-node boundary, and exits 0. The stop is checked before a
-  node starts; after a node only ownership of the lease is checked, so a finished LLM call is
-  saved to the checkpoint and not made again on the retry. A SIGKILL loses nothing: the
-  lease expires and the delivery is reclaimed, though that spends an attempt. A graph node makes at
-  most one LLM call, and a call that fails after SIGTERM is not retried, so the worst case stop time
-  is the grace period plus one `FABGUARD_LLM_TIMEOUT_SECONDS` (20 + 25 = 45 s with the shipped
-  settings). The worker's stop timeout is 60 s in Compose, Kubernetes and ECS; keep it above that
-  sum if either setting is raised. The API and UI hold no work that outlives a request and use
-  shorter budgets than the worker.
-- **Retries.** A provider outage or a lost database connection releases the delivery with a 15 s
-  delay and no attempt spent, and the retry resumes from the LangGraph checkpoint. Because no attempt
-  is spent, a counter ends it: after 50 such releases of one delivery (about 12 minutes of outage at
-  the 15 s delay) the delivery is dead-lettered. Its revision and incident are marked failed in the
-  same transaction, its `last_error` reads "gave up after 50 infrastructure errors ...", and the
-  worker counts it as `dead`, which `FabGuardInvestigationsFailing` watches. A provider that
-  rejects the credentials or model (HTTP 401, 403, 404) is the same failure for every incident, so
-  it is released the same way but held back for 5 minutes (so 50 releases take about 4 hours), and
-  it never becomes a saved report. A database that refuses the worker's role or lacks a table or
-  column (a missing grant or migration) is treated the same way. Other failures retry with a 5 s backoff that doubles per attempt
-  (5 s, 10 s, 20 s) up to 60 s, and are dead-lettered after 3 attempts; dead-lettering fails the
-  revision and the incident in the same transaction, so the incident accepts a new investigation
-  request (no report is produced). A delivery whose incident is locked by another worker waits 5 s. A worker that finishes after its revision was dead-lettered cannot save a report for it: the save is refused and the revision stays failed.
-  The reverse also holds: if the report was already saved when a later step failed (the worker died
-  between saving the report and completing the delivery, or the database dropped at that moment),
-  closing the delivery finds the saved report and marks the delivery completed, not dead, and the
-  incident keeps its report.
-  The four delays (5 s doubling to a 60 s cap, 5 s contended, 15 s infrastructure, 300 s
-  configuration) are constants in `worker.py`. The lease is renewed at every graph-node boundary, so
-  it only has to outlast one node. A database error while recording an outcome counts as an
-  infrastructure error (the lease expires and the delivery is reclaimed). A lease that expires three
-  times (a worker killed by the OOM killer, for example) is dead-lettered when it is next claimed.
-  After five consecutive infrastructure errors the worker exits 1 so a supervisor restarts it.
-  Domain failures (invalid model output, empty retrieval, the investigation deadline) still become
-  an insufficient-evidence report; a provider outage does not.
-  On Kubernetes that exit is a container crash, so the kubelet restarts it with its own back-off
-  (10 s, doubling to 5 minutes): after a database outage of a minute or two the worker can stay in
-  `CrashLoopBackOff` for minutes after the database is back. It was seen that way once on kind, and
-  recovered at once after `kubectl -n fabguard delete pod -l app.kubernetes.io/component=worker`.
-  The pod also reads Ready until the worker exits, because `/livez` only tracks the poll loop.
-- **Requests.** The API refuses a body over 64 KiB with a 413 before anything reads it (by declared
-  length, and by counting a streamed body); a proxy in front should set its own limit too. The body
-  is parsed after the caller is authenticated and holds the role, so an anonymous caller gets 401
-  whatever it sends. A validation failure is a 422 that names the field and the reason and never
-  echoes the value sent (a NaN or Infinity in a prediction is a 422 like any other bad number). A
-  malformed incident id is a 404 on every incident route, approving a report revision that does not
-  exist is a 404, and approving an older one is a 409 with code `stale_revision`.
-  `GET /v1/incidents?state=&limit=&offset=` (analyst and reviewer) lists incidents newest first, at
-  most 100 a page, so a reviewer can find the ones waiting without knowing an ID; each row carries a
-  `ticket_count`. Incident `state` is `pending`, `investigating`, `review` or `failed` and stays
-  `review` after an approval: the tickets, not the state, record that a report was approved, so
-  "awaiting approval" means state `review` with a `ticket_count` of 0. Idempotency keys share unique
-  columns with keys the server derives from them (`event:<sha256>` for a first revision's request
-  key, `investigation:<sha256>` for an investigation's delivery key), so a caller may not use the
-  prefix `event:` in an investigation request or `investigation:` in an event; either is a 422. A
-  repeated `POST /v1/events` returns the same incident shape as the first call (reports,
-  investigations and tickets included), with `created: false`.
-- **Schema.** `fabguard-init` applies `migrations/*.sql` and indexes the reference corpus under a
-  session advisory lock, so concurrent runs are safe. Run it once, before the API and worker of a
-  new image start: the image needs migration 006. Each script runs once. Its filename and the sha256
-  of the file go into `schema_migrations` (with first and last applied time), and a script recorded
-  with the same hash is skipped on later runs, because even a no-op `ADD COLUMN IF NOT EXISTS`
-  takes an exclusive table lock. If a recorded file has changed since it was applied, `fabguard-init`
-  stops with `MigrationDrift` before running anything; put a schema change in a new numbered file.
-  A script that has to run waits at most 5 s for a table lock (`lock_timeout`) and is retried up to
-  6 times, so a long reader transaction makes init fail with a lock error instead of an `ALTER`
-  queueing behind it and blocking every other query on the table. A database created before the
-  ledger existed has no rows, so its scripts all run once more (they are idempotent SQL) and are
-  recorded; that path is by construction and was not tried on an old database. The worker does not
-  run any DDL at start (the checkpoint tables come from `fabguard-init`), so a worker started
-  against a database that `fabguard-init` never initialised fails instead of creating tables.
-- **Artifacts.** The API and worker read the evidence file the UI replay wrote, so every service
-  that reads artifacts must mount the same volume as the producer. A missing file gives the API a
-  503, not an integrity error.
-- **Database faults in the API.** A lost connection, a timeout or a server shutting down answers
-  503 "runtime database unavailable". Any other database error (a missing grant, table or column,
-  a constraint the code did not expect) answers 500 "runtime database error", because retrying
-  will not help and it should count as a defect. Both are logged with the driver's error class,
-  the first line of its message and the route template; neither response body carries them.
-- **The monitor's submissions.** `fabguard-monitor --submit` posts alarms from one background
-  thread with a queue of 8, so an API outage does not pause the stream it is reading. The alarm
-  line says the submission is queued and the outcome follows as a separate `submission` line. With
-  the queue full, further alarms are reported as not submitted and their evidence stays on disk.
+| Topic | In short | Detail |
+|---|---|---|
+| Retries | An outage or a misconfiguration releases the delivery without spending an attempt (15 s, or 5 minutes for a rejected credential or a missing grant), up to 50 times. Anything else gets 3 attempts with backoff. Then the delivery is dead and the incident failed, with the reason returned by the API. | [Retries and dead-lettering](RUNTIME.md#retries-and-dead-lettering) |
+| Shutdown | On SIGTERM the worker finishes or hands back the investigation in flight within 45 s and exits 0. A SIGKILL loses nothing. | [Shutdown](RUNTIME.md#shutdown) |
+| Requests | Bodies over 64 KiB are refused, bodies are parsed after authentication, invalid input is a 422 that never echoes the value, writes need an idempotency key. An unreachable database is a 503; a database that answers with an error is a 500. | [Requests](RUNTIME.md#requests) |
+| Schema | `fabguard-init` applies each migration once, under a lock, before the API and worker start. An edited migration stops it. The worker runs no DDL. | [Schema and migrations](RUNTIME.md#schema-and-migrations) |
+| Logs | JSON lines on stdout with a request id, the caller's subject and role, and secrets redacted. | [Logs](RUNTIME.md#logs) |
+| Metrics | Request, ingestion, approval and investigation counters and histograms, the pending-delivery gauge and the worker's last-poll timestamp. | [Metrics](RUNTIME.md#metrics) |
+| Artifacts | Every service that reads evidence must mount the producer's volume. | [Artifacts](RUNTIME.md#artifacts) |
+| Monitor | `fabguard-monitor --submit` posts alarms in the background, so an API outage does not pause the stream. | [The monitor's submissions](RUNTIME.md#the-monitors-submissions) |
 
 ## Delivery architecture
 
@@ -211,13 +117,13 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 
 | Layer | Status | Evidence in one line |
 |---|---|---|
-| Container image | **run** | Two Dockerfile targets, `slim` (API, worker, init) and `runtime` (everything, for the UI and the monitor). Both built, hadolint clean, ran in Compose; `runtime` also ran on kind. Built for arm64 on the laptop and for amd64 on GitHub. Trivy found no *fixable* CRITICAL/HIGH in either; it does report CRITICAL and HIGH findings that have no fix yet, the same on both (see [Container image](#container-image)). |
-| Docker Compose | **run** | `make smoke` passed against the live stack, including Prometheus, Alertmanager (delivery of a synthetic alert to the local webhook receiver) and Grafana, on the laptop and in CI. With `SMOKE_CHAOS=1` it passed locally, including a real database outage. |
-| CI (`ci.yml`) | **run** on GitHub | All 8 jobs green on a pushed `main` commit: both image targets built for amd64, the tests with PostgreSQL, the Trivy gate on both images and the Compose smoke test. Each job's command was also run locally. |
+| Container image | **run** | Two Dockerfile targets, `slim` (API, worker, init) and `runtime` (everything, for the UI and the monitor). Both built, hadolint clean, and ran in their roles in Compose and on kind. Built for arm64 on the laptop and for amd64 on GitHub. Trivy found no *fixable* CRITICAL/HIGH in either; it does report CRITICAL and HIGH findings that have no fix yet, the same on both (see [Container image](#container-image)). |
+| Docker Compose | **run** | `make smoke` passed against the live stack, including Prometheus, Alertmanager (delivery of a synthetic alert to the local webhook receiver) and Grafana, on the laptop and in CI. Both ran it with `SMOKE_CHAOS=1`, which stops PostgreSQL and follows the outage through readiness, the alert, its notification and recovery. |
+| CI (`ci.yml`) | **run** on GitHub | All 8 jobs green on a pushed `main` commit: both image targets built for amd64, the tests with PostgreSQL, the Trivy gate on both images and the Compose smoke test with its database outage. Each job's command was also run locally. |
 | Release (`release.yml`) | **unrun** | No tag pushed, so the workflow never ran. Tag-verification logic checked in bash; the CI-success query and the per-platform manifest lookup were run by hand (see [Release](#release)). Nothing built, pushed or attested. |
-| Observability | **run** | Live Prometheus, Alertmanager and Grafana; the alert rules are unit-tested; on real faults, `FabGuardDatabaseUnreachableFromApi` fired and resolved in a `SMOKE_CHAOS=1` run, and `FabGuardWorkerDown` fired on an earlier revision (a worker stopped on purpose). `chaos.yml` has never run on GitHub. |
-| Kubernetes, local overlay | **run** | Deployed on kind on the laptop (replay to approved ticket, NetworkPolicy, HPA, on an earlier revision) and by `k8s.yml` on a GitHub runner (the deploy and probe job passed, and an API restart dropped no requests). |
-| Kubernetes, production overlay | **validated** | Renders, passes kubeconform. Never applied. |
+| Observability | stack **run**; 2 of 15 alerts fired for real | Live Prometheus, Alertmanager and Grafana. All 15 alert rules have unit tests. Two have fired on a real fault: `FabGuardDatabaseUnreachableFromApi` in every smoke run (laptop and CI), and `FabGuardWorkerDown` once, on an earlier revision. The same phase checks that the database alert is the first notification and that a worker-down alert is inhibited while it fires. `Watchdog` always fires; the other 12 rules are covered by unit tests only. |
+| Kubernetes, local overlay | **run** | Deployed on kind on the laptop (replay to approved ticket, NetworkPolicy, HPA, on an earlier revision) and by `k8s.yml` on a GitHub runner (the deploy and probe job passed, and an API restart dropped no requests). The API, the worker and the migration Job run the `slim` image and the UI runs `runtime`; that split ran on the laptop and on the runner. |
+| Kubernetes, production overlay | **validated** | Renders, passes kubeconform and a Trivy policy scan. Never applied. |
 | AWS Terraform | **validated** | fmt, validate, a mock-provider apply (`terraform test`), tflint, Checkov and Trivy config. Never applied. |
 | `terraform.yml`, `k8s.yml`, `codeql.yml` | **run** on GitHub | Green on a pushed `main` commit. `terraform.yml` never plans or applies. |
 | `deploy-aws.yml` | **unrun** | actionlint only. Needs an AWS account and `AWS_DEPLOY_ROLE_ARN`. |
@@ -225,53 +131,54 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 
 ### Last verified
 
-Every row in the two tables below was observed on one commit, **`8644876`** (2026-12-17), the last
+Every row in the two tables below was observed on one commit, **`6d25864`** (2026-12-17), the last
 commit that changed code, workflows or infrastructure. The laptop is Apple Silicon (aarch64) with
-Colima, Python 3.12 and uv, and its checks ran on a clean checkout of that commit; the amd64 results
-are GitHub's.
+Colima, Python 3.12 and uv; the amd64 results are GitHub's. `git status` was clean when the laptop
+run started, and only documentation was edited in the working tree while it ran.
 
-A commit cannot contain evidence about itself, so the commit that adds this page is not `8644876`
-and is not covered by these rows. Commits after `8644876` changed documentation only. If
-`git log 8644876..HEAD --stat` shows anything else, this section is out of date for those files.
+A commit cannot contain evidence about itself, so the commit that adds this page is not `6d25864`
+and is not covered by these rows. Commits after `6d25864` changed documentation only. If
+`git log 6d25864..HEAD --stat` shows anything else, this section is out of date for those files.
 
-**GitHub Actions, on `8644876`.**
+**GitHub Actions, on `6d25864`.**
 
 | Workflow | Run | Result |
 |---|---|---|
-| CI | [49990462496](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/49990462496) | success, all 8 jobs |
-| CI, tests | same run | 382 passed, 3 skipped, 78.86% branch coverage (floor 73%) |
-| CI, smoke (linux/amd64) | same run, job 154094396711 | SMOKE TEST PASSED (77 checks) |
-| CI, Trivy gate | same run, job 154094396772 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
-| Terraform | [49990462574](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/49990462574) | success, all 5 jobs |
-| Terraform, mock apply | same run | `terraform test`: 4 passed, 0 failed |
+| CI | [50069114288](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114288) | success, all 8 jobs |
+| CI, tests | same run | 404 passed, 3 skipped, 78.90% branch coverage (floor 73%) |
+| CI, smoke with a database outage (linux/amd64) | same run, job 154362139144 | SMOKE TEST PASSED (95 checks) |
+| CI, Trivy gate | same run, job 154362139143 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
+| Terraform | [50069114274](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114274) | success, all 5 jobs |
+| Terraform, mock apply | same run | `terraform test`: 5 passed, 0 failed |
 | Terraform, Checkov | same run | 445 passed, 0 failed, 29 skipped |
-| Kubernetes | [49990462676](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/49990462676) | success: render and validate, then deploy to kind |
-| Kubernetes, rollout | same run, job 154092721987 | 2650 requests during an API restart, none failed |
-| CodeQL | [49990462646](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/49990462646) | success: python and actions |
-| Dependabot Updates | [49990655940](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/49990655940) | success |
-| Release, AWS deploy, chaos | none | never run |
+| Kubernetes | [50069114461](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114461) | success: render, validate and policy scan, then deploy to kind |
+| Kubernetes, two images | same run, job 154359880690 | on upgrade the migration Job, the API and the worker moved to the new `slim` tag and the UI to the new `runtime` tag |
+| Kubernetes, rollout | same job | 2583 requests during an API restart, none failed |
+| CodeQL | [50069114309](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069114309) | success: python and actions |
+| Dependabot Updates | [50069373054](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50069373054) and two more | success |
+| Release, AWS deploy | none | never run |
 
-**Laptop, on `8644876`.**
+**Laptop, on `6d25864`.**
 
 | Check | Command | Result |
 |---|---|---|
-| Tests with PostgreSQL | `make test-pg` | 384 passed, 1 skipped, 78.91% branch coverage |
-| Tests without PostgreSQL | `uv run pytest -q` | 344 passed, 41 skipped |
-| Lint | `make lint` | no findings; 16 pinned images agree |
+| Tests with PostgreSQL | `make test-pg` | 406 passed, 1 skipped, 78.95% branch coverage |
+| Tests without PostgreSQL | `uv run pytest -q` | 366 passed, 41 skipped |
+| Lint | `make lint` | no findings (ruff, mypy on 15 files, shellcheck, actionlint, hadolint); 16 pinned images agree |
 | Compose files | `docker compose config -q`, alone and with `compose.ui-approve.yaml` | both valid |
-| Observability | `make obs-validate` | 15 rules, rule tests pass, `amtool` accepts the config, 36 queries ok |
+| Observability | `make obs-validate` | 15 rules, rule tests pass, `amtool` accepts the config (2 inhibit rules), 36 queries ok |
 | Compose smoke test | `make smoke` | SMOKE TEST PASSED (77 checks) |
-| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (92 checks) |
+| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (95 checks) |
 | Image targets | `scripts/check_images.sh` on `slim` and `runtime` | passed |
 | Image vulnerability gate | `make scan`, both images | no fixable CRITICAL or HIGH |
-| Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 71 HIGH in each |
+| Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 75 HIGH in each |
 | Image SBOM | `make scan SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0` | CycloneDX 1.7, 202 components |
 | Dependency audit | `make audit` | no known vulnerabilities, 4 advisories ignored |
-| Secret scan | `make secrets` | no leaks in the history |
-| Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 4 passed |
+| Secret scan | `make secrets` | no leaks in the history (118 commits) |
+| Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 5 passed |
 | Terraform lint | `tflint --recursive` (0.66.0) | no issues |
 | Terraform scanners | Checkov 3.4.15; Trivy 0.77.0 config | 445 passed, 0 failed, 29 skipped; 0 HIGH or CRITICAL |
-| Kubernetes manifests | `make k8s-validate` | 27 resources valid in each of base, local, production; 7 in the monitoring example |
+| Kubernetes manifests | `make k8s-validate` | 27 resources valid in each of base, local, production; 7 in the monitoring example; no HIGH or CRITICAL policy finding |
 
 **How to read the rows.**
 
@@ -281,25 +188,32 @@ and is not covered by these rows. Commits after `8644876` changed documentation 
   which CI does not have (3 skipped there); the laptop has them and skips only the `bge` embedder
   test. Without PostgreSQL the PostgreSQL-gated tests skip too. Every test uses the offline LLM
   provider.
-- The Trivy gate passes `--ignore-unfixed`: "no fixable" is not an empty report. The 73 findings
-  without a fix are Debian 12.15 packages (64 `affected`, 8 `fix_deferred`, 1 `will_not_fix`); see
-  [Container image](#container-image).
-- The chaos run stops PostgreSQL: `/readyz` answers 503 while `/livez` stays 200,
-  `FabGuardDatabaseUnreachableFromApi` goes pending, then firing, reaches the webhook, and the
-  receiver is told it resolved after PostgreSQL returns. The Alertmanager inhibit rules were in
-  place for this run; no inhibited alert was observed, because none of the symptom alerts fires
-  within the phase.
+- The Trivy gate passes `--ignore-unfixed`: "no fixable" is not an empty report. The 77 findings
+  without a fix are Debian 12.15 packages (68 `affected`, 8 `fix_deferred`, 1 `will_not_fix`); see
+  [Container image](#container-image). The count moves with the vulnerability database: the same
+  Debian layer read 71 HIGH earlier the same day.
+- The outage phase stops PostgreSQL: `/readyz` answers 503 while `/livez` stays 200,
+  `FabGuardDatabaseUnreachableFromApi` goes pending, then firing, and reaches the webhook; no
+  `FabGuardWorkerDown` notification arrives before it; a worker-down alert posted to Alertmanager
+  is reported as inhibited and is not delivered; and the receiver is told the database alert
+  resolved after PostgreSQL returns. 18 of the 95 checks belong to this phase.
 - `terraform test` applies `envs/dev` against mock providers. It is not a plan and not AWS; see
   [AWS (Terraform)](#aws-terraform).
 - `make secrets` reads the git history, not the working tree.
 - The four ignored advisories are for orjson, each with its reason in the `audit` target.
 
-**Observed before `8644876` and not repeated on it.** These are history, not current evidence:
+**Observed before `6d25864` and not repeated on it.** These are history, not current evidence:
 
+- The two-image install on a laptop kind cluster, on the tree that became `0fab33b`, two commits
+  earlier (`6d25864` changed no manifest and no script it uses): install, the two-image upgrade,
+  the `IMAGE`-only fallback, the worker's metrics endpoint from the `slim` image, and
+  `rollout-test.sh` (2549 requests, none failed). GitHub's run above is on `6d25864`.
+- Three checks that a check can fail, each on a modified copy: the manifest policy scan (a copy of
+  the API Deployment without its security context failed with KSV-0014), `check_pins.py` outside a
+  git checkout (a `git archive` export passed), and the two graph tests for a lease lost during a
+  node (both fail when the post-node ownership check is removed).
 - A real worker-down outage (`FabGuardWorkerDown` fired about 135 s after a worker was stopped).
 - The full manual kind exercise: replay to ticket, NetworkPolicy, Pod Security, HPA, SIGTERM.
-- A laptop kind deploy with `rollout-test.sh` (1073 requests, none failed), before the three
-  database roles.
 - An offline `terraform plan` of `envs/dev` (137 resources for the defaults), before the mirror
   repository was added.
 - The README's "See alarm to ticket without the dataset" recipe by hand (`make smoke` runs the same
@@ -309,8 +223,8 @@ and is not covered by these rows. Commits after `8644876` changed documentation 
   `release.yml` (against a public multi-arch image), and the AWS CLI image running as uid 10001 on
   a read-only root filesystem.
 
-**Not run at all:** `release.yml`, `deploy-aws.yml` and `chaos.yml` on GitHub; anything against an
-AWS account; any run against a real LLM provider; a gitleaks scan of the working tree.
+**Not run at all:** `release.yml` and `deploy-aws.yml` on GitHub; anything against an AWS account;
+any run against a real LLM provider; a gitleaks scan of the working tree.
 
 ## Container image
 
@@ -323,9 +237,10 @@ scipy, scikit-learn) and their exclusive dependencies, 29 packages in all, plus 
 exactly those three modules in a `docker run` and asserts the excluded packages are absent from
 `slim` and importable in `runtime`; the CI image job runs it on every build. Compose runs `slim`
 for `init`, `api`, `worker` and `alert-sink` and `runtime` for `ui` and `monitor`, and the release
-publishes both (`<version>` and `<version>-slim`) after testing them in those roles. Kubernetes and
-ECS still run `runtime` for every workload (moving them to `slim` means a second image in ECR, the
-overlays and the deploy workflow). The builder runs
+publishes both (`<version>` and `<version>-slim`) after testing them in those roles. The Kubernetes
+manifests use the same split (`slim` for the API, the worker and the migration Job, `runtime` for
+the UI). ECS still runs `runtime` for every task; moving it to `slim` means a second ECR repository
+and a second build in the deploy workflow. The builder runs
 `uv sync --frozen --no-dev --no-editable`: every runtime dependency comes from `uv.lock` with its
 sha256 checked. `uv.lock` does not record build requirements, and the project itself is built from
 source in an isolated environment, so `pyproject.toml` pins the build backend and its dependencies
@@ -373,13 +288,24 @@ fail only on CRITICAL or HIGH findings that already have a fixed version; "clean
 that. Without the filter, Trivy 0.77.0 reports CRITICAL and HIGH findings on the local arm64
 `runtime` image, and the same on `slim` (the Debian layer is shared), none with a fix in Debian 12;
 the counts are in [Last verified](#last-verified). CRITICAL: `libsqlite3-0`
-CVE-2025-7458 and `zlib1g` CVE-2023-45853, and HIGH findings in the Kerberos libraries (14 each in
-four packages), `libsqlite3-0`, `dpkg`, `gzip`, `libacl1`, `libncursesw6`, `libtinfo6`,
+CVE-2025-7458 and `zlib1g` CVE-2023-45853, and HIGH findings in the Kerberos libraries (15 each in
+four packages), `libsqlite3-0` (5), `dpkg`, `gzip`, `libacl1`, `libncursesw6`, `libtinfo6`,
 `libsystemd0`, `libudev1`, `ncurses-base`, `ncurses-bin` and `perl-base`. The number depends on the
-database date. The package breakdown is from an earlier run on the same image content. They come from the Debian base layer, not from the Python dependencies (pip-audit
+database date; this breakdown is from the run in Last verified. They come from the Debian base layer, not from the Python dependencies (pip-audit
 reports none). Nothing is suppressed in a `.trivyignore`, so the gate rechecks them whenever
-Debian ships a fix. In the image the Kerberos libraries are depended on by `libtirpc3`; whether any affected code
-path is reachable from FabGuard was not analysed, and no package was removed to shrink the list. The
+Debian ships a fix. No package was removed to shrink the list.
+
+The two CRITICAL findings were read against what the image contains and what FabGuard does:
+
+| Finding | What it needs | In this image |
+|---|---|---|
+| `zlib1g` CVE-2023-45853 | A caller of MiniZip's `zipOpenNewFileInZip4_64` given a long filename, comment or extra field. MiniZip is a contrib directory of zlib, not part of the library. | Debian does not build MiniZip into `zlib1g` (its tracker marks the bookworm package "ignored: contrib/minizip not built"), and the image has no `libminizip` package. Python's `zipfile`, which `fabguard.ims` uses to read a dataset archive, is its own implementation on top of zlib's inflate. The vulnerable function is not in the image. |
+| `libsqlite3-0` CVE-2025-7458 | An attacker who can run SQL of their choosing: a crafted `SELECT` with a very large number of `ORDER BY` expressions (SQLite 3.39.2 to 3.41.1; the image has 3.40.1). | The library is present, because Python's `sqlite3` module links it. Every deployment here runs PostgreSQL; SQLite is used by the unit tests only. No route, UI control or command takes SQL from a caller: storage runs SQLAlchemy statements with bound parameters. Reaching it needs an operator to point `FABGUARD_DATABASE_URL` at SQLite and a way to supply SQL, and no such way exists in the code. |
+
+That is a reading of the advisories and the code, not a proof, and it covers these two only. The
+HIGH findings were not analysed: in the image the Kerberos libraries are depended on by `libtirpc3`,
+and whether any affected path in them, or in the other packages, is reachable from FabGuard is not
+known. The
 `audit` target
 ignores four orjson advisories, PYSEC-2026-4403 to 4406, that have no fixed release. orjson is
 required by langsmith and is imported at runtime (langchain-core loads langsmith), but no FabGuard
@@ -468,8 +394,8 @@ the test read the rule list once and failed 2 of 4
 runs because Prometheus had not yet evaluated every rule group; it now polls until all rules report
 health `ok`. Alertmanager's delivery is checked for a synthetic alert posted to it, and the
 `SMOKE_CHAOS=1` phase checks that Prometheus's own rule firing reaches the webhook (see
-[Observability](#observability)); the default smoke test, including the CI job, does not run that
-phase. On an earlier revision a worker stopped on purpose exited 0 and `FabGuardWorkerDown` fired
+[Observability](#observability)). Plain `make smoke` leaves that phase out; the CI job sets
+`SMOKE_CHAOS=1`. On an earlier revision a worker stopped on purpose exited 0 and `FabGuardWorkerDown` fired
 about 135 s later. Not covered: a Linux developer host with a bind-mounted `runs/` (the
 Linux uid case was simulated on a VM-local directory owned by uid 1001), `docker compose up
 --no-build` against a registry image, and a browser session against the UI (it was driven through
@@ -489,21 +415,22 @@ Known gaps in this layer:
 
 ## Continuous integration
 
-**What exists.** `.github/workflows/ci.yml` (`CI`), on push to `main`, pull requests and manual
-dispatch. Workflow permissions are `{}` with per-job grants, every action is pinned to a full commit
+**What exists.** `.github/workflows/ci.yml` (`CI`), on push to `main`, pull requests, manual
+dispatch and a weekly schedule (Mondays 03:17 UTC). The weekly run is for what changes while the
+code does not: a new advisory against a locked dependency, a new fixable finding in the image. Workflow permissions are `{}` with per-job grants, every action is pinned to a full commit
 SHA with the version in a comment, jobs have timeouts, and a newer push cancels a superseded
 pull-request run. Jobs:
 
 | Job | What it runs | Local equivalent |
 |---|---|---|
-| `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), shellcheck, actionlint, hadolint, `docker compose config --quiet`, the repeated-pins check | `make lint`, `make lint-pins`, plus `docker compose --env-file /dev/null config -q` for the compose step |
+| `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), mypy on the 15 runtime modules listed in `pyproject.toml` (inside the `make lint-py` step, whose label names only ruff), shellcheck, actionlint, hadolint, `docker compose config --quiet`, the repeated-pins check | `make lint`, `make lint-pins`, plus `docker compose --env-file /dev/null config -q` for the compose step |
 | `secrets` | gitleaks over the full history with `.github/gitleaks.toml` | `make secrets` |
 | `test` | pytest with branch coverage against a pgvector service container, fail under 73% | `make test-pg` |
 | `observability` | promtool config, rules and rule unit tests; `amtool check-config` on the Alertmanager config; dashboard and alert queries checked against the real metric classes | `make obs-validate` |
 | `audit` | pip-audit of the locked runtime dependencies | `make audit` |
 | `image` | Buildx build of both Dockerfile targets (`runtime` and `slim`), linux/amd64, GitHub Actions layer cache, `scripts/check_images.sh` on the pair, both saved as artifacts | `make build`, `docker build --target slim`, `scripts/check_images.sh` |
 | `scan` | Trivy 0.77.0 on the `runtime` image: SARIF to code scanning (not for fork PRs), then fail on fixable CRITICAL/HIGH; the same gate on the `slim` image | `make scan`, `make scan SCAN_TAR=...` |
-| `smoke` | loads both images and runs `scripts/smoke_test.sh` | `make smoke` |
+| `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery | `SMOKE_CHAOS=1 make smoke` |
 
 Also: `.pre-commit-config.yaml` (ruff, hygiene hooks, gitleaks; `pre-commit install` to use it),
 `.github/dependabot.yml` (uv, github-actions, docker, docker-compose and Terraform, weekly and
@@ -516,8 +443,13 @@ targets (`lint-shell`, `lint-workflows`, `lint-docker`, `obs-validate`, `tf-vali
 the checkout; outside CI they first check that Docker can see it and stop with a message that
 says so if it cannot (Colima and Lima share only `$HOME` by default).
 
-`.github/workflows/chaos.yml` runs the `SMOKE_CHAOS=1` smoke test weekly (Mondays 03:17 UTC) and on
-manual dispatch. It has never run on GitHub.
+The database-outage phase used to live in a separate weekly workflow that never ran, because its
+alert waited 3 minutes. The alert now waits 1 minute, the phase takes about 3, and it runs in the
+`smoke` job on every push and pull request.
+
+mypy checks the runtime modules, not the whole tree: `follow_imports = "silent"` and
+`ignore_missing_imports` keep it to FabGuard's own code, and the tests, `app.py` and the training
+and evaluation modules are not in its file list.
 
 **Status: run on GitHub.** `ci.yml` ran on a pushed `main` commit and all eight jobs
 passed (the run, the commit and the numbers are in [Last verified](#last-verified)): the amd64 build
@@ -587,21 +519,44 @@ passed. It was shown to reject a bad metric and a bad label.
 only the `Watchdog` (which always fires) was active on a healthy stack, every dashboard query
 evaluated, and Grafana served the provisioned dashboard. All 15 alerts have promtool unit tests (a
 series that must fire and one that must not). Two also fired for real. `FabGuardDatabaseUnreachableFromApi`
-went pending, then firing, reached Alertmanager and the webhook, and resolved after PostgreSQL came
-back, in the `SMOKE_CHAOS=1` phase of `make smoke` (one local run; Last verified).
-`FabGuardWorkerDown` fired about 135 s after a worker was stopped on purpose, on an earlier revision. `Watchdog` fires on every stack and the smoke test requires it. No other rule has
-been exercised by a real fault. The chaos phase is not part of the CI smoke job; `chaos.yml` runs it
-weekly and on demand, but has never run on GitHub. `FabGuardReadinessFailing` now evaluates the last
-minute of 503s, so it clears about a minute after the last one (it is covered by promtool cases only). The Streamlit UI exports no metrics, so no
-alert watches it. The thresholds are starting points for a demo-sized deployment, not tuned against
-traffic. One database outage raises several alerts, so Alertmanager inhibits the symptoms while a
-cause is firing: `FabGuardDatabaseUnreachableFromApi` or `FabGuardReadinessFailing` suppresses
-`FabGuardInfrastructureErrors`, `FabGuardRestartLoop`, `FabGuardWorkerStalled`,
-`FabGuardHighServerErrorRate` and `FabGuardDeliveriesNotDraining`, and the first also suppresses the
-second. Inhibited alerts stay visible in Prometheus and in the Alertmanager UI. `amtool` accepts the
-configuration and the chaos phase still delivered the cause alert with the rules in place; that a
-symptom is actually withheld was not observed, because the chaos phase ends before any of them
-fires. Alertmanager runs, and the smoke test checks that Prometheus has discovered it and that a
+goes pending, then firing, reaches Alertmanager and the webhook, and resolves after PostgreSQL comes
+back, in the `SMOKE_CHAOS=1` phase of the smoke test, which the CI smoke job runs on every push
+(Last verified). `FabGuardWorkerDown` fired about 135 s after a worker was stopped on purpose, on an
+earlier revision. `Watchdog` fires on every stack and the smoke test requires it. The other 12 rules
+have not been exercised by a real fault. `FabGuardReadinessFailing` evaluates the last minute of
+503s, so it clears about a minute after the last one (it is covered by promtool cases only). The
+Streamlit UI exports no metrics, so no alert watches it. The thresholds are starting points for a
+demo-sized deployment, not tuned against traffic.
+
+**One outage, one page.** A database outage raises several alerts, so Alertmanager inhibits the
+symptoms while a cause is firing:
+
+| While this fires | These are not sent |
+|---|---|
+| `FabGuardDatabaseUnreachableFromApi` or `FabGuardReadinessFailing` | `FabGuardWorkerDown`, `FabGuardInfrastructureErrors`, `FabGuardRestartLoop`, `FabGuardWorkerStalled`, `FabGuardHighServerErrorRate`, `FabGuardDeliveriesNotDraining` |
+| `FabGuardDatabaseUnreachableFromApi` | `FabGuardReadinessFailing` |
+
+An inhibit rule can only hold back an alert that fires after its source. The worker exits after five
+database errors, so its target is down within seconds of the database, and `FabGuardWorkerDown`
+waits 2 minutes. `FabGuardDatabaseUnreachableFromApi` therefore waits 1 minute, which makes the
+cause the first notification. Inhibited alerts stay visible in Prometheus and in the Alertmanager
+UI, and they are sent as usual when the cause is something else (a worker that dies by itself still
+raises `FabGuardWorkerDown`).
+
+The smoke test's outage phase checks both halves on a real outage. When the database alert has been
+delivered, no `FabGuardWorkerDown` notification may have reached the receiver. Then a worker-down
+alert is handed to Alertmanager while the database alert is firing: Alertmanager must report it as
+suppressed, naming the alert that inhibits it, and it must not be delivered in the next 20 seconds.
+That second alert is posted by the test, because the outage is ended before the real one's 2 minutes
+are up; the inhibition it exercises is the shipped rule. The other five symptom alerts are in the
+same rule and were not observed being withheld.
+
+`FabGuardRestartLoop` counts changes of the process start time, which needs the process to be
+scraped after each restart. A worker that dies within seconds of starting never is (in one outage
+it restarted 12 times and the rule saw 2), so the rule also fires when the target goes down and
+comes back three times. Both counts are a floor, not the number of restarts.
+
+Alertmanager runs, and the smoke test checks that Prometheus has discovered it and that a
 synthetic alert handed to Alertmanager reaches the `alert-sink` webhook. The receiver is that local
 sink, so nothing leaves the machine and **no person is notified**: an e-mail, Slack or PagerDuty
 target needs credentials this repository cannot ship. Alerts are visible in Prometheus, Alertmanager
@@ -620,11 +575,12 @@ managed database, external Secret, ReadWriteMany storage, an ingress for `/v1` o
 `.github/workflows/k8s.yml` validates the manifests and deploys to a kind cluster on a runner.
 
 ```bash
-make k8s-validate                                  # kustomize build + kubeconform, all three; needs kubectl
+make k8s-validate                 # kustomize build, kubeconform and a Trivy policy scan; needs kubectl
 
-docker build -t fabguard-ai:kind .
+docker build -t fabguard-ai:kind .                          # the UI
+docker build --target slim -t fabguard-ai:kind-slim .       # the API, the worker, the migration Job
 kind create cluster --name fabguard-k8s
-kind load docker-image fabguard-ai:kind --name fabguard-k8s
+kind load docker-image fabguard-ai:kind fabguard-ai:kind-slim --name fabguard-k8s
 kubectl apply -k deploy/k8s/overlays/local
 kubectl -n fabguard wait --for=condition=complete job/fabguard-init --timeout=300s
 kubectl -n fabguard port-forward svc/fabguard-api 28000:8000     # any free port
@@ -635,7 +591,15 @@ kind delete cluster --name fabguard-k8s
 The full sequence, including the replay and approval, is in [deploy/k8s/README.md](../deploy/k8s/README.md).
 To install or upgrade with the migration Job ordered before the Deployments (a plain `kubectl apply -k`
 fails on the immutable Job yet still rolls the Deployments), use
-`deploy/k8s/hack/deploy.sh [overlay]`; set `IMAGE` to override the image.
+`deploy/k8s/hack/deploy.sh [overlay]`; set `IMAGE` (the UI) and `SLIM_IMAGE` (everything else) to
+override the images. With only `IMAGE` set, every container gets it.
+
+The base names two images, `ghcr.io/suhas-123-cell/fabguard-ai` for the UI and a second name,
+`...fabguard-ai-slim`, that exists only for overlays to replace. The local overlay maps them to
+`fabguard-ai:kind` and `fabguard-ai:kind-slim`. The production overlay maps both to the release
+repository **by digest**, which is what the release scans, tests and attests; a tag can be moved.
+`make k8s-validate` also runs Trivy's Kubernetes policies over the manifests and fails on a HIGH or
+CRITICAL finding (removing `readOnlyRootFilesystem` from a copy of the API Deployment made it fail).
 
 **Status.** `make k8s-validate` is **run** (Last verified): base, local and production render and pass
 kubeconform against Kubernetes 1.34 schemas (27 resources each; the monitoring example renders 7). The local overlay was **run** on
@@ -650,13 +614,16 @@ completed, api, worker and ui rolled out, 1073 requests during an API restart, n
 repeated on the laptop since the three-role change), and
 the same two scripts on a GitHub runner on every push that touches the manifests (the latest run
 and its request count are in [Last verified](#last-verified); it is on the tree with the three
-database roles and the `wait_for_db.py` schema gate). Those runs do not repeat the replay-to-ticket, NetworkPolicy, Pod Security,
+database roles, the `wait_for_db.py` schema gate and the two images). The two-image install was
+also run on a laptop kind cluster: install, an upgrade that moved the migration Job, the API and the
+worker to a new `slim` tag and the UI to a new `runtime` tag, the `IMAGE`-only fallback, and
+`rollout-test.sh` (Last verified). Those runs do not repeat the replay-to-ticket, NetworkPolicy, Pod Security,
 HPA or SIGTERM checks. The production overlay is **unrun**: it has never been applied, EFS, ingress-nginx, cert-manager and
 the External Secrets flow are untested, and every `REPLACE` marker is a placeholder.
 
 A database outage looks different here than under Compose: the worker exits 1 after five
 consecutive infrastructure errors, and the kubelet's crash back-off (up to 5 minutes) then delays
-its return after the database is back (see Retries above).
+its return after the database is back (see [Retries](RUNTIME.md#retries-and-dead-lettering)).
 
 Limits: kind has one node, so more than one worker or API replica across nodes, ReadWriteOnce
 sharing and topology spread were not exercised. The artifacts PVC is ReadWriteOnce locally and
@@ -901,9 +868,9 @@ response finds its lines.
 | Alert (severity) | What it means | First three things to do |
 |---|---|---|
 | `FabGuardApiDown` (critical) | The API target has not answered scrapes for 2 minutes. `/livez` does not touch the database, so this is the process, not the database. | 1. `docker compose ps api` and the exit code. 2. `docker compose logs api` for a traceback or an OOM kill. 3. Restart it; if it crash-loops, check that `init` completed and the database is up. |
-| `FabGuardWorkerDown` (critical) | The worker target is gone for 2 minutes. No investigations run and deliveries pile up. | 1. `docker compose ps worker`. 2. Logs: the last "worker result" line, and whether it exited 1 after repeated infrastructure errors. 3. Restart it. A killed worker loses nothing; its lease expires and the delivery is reclaimed. |
+| `FabGuardWorkerDown` (critical) | The worker target is gone for 2 minutes. No investigations run and deliveries pile up. Not sent while a database alert is firing: the worker exits after five database errors, so in a database outage it is a symptom. | 1. Rule out the database first (`/readyz`, `docker compose ps postgres`). 2. `docker compose ps worker`. 3. Logs: the last "worker result" line, and whether it exited 1 after repeated infrastructure errors; then restart it. A killed worker loses nothing; its lease expires and the delivery is reclaimed. |
 | `FabGuardReadinessFailing` (critical) | `/readyz` or `/health` has been returning 503 (rate over the last minute above zero) continuously for 5 minutes: `event_deliveries` could not be queried within 3 seconds. It clears about a minute after the last 503, so an outage that is already over does not page. | 1. `docker compose ps postgres` and `pg_isready`. 2. Connection limits, disk and, on AWS, failover state. 3. Confirm `fabguard-init` ran (`docker compose logs init`). |
-| `FabGuardDatabaseUnreachableFromApi` (critical) | The API is up but has stopped reporting `fabguard_deliveries_pending`, which is omitted when the database does not answer in 2 seconds. Fires even if nothing calls `/readyz`. | Same three as `FabGuardReadinessFailing`; the API's own `/readyz` will show 503. |
+| `FabGuardDatabaseUnreachableFromApi` (critical) | The API is up but has stopped reporting `fabguard_deliveries_pending`, which is omitted when the database does not answer in 2 seconds, for 1 minute. Fires even if nothing calls `/readyz`. It is meant to be the first page of a database outage and holds back the worker and symptom alerts. | Same three as `FabGuardReadinessFailing`; the API's own `/readyz` will show 503. |
 | `FabGuardHighServerErrorRate` (warning) | More than 5% of requests failed with 5xx for 10 minutes (and at least 0.05 requests/s, so one error on an idle API stays quiet). | 1. `sum by (route, status) (rate(fabguard_http_requests_total{status=~"5.."}[5m]))` to find the route. 2. Search the logs for that route at ERROR and use a `request_id` from a failed response. 3. A 503 mix points at the database being unreachable; a 500 mix at a code defect or at a database that answers but refuses the query (a missing grant or migration; the log line carries the driver's error class); check the latest deploy. |
 | `FabGuardHighLatencyP95` (warning) | API p95 above 1 s for 10 minutes. | 1. `histogram_quantile` per route over `sum by (le, route)` to find which route. 2. Database load and slow queries (ingest and approve are synchronous writes). 3. API CPU throttling and memory. |
 | `FabGuardInvestigationsFailing` (warning) | `failed` or `dead` investigations above about 3 per 10 minutes. `failed` retries; `dead` used all 3 attempts, or was released 50 times by infrastructure errors, and failed closed with no report. | 1. Worker logs for "investigation attempt failed" (error class only). 2. The LLM provider: quota or malformed responses (timeouts and a rejected key show as `infrastructure_error`, see `FabGuardInfrastructureErrors`). 3. Database errors. |
@@ -914,20 +881,19 @@ response finds its lines.
 | `Watchdog` (none) | Always firing by design: the heartbeat. Alertmanager sends it to its own receiver about every minute. Its absence, not its presence, is the signal. | 1. Compose: `GET /watchdog` on the `alert-sink` shows the count and the age of the last one. 2. If it stopped, Prometheus, Alertmanager or the route between them is down: check `FabGuardMonitoringTargetDown` and `docker compose ps prometheus alertmanager`. 3. Nothing pages on its absence in this repository; a real deployment needs a dead-man's-switch service. Never silence it. |
 | `FabGuardMonitoringTargetDown` (critical) | The `prometheus` or `alertmanager` scrape target has been down for 2 minutes. A dead Alertmanager cannot deliver this alert. | 1. `docker compose ps prometheus alertmanager`, or the pods in the monitoring namespace. 2. Their logs. 3. Restart; the Watchdog stopping is what catches a dead Alertmanager. |
 | `FabGuardTargetMissing` (critical) | Prometheus has no `up` series at all for the API or the worker for 5 minutes (the `== 0` alerts cannot see a target that service discovery dropped). | 1. Prometheus > Status > Targets. 2. A renamed service, a scaled-to-zero Deployment or a broken relabel rule. 3. The scrape configuration. |
-| `FabGuardRestartLoop` (warning) | The API or the worker process start time changed 3 or more times in 15 minutes: a crash loop, OOM kills or failing liveness probes. A worker that exits after five infrastructure errors looks like this. | 1. `docker compose ps` (`Restarting`) and `logs --previous`, or `kubectl -n fabguard describe pod` (Last State, Exit Code). 2. The database and the LLM provider. 3. A loop that dies before it can be scraped shows only as `FabGuardApiDown` or `FabGuardWorkerDown`. |
+| `FabGuardRestartLoop` (warning) | In 15 minutes the API or the worker process start time changed 3 or more times, or its target went down and came back 3 times (which is what a loop looks like when the process dies before it is scraped): a crash loop, OOM kills or failing liveness probes. Both counts are a floor. A worker that exits after five infrastructure errors looks like this. | 1. `docker compose ps` (`Restarting`) and `logs --previous`, or `kubectl -n fabguard describe pod` (Last State, Exit Code). 2. The database and the LLM provider. 3. If only the second count is rising, the process dies within seconds of starting: read its first log lines. |
 
 The Streamlit UI exports no metrics, so no alert watches it. These runbooks were written from the
 code and the rules. Two paths were followed through a real outage: the worker-down path (a worker
-stopped on purpose, on an earlier revision) and the database-unreachable path (the `SMOKE_CHAOS=1`
-phase; Last verified).
+stopped on purpose, on an earlier revision) and the database-unreachable path (the outage phase of
+the smoke test, on every CI run; Last verified).
 
 ## Not here
 
 - Nothing has been applied to an AWS account. No ECS task, RDS instance or ALB from this repository
   has ever existed. The cost figure is an unverified estimate.
-- Three workflows have never run: `release.yml` (no tag was pushed), `deploy-aws.yml` (no AWS
-  account; it does nothing without `AWS_DEPLOY_ROLE_ARN`) and `chaos.yml` (weekly and on demand; the
-  same script was run locally). `ci.yml`, `codeql.yml`, `k8s.yml`,
+- Two workflows have never run: `release.yml` (no tag was pushed) and `deploy-aws.yml` (no AWS
+  account; it does nothing without `AWS_DEPLOY_ROLE_ARN`). `ci.yml`, `codeql.yml`, `k8s.yml`,
   `terraform.yml` and the Dependabot configuration ran on GitHub on `main` ([Last verified](#last-verified)).
 - No branch protection, ruleset or `dev` GitHub Environment exists, so `CODEOWNERS` and the deploy
   gates are not enforced ([GitHub settings not configured](#github-settings-not-configured)).
@@ -944,16 +910,17 @@ phase; Last verified).
 - No production traffic, no load test, and no SLOs measured. Alert thresholds and task sizes are
   untuned starting points.
 - Alertmanager's only receiver is the local `alert-sink` webhook, and there is no log aggregation or
-  tracing backend. Nothing pages anyone. The rule-firing path to the webhook (`SMOKE_CHAOS=1`) was
-  run locally (Last verified); it is not in the per-push CI. The inhibit rules were validated with
-  `amtool`; an alert actually being withheld was not observed.
+  tracing backend. Nothing pages anyone. Of the six symptom alerts the inhibit rules hold back,
+  only `FabGuardWorkerDown` was observed being withheld, and that one was posted by the test.
+  Thirteen of the 15 alert rules have never fired on a real fault.
 - The Kubernetes production overlay is a sketch that has never been applied. kind ran one node;
   multi-node behaviour and multiple worker replicas were not tested.
 - No amd64 build or run was made on this machine (aarch64 only). The amd64 image was built, scanned
   and smoke-tested only by GitHub Actions, and the multi-arch build in `release.yml` (amd64 and arm64
   under QEMU) has not run.
-- The 2 CRITICAL and 71 HIGH Debian findings without a fix are accepted, not suppressed or analysed
-  for reachability (see [Container image](#container-image)).
+- The 2 CRITICAL and 75 HIGH Debian findings without a fix are accepted, not suppressed. The two
+  CRITICAL ones were read for reachability and the HIGH ones were not (see
+  [Container image](#container-image)).
 - No failover test: the checkpointer reconnect was verified by terminating database backends, not by
   restarting PostgreSQL or an RDS Multi-AZ failover. Worker behaviour with a fully unreachable
   database is unit-tested with stand-ins only.
@@ -965,8 +932,11 @@ phase; Last verified).
   one-command demo was considered and not built; the README's no-dataset recipe is the substitute.
 - Database password rotation, a DB password read from a secret at connect time, and an S3-backed
   artifact store were considered and not built.
-- Kubernetes and ECS run the full `runtime` image for the API and the worker, not the `slim` one
-  that Compose runs and the release publishes for those roles.
+- ECS runs the full `runtime` image for the API and the worker, not the `slim` one that Compose and
+  Kubernetes run and the release publishes for those roles.
+- The API does not read an evidence artifact when it accepts an event. An event whose artifact
+  contradicts its envelope is accepted and fails in the worker; the producer learns why from
+  `failure_reason` on the incident, not from the response to its POST.
 - The retry delays (5 s doubling to a 60 s cap, 5 s contended, 15 s infrastructure, 300 s
   configuration) and the cap of 50 infrastructure releases are constants that have not been tuned
   against real outages.

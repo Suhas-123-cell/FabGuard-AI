@@ -35,7 +35,8 @@ uv run fabguard-evaluate --provider offline --output-dir runs/investigation-eval
 ```
 
 `make help` lists the daily commands; `make lint`, `make test-pg`, `make audit` and `make scan` run
-what CI runs. The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
+what CI runs (`make lint` includes mypy on the runtime modules; its pin check also works on a source
+archive without `.git`). The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
 starts a throwaway pgvector container and runs them). The last command runs the
 10 frozen workflow cases through the LangGraph investigation with a scripted model and writes
 `runs/investigation-eval/metrics.csv`. Add `FABGUARD_TRACE_NODES=true` in front of it to log each
@@ -308,10 +309,16 @@ or analyst token on `/approve` is a 403, and an `Idempotency-Key` that is missin
 400 or 422. `make smoke` runs the same sequence (and more) against a throwaway project; it deletes
 that project afterwards.
 
+If the worker gives up on an investigation, the incident's state becomes `failed` and
+`investigations[].failure_reason` in `GET /v1/incidents/$ID` says why in one line; the UI's Incident
+view shows the same line.
+
 ## Operations
 
 [docs/DEVOPS.md](docs/DEVOPS.md) is the operations reference: architecture, the CI and release
 workflows, Compose, Kubernetes, AWS, observability, the security controls and a runbook per alert.
+[docs/RUNTIME.md](docs/RUNTIME.md) is the behaviour reference: retries and dead-lettering, shutdown,
+what each request error means, migrations, logs and metrics.
 Every layer there is marked **run**, **validated** (static checks only) or **unrun**, and its
 [Last verified](docs/DEVOPS.md#last-verified) table names the commands, the commit and the GitHub
 runs behind each claim. In short:
@@ -321,9 +328,10 @@ runs behind each claim. In short:
   both; Kubernetes and ECS still run `runtime` for every process. `make up`,
   `make up-observability` (Prometheus, Alertmanager to a local webhook, Grafana) and `make smoke`
   (a throwaway Compose project; synthetic evidence, so it does not test the detector) were run.
-- CI (`ci.yml`: lint, secret scan, tests with PostgreSQL, observability rules, audit, both amd64
-  images, Trivy, smoke test), `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub; the
-  commit and run ids are in [Last verified](docs/DEVOPS.md#last-verified). `release.yml`, `deploy-aws.yml` and the weekly `chaos.yml` have never run on GitHub,
+- CI (`ci.yml`: lint and type check, secret scan, tests with PostgreSQL, observability rules, audit,
+  both amd64 images, Trivy, and a smoke test that also stops the database and follows the alert),
+  `codeql.yml`, `k8s.yml` and `terraform.yml` ran green on GitHub; the commit and run ids are in
+  [Last verified](docs/DEVOPS.md#last-verified). `release.yml` and `deploy-aws.yml` have never run,
   so no release, SBOM or attestation exists.
 - Kubernetes: the local overlay ran on kind; the production overlay only renders and validates.
   AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written, statically validated and
