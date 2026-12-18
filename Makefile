@@ -25,6 +25,8 @@ GITLEAKS_IMAGE   := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb
 TERRAFORM_IMAGE  := hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
 PROMETHEUS_IMAGE := $(shell sed -n 's|.*\(prom/prometheus:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 ALERTMANAGER_IMAGE := $(shell sed -n 's|.*\(prom/alertmanager:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
+# Every image compose.yaml pins by digest: the database and the three observability images.
+THIRD_PARTY_IMAGES := $(shell grep -o '[a-z0-9./-]*:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}' compose.yaml | sort -u)
 
 # Bind mounts are owned by the host user on Linux, so run the containers as that user there
 # (macOS Docker maps ownership; leave the variables unset). Exported so every compose call sees them.
@@ -42,6 +44,8 @@ SCAN_TAR      ?=
 SCAN_FORMAT   ?= table
 SCAN_OUTPUT   ?=
 SCAN_EXIT     ?= 1
+THIRD_PARTY   ?=
+THIRD_PARTY_EXIT ?= 0
 
 # tests/test_runtime_roles.py applies deploy/k8s/base/config/runtime_role.sql with the psql inside the
 # throwaway container (the host may have none). `docker exec -e NAME` with no value forwards NAME from
@@ -58,7 +62,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
 .PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov docker-mount-check \
-	test-pg audit build up up-ui-approve up-observability down smoke scan k8s-validate k8s-up tf-validate obs-validate
+	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate obs-validate
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -195,6 +199,29 @@ scan: docker-mount-check ## Trivy: fail on fixable CRITICAL/HIGH vulnerabilities
 		if [ "$$count" -eq 0 ]; then echo "scan: clean (no fixable CRITICAL or HIGH vulnerabilities)"; \
 		else echo "scan: $$count fixable CRITICAL/HIGH vulnerabilities"; [ "$(SCAN_EXIT)" -eq 0 ] || exit 1; fi; \
 	fi
+
+# The upstream images are not built here, so a finding in one is fixed by a release of that project
+# and a pin bump, not by a change in this repository. The target therefore reports and exits 0;
+# THIRD_PARTY_EXIT=1 makes any fixable finding fail it. THIRD_PARTY=grafana scans one image.
+scan-third-party: docker-mount-check ## Trivy: report fixable CRITICAL/HIGH in the pinned third-party images (advisory)
+	@mkdir -p runs/third-party-scan; found=0; seen=0; \
+	for ref in $(THIRD_PARTY_IMAGES); do \
+		name="$${ref%%:*}"; name="$${name##*/}"; \
+		if [ -n "$(THIRD_PARTY)" ] && [ "$$name" != "$(THIRD_PARTY)" ]; then continue; fi; \
+		seen=$$((seen + 1)); report="runs/third-party-scan/$$name.json"; \
+		$(DOCKER_RUN) -v fabguard-trivy-cache:/root/.cache $(TRIVY_IMAGE) image --scanners vuln \
+			--severity CRITICAL,HIGH --ignore-unfixed --quiet --format json --output "$$report" "$$ref"; \
+		$(DOCKER_RUN) $(TRIVY_IMAGE) convert --quiet --format sarif \
+			--output "runs/third-party-scan/$$name.sarif" "$$report"; \
+		count="$$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$$report")"; \
+		critical="$$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "$$report")"; \
+		echo "$$name: $$count fixable CRITICAL/HIGH findings ($$critical CRITICAL) in $$ref"; \
+		jq -r '[.Results[]? | .Type as $$t | .Vulnerabilities[]? | "\($$t) \(.PkgName)"] | group_by(.) | map("\(length) in \(.[0])") | .[]' "$$report" \
+			| sort -k1,1nr | head -n 4 | sed 's/^/    /'; \
+		found=$$((found + count)); \
+	done; \
+	if [ "$$seen" -eq 0 ]; then echo "error: compose.yaml pins no image named '$(THIRD_PARTY)'" >&2; exit 2; fi; \
+	if [ "$$found" -gt 0 ] && [ "$(THIRD_PARTY_EXIT)" -ne 0 ]; then exit 1; fi
 
 k8s-validate: ## Render every kustomization and run kubeconform (needs kubectl; the k8s workflow runs the same script)
 	deploy/k8s/hack/validate.sh

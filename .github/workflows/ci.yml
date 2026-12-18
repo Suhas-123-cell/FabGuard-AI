@@ -253,6 +253,37 @@ jobs:
       - name: Gate on fixable CRITICAL/HIGH findings (slim image)
         run: make scan SCAN_TAR=runs/image-slim.tar
 
+  # The database and observability images are built by other projects. A finding in one is fixed by
+  # an upstream release and a pin bump, so this job reports and never fails on findings: the counts
+  # go to the job summary and the findings to code scanning, one category per image. It is not one
+  # of the checks the main ruleset requires.
+  scan-third-party:
+    name: Trivy scan of a pinned third-party image (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [pgvector, prometheus, alertmanager, grafana]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan the image pinned in compose.yaml
+        # `shell: bash` turns on pipefail, so a failed scan is not hidden by tee.
+        shell: bash
+        env:
+          THIRD_PARTY: ${{ matrix.image }}
+        run: make scan-third-party THIRD_PARTY="$THIRD_PARTY" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          sarif_file: runs/third-party-scan/${{ matrix.image }}.sarif
+          category: trivy-${{ matrix.image }}
+
   smoke:
     name: Compose smoke test (ingest, investigate, approve, database outage)
     needs: image
