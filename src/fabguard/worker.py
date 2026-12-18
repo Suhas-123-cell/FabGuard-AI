@@ -717,16 +717,17 @@ def main() -> None:
         logging.getLogger("fabguard.graph").setLevel(logging.WARNING)
     shutdown = ShutdownSignal(settings.worker_shutdown_grace_seconds)
     try:
+        database_url = settings.require_database_url()
         llm = _build_llm(settings, shutdown)
     except (ConfigurationError, ProviderConfigurationError) as exc:
         # An operator mistake, not a crash: one line and a distinct exit code, no traceback.
         print(f"fabguard-worker: configuration error: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(2) from None
-    database = Database(settings.database_url, artifact_root=settings.artifact_root)
+    database = Database(database_url, artifact_root=settings.artifact_root)
     retriever: Retriever
     if args.retrieval == "postgres":
         # Fail at startup, not as silently worse retrieval, if init and worker disagree.
-        verify_indexed_embedder(settings.database_url, settings.embedder)
+        verify_indexed_embedder(database_url, settings.embedder)
         search_mode = resolve_search_mode(settings.retrieval_mode, settings.embedder)
         logger.info(
             "reference retrieval mode %s (FABGUARD_RETRIEVAL_MODE=%s, embedder %s)",
@@ -739,7 +740,7 @@ def main() -> None:
                 "embedder": settings.embedder,
             },
         )
-        retriever = postgres_retriever(settings.database_url, mode=search_mode)
+        retriever = postgres_retriever(database_url, mode=search_mode)
     else:
         retriever = _load_retriever(args.references)
     investigation = InvestigationGraph(

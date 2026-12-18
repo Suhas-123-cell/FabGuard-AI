@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Literal, TypeVar
 
@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .config import RuntimeSettings
+from .config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 from .observability import (
     CALLER_SCOPE_KEY,
     UNMATCHED_ROUTE,
@@ -56,6 +56,8 @@ MAX_REQUEST_BODY_BYTES = 64 * 1024
 
 # Placeholder credentials shipped in compose.yaml, the README and the Kubernetes example Secret.
 PUBLISHED_TOKEN_PREFIXES = ("insecure-local-", "example-")
+MIN_TOKEN_LENGTH = 16
+MIN_TOKEN_DISTINCT_CHARACTERS = 8
 
 
 class _BodyTooLarge(Exception):
@@ -446,6 +448,40 @@ def create_app(
     return app
 
 
+def _checked_role_tokens(configured: Mapping[str, str | None]) -> dict[str, str]:
+    """The role tokens, or a ConfigurationError naming each role that is unusable and why.
+
+    The error never contains a token. The variety rule rejects values such as sixteen of the same
+    character; it is a guard against a typo or a lazy placeholder, not an entropy estimate.
+    """
+    missing = [role for role, token in configured.items() if not token]
+    short = [role for role, token in configured.items() if token and len(token) < MIN_TOKEN_LENGTH]
+    uniform = [
+        role
+        for role, token in configured.items()
+        if token
+        and len(token) >= MIN_TOKEN_LENGTH
+        and len(set(token)) < MIN_TOKEN_DISTINCT_CHARACTERS
+    ]
+    if missing or short or uniform:
+        problems = []
+        if missing:
+            problems.append(f"not set: {', '.join(missing)}")
+        if short:
+            problems.append(f"shorter than {MIN_TOKEN_LENGTH} characters: {', '.join(short)}")
+        if uniform:
+            problems.append(
+                f"fewer than {MIN_TOKEN_DISTINCT_CHARACTERS} distinct characters: "
+                f"{', '.join(uniform)}"
+            )
+        raise ConfigurationError(
+            f"the producer, analyst and reviewer each need their own token of at least "
+            f"{MIN_TOKEN_LENGTH} characters with at least {MIN_TOKEN_DISTINCT_CHARACTERS} "
+            f"different characters ({'; '.join(problems)}). Generate one with: openssl rand -hex 24"
+        )
+    return {role: token for role, token in configured.items() if token}
+
+
 def create_runtime_app() -> FastAPI:
     """Uvicorn factory using environment-only credentials."""
 
@@ -465,16 +501,14 @@ def create_runtime_app() -> FastAPI:
         "analyst": settings.analyst_token,
         "reviewer": settings.reviewer_token,
     }
-    tokens = {role: token for role, token in configured.items() if token and len(token) >= 16}
-    if len(tokens) != len(configured):
-        raise RuntimeError("distinct producer, analyst, and reviewer tokens are required")
+    tokens = _checked_role_tokens(configured)
     if len(set(tokens.values())) != 3:
-        raise RuntimeError("runtime role tokens must be distinct")
+        raise ConfigurationError("runtime role tokens must be distinct")
     published = sorted(
         role for role, token in tokens.items() if token.lower().startswith(PUBLISHED_TOKEN_PREFIXES)
     )
     if published and not settings.allow_insecure_defaults:
-        raise RuntimeError(
+        raise ConfigurationError(
             f"the {', '.join(published)} token(s) are published placeholder values "
             f"(starting {' or '.join(PUBLISHED_TOKEN_PREFIXES)}), so anyone can authenticate with "
             "them. Set real secrets, or set FABGUARD_ALLOW_INSECURE_DEFAULTS=true for a "
@@ -486,7 +520,7 @@ def create_runtime_app() -> FastAPI:
             extra={"roles": published},
         )
     database = Database(
-        settings.database_url,
+        settings.require_database_url(),
         artifact_root=settings.artifact_root,
     )
     principals = {
@@ -509,13 +543,16 @@ def main() -> None:
     import uvicorn
 
     # log_config=None leaves logging to configure_logging() in the app factory.
-    uvicorn.run(
-        "fabguard.api:create_runtime_app",
-        factory=True,
-        host="127.0.0.1",
-        port=8000,
-        log_config=None,
-    )
+    try:
+        uvicorn.run(
+            "fabguard.api:create_runtime_app",
+            factory=True,
+            host="127.0.0.1",
+            port=8000,
+            log_config=None,
+        )
+    except ConfigurationError as exc:
+        exit_on_configuration_error("fabguard-api", exc)
 
 
 if __name__ == "__main__":

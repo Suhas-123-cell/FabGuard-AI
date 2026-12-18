@@ -10,7 +10,7 @@ import statistics
 import time
 import uuid
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ from typing import Any
 import pandas as pd
 from langgraph.checkpoint.memory import InMemorySaver
 
-from fabguard.config import RuntimeSettings
+from fabguard.config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 from fabguard.graph import (
     AudioEvidence,
     GraphRunContext,
@@ -596,7 +596,12 @@ def main() -> None:
     settings = RuntimeSettings()
     if settings.trace_nodes:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    manager = postgres_saver_factory(settings.checkpoint_url) if args.durable else nullcontext(None)
+    manager: AbstractContextManager[Any] = nullcontext(None)
+    if args.durable:
+        try:
+            manager = postgres_saver_factory(settings.checkpoint_url)
+        except ConfigurationError as exc:
+            exit_on_configuration_error("fabguard-evaluate", exc)
     with manager as saver:
         if saver is not None:
             saver.setup()

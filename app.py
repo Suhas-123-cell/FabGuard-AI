@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
-from fabguard.config import RuntimeSettings
+from fabguard.config import ConfigurationError, RuntimeSettings
 from fabguard.replay import register_and_submit, replay_recording
 from fabguard.storage import StorageError
 
@@ -28,7 +28,6 @@ REVIEWER_TOKEN = (SETTINGS.reviewer_token or "") if ALLOW_APPROVE else ""
 PRODUCER_TOKEN = SETTINGS.producer_token or ""
 ANALYST_TOKEN = SETTINGS.analyst_token or ""
 API_TOKEN = ANALYST_TOKEN or REVIEWER_TOKEN
-DATABASE_URL = SETTINGS.database_url
 
 st.set_page_config(page_title="FabGuard AI", page_icon="⚙️", layout="wide")
 st.title("FabGuard AI")
@@ -154,7 +153,7 @@ if view == "Replay":
                 try:
                     submission = register_and_submit(
                         replay,
-                        database_url=DATABASE_URL,
+                        database_url=SETTINGS.require_database_url(),
                         api_url=API_URL,
                         api_token=PRODUCER_TOKEN,
                         artifact_root=ROOT / SETTINGS.artifact_root,
@@ -165,6 +164,8 @@ if view == "Replay":
                     st.session_state["incident"] = incident
                     st.session_state["incident_id"] = incident["id"]
                     st.success(f"Submitted incident {incident['id']} for the worker.")
+                except ConfigurationError as error:
+                    st.error(f"Configuration error: {error}")
                 except SQLAlchemyError:
                     st.error(
                         "Runtime database unavailable. Start PostgreSQL and run fabguard-init."

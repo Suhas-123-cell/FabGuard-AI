@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,6 +13,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class ConfigurationError(RuntimeError):
     """A setting an operator must fix; entry points report it in one line, without a traceback."""
+
+
+def exit_on_configuration_error(program: str, exc: ConfigurationError) -> NoReturn:
+    """One line on stderr and exit code 2, the way every entry point reports a bad setting."""
+    print(f"{program}: configuration error: {exc}", file=sys.stderr, flush=True)
+    raise SystemExit(2) from None
 
 
 class FeatureConfig(BaseModel):
@@ -77,7 +84,10 @@ class RuntimeSettings(BaseSettings):
         extra="ignore",
     )
 
-    database_url: str = "postgresql+psycopg://fabguard:fabguard@localhost:5432/fabguard"
+    # No default: a process that reads the database URL must be given one. A built-in URL would
+    # connect as the owner with a published password and bypass the per-service database roles.
+    # Read it through `require_database_url()`, which names the variable when it is missing.
+    database_url: str | None = None
     checkpoint_database_url: str | None = None
     artifact_root: Path = Path("runs/replays")
     api_url: str = "http://127.0.0.1:8000"
@@ -88,6 +98,10 @@ class RuntimeSettings(BaseSettings):
     # guards against corruption only.
     model_sha256: str | None = None
     embedder: Literal["hash", "bge"] = "hash"
+    # How the worker ranks reference passages. `auto` picks full-text (any term) with the `hash`
+    # embedder and hybrid (full-text + vector, fused) with `bge`: see docs/RETRIEVAL.md for the
+    # measurements behind that choice. Any other value is used as written, whatever the embedder.
+    retrieval_mode: Literal["auto", "hybrid", "fts", "fts_and", "vector"] = "auto"
     llm_provider: Literal["offline", "groq", "openai_compatible"] = "groq"
     llm_model: str = "openai/gpt-oss-20b"
     llm_base_url: str = "https://api.groq.com/openai/v1"
@@ -98,10 +112,6 @@ class RuntimeSettings(BaseSettings):
     audio_enabled: bool = True
     graph_version: str = "fabguard-graph-v1"
     prompt_version: str = "fabguard-report-v1"
-    # How the worker ranks reference passages. `auto` picks full-text (any term) with the `hash`
-    # embedder and hybrid (full-text + vector, fused) with `bge`: see docs/RETRIEVAL.md for the
-    # measurements behind that choice. Any other value is used as written, whatever the embedder.
-    retrieval_mode: Literal["auto", "hybrid", "fts", "fts_and", "vector"] = "auto"
     # The API refuses to start with the published placeholder tokens (insecure-local-*,
     # example-*) unless this is true. Compose and the local Kubernetes overlay set it.
     allow_insecure_defaults: bool = False
@@ -138,11 +148,20 @@ class RuntimeSettings(BaseSettings):
     def _upper_log_level(cls, value: object) -> object:
         return value.strip().upper() if isinstance(value, str) else value
 
+    def require_database_url(self) -> str:
+        """The runtime database URL, or a ConfigurationError that names FABGUARD_DATABASE_URL."""
+        if not self.database_url:
+            raise ConfigurationError(
+                "FABGUARD_DATABASE_URL is not set. Set it to this service's PostgreSQL URL, for "
+                "example postgresql+psycopg://<role>:<password>@<host>:5432/fabguard (see "
+                ".env.example)."
+            )
+        return self.database_url
+
     @property
     def checkpoint_url(self) -> str:
-        return (self.checkpoint_database_url or self.database_url).replace(
-            "postgresql+psycopg://", "postgresql://", 1
-        )
+        url = self.checkpoint_database_url or self.require_database_url()
+        return url.replace("postgresql+psycopg://", "postgresql://", 1)
 
 
 DEFAULT_EXPERIMENT_CONFIG = ExperimentConfig()

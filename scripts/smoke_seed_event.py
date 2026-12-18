@@ -99,7 +99,7 @@ def main() -> None:
             output_directory=artifact_root / "smoke",
         )
     path = Path(result["artifact_path"])
-    database = Database(settings.database_url, artifact_root=artifact_root)
+    database = Database(settings.require_database_url(), artifact_root=artifact_root)
     try:
         artifact_id = database.register_artifact(
             artifact_key=f"smoke:{result['artifact_id']}",

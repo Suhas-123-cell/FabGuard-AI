@@ -17,7 +17,7 @@ from joblib import load
 
 from fabguard.alerting import DEFAULT_ALERT_RULE, persistent_score
 from fabguard.calibration import calibrated_threshold
-from fabguard.config import RuntimeSettings
+from fabguard.config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 from fabguard.data import CHANNEL_MAPPING, read_numeric_table
 from fabguard.signals import assess_quality, extract_recording_features
 from fabguard.storage import Database, file_sha256
@@ -265,9 +265,13 @@ def main() -> None:
     if args.submit:
         if not settings.producer_token:
             parser.error("FABGUARD_PRODUCER_TOKEN is required with --submit")
+        try:
+            database_url = settings.require_database_url()
+        except ConfigurationError as exc:
+            exit_on_configuration_error("fabguard-replay", exc)
         result["submission"] = register_and_submit(
             result,
-            database_url=settings.database_url,
+            database_url=database_url,
             api_url=settings.api_url,
             api_token=settings.producer_token,
             artifact_root=settings.artifact_root,

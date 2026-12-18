@@ -562,14 +562,18 @@ def index_reference_corpus(
 
 
 def main() -> None:
-    from .config import RuntimeSettings
+    from .config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 
     parser = argparse.ArgumentParser(description="Index reviewed FabGuard references")
     parser.add_argument("--corpus", default="references/corpus.json")
     parser.add_argument("--embedder", choices=("hash", "bge"), help="default: FABGUARD_EMBEDDER")
     args = parser.parse_args()
     settings = RuntimeSettings()
-    count = index_reference_corpus(settings.database_url, args.corpus, embedder=args.embedder)
+    try:
+        database_url = settings.require_database_url()
+    except ConfigurationError as exc:
+        exit_on_configuration_error("fabguard-index-references", exc)
+    count = index_reference_corpus(database_url, args.corpus, embedder=args.embedder)
     print(f"indexed {count} reviewed passages")
 
 
@@ -588,9 +592,9 @@ __all__ = [
     "index_reference_corpus",
     "load_reference_corpus",
     "postgres_retriever",
+    "resolve_search_mode",
 ]
 
 
 if __name__ == "__main__":
-    "resolve_search_mode",
     main()

@@ -37,7 +37,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from fabguard.alerting import DEFAULT_ALERT_RULE
 from fabguard.calibration import MIN_BASELINE_WINDOWS, InsufficientBaseline
-from fabguard.config import RuntimeSettings
+from fabguard.config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 from fabguard.signals import (
     DEFAULT_HOP_SECONDS,
     DEFAULT_SAMPLE_RATE_HZ,
@@ -364,10 +364,15 @@ def main() -> None:
             parser.error("FABGUARD_PRODUCER_TOKEN is required with --submit")
         from fabguard.replay import register_and_submit
 
+        try:
+            database_url = settings.require_database_url()
+        except ConfigurationError as exc:
+            exit_on_configuration_error("fabguard-monitor", exc)
+
         def submit(artifact: dict[str, Any]) -> dict[str, Any]:
             return register_and_submit(
                 artifact,
-                database_url=settings.database_url,
+                database_url=database_url,
                 api_url=settings.api_url,
                 api_token=producer_token,
                 artifact_root=settings.artifact_root,

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import psycopg
 
-from .config import RuntimeSettings
+from .config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 from .graph import postgres_saver_factory
 from .retrieval import index_reference_corpus
 
@@ -95,10 +95,11 @@ def initialize_runtime(
     migrations: str | Path = "migrations",
     corpus: str | Path = "references/corpus.json",
 ) -> int:
+    runtime_url = settings.require_database_url()
     scripts = sorted(Path(migrations).glob("[0-9]*.sql"))
     if not scripts:
         raise ValueError("no runtime migrations found; run from the project directory")
-    database_url = settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    database_url = runtime_url.replace("postgresql+psycopg://", "postgresql://", 1)
     # The scripts are idempotent but CREATE ... IF NOT EXISTS is not race-safe in PostgreSQL,
     # so concurrent inits (one per replica, task or Job) take a session advisory lock and
     # run strictly one after another. The lock is released when this connection closes.
@@ -128,7 +129,7 @@ def initialize_runtime(
         connection.execute("RESET lock_timeout")
         with postgres_saver_factory(settings.checkpoint_url) as saver:
             saver.setup()
-        return index_reference_corpus(settings.database_url, corpus)
+        return index_reference_corpus(runtime_url, corpus)
 
 
 def main() -> None:
@@ -136,7 +137,12 @@ def main() -> None:
     parser.add_argument("--migrations", default="migrations")
     parser.add_argument("--corpus", default="references/corpus.json")
     args = parser.parse_args()
-    count = initialize_runtime(RuntimeSettings(), migrations=args.migrations, corpus=args.corpus)
+    try:
+        count = initialize_runtime(
+            RuntimeSettings(), migrations=args.migrations, corpus=args.corpus
+        )
+    except ConfigurationError as exc:
+        exit_on_configuration_error("fabguard-init", exc)
     print(f"Runtime initialized; indexed {count} reviewed passages.")
 
 

@@ -189,7 +189,7 @@ def to_markdown(report: dict) -> str:
 
 
 def main() -> None:
-    from .config import RuntimeSettings
+    from .config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-url", default=None, help="a scratch database; it is reindexed")
@@ -198,7 +198,10 @@ def main() -> None:
     parser.add_argument("--migrations", default="migrations")
     parser.add_argument("--output", default="evals/retrieval/results.json")
     args = parser.parse_args()
-    url = args.database_url or RuntimeSettings().database_url
+    try:
+        url = args.database_url or RuntimeSettings().require_database_url()
+    except ConfigurationError as exc:
+        exit_on_configuration_error("fabguard-eval-retrieval", exc)
     report = run_evaluation(url, args.corpus, args.queries, args.migrations)
     output = Path(args.output)
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

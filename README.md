@@ -253,7 +253,7 @@ ffmpeg ... -f s16le - | docker compose run --rm -T monitor - --rate 48000 --moda
 Or run each process directly:
 
 ```bash
-cp .env.example .env                    # set three distinct, long role tokens
+cp .env.example .env                    # set three distinct role tokens: openssl rand -hex 24
 export FABGUARD_LLM_PROVIDER=offline    # run directly, the provider defaults to Groq and needs a key
 docker compose up -d postgres
 uv run fabguard-init                    # migrations/*.sql plus the reference index; reads .env
@@ -371,7 +371,10 @@ after an approval: the tickets, not the state, record the outcome, so "awaiting 
 state `review` with no ticket (`ticket_count` 0 in `GET /v1/incidents`). The
 checks that reject unsafe actions in model output are phrase lists and can be bypassed by a phrasing
 they do not list; human approval is the control that holds. The Streamlit UI has no login and must
-not be exposed on a shared network.
+not be exposed on a shared network. The API has no per-caller rate limit and no lockout after
+failed authentication, so a bearer token can be guessed at whatever rate the network allows; the
+only defence is a long random token (the API refuses a token under 16 characters or with fewer than
+8 distinct ones), and a proxy or load balancer in front has to add any throttling.
 
 The detector is a pickle: `model.joblib` is loaded with `joblib.load`, which runs code, so only load a
 model you trained. The `.sha256` file beside it catches a corrupted or half-copied file, but it sits

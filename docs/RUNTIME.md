@@ -131,6 +131,19 @@ moving.
 - **A proxy in front should set its own body limit too.**
 - The API serves no `/docs`, `/redoc` or `/openapi.json`.
 
+## Settings
+
+The settings that change how a process starts or ranks. Everything is read from the environment
+(or `.env` when a process is run directly); [`.env.example`](../.env.example) lists the rest.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FABGUARD_DATABASE_URL` | none | The runtime database, as the process's own PostgreSQL role. There is no default: a built-in URL would connect as the owner with a published password and bypass the api, worker and ui roles. The API, the worker, `fabguard-init`, `fabguard-index-references`, `fabguard-eval-retrieval` and `--submit` of `fabguard-replay` and `fabguard-monitor` need it and, without it, stop at start with `configuration error: FABGUARD_DATABASE_URL is not set` and exit code 2 (the API, started by uvicorn directly, fails with the same message in its traceback). Training, evaluation and the dataset commands do not need it |
+| `FABGUARD_CHECKPOINT_DATABASE_URL` | `FABGUARD_DATABASE_URL` | LangGraph checkpoints (worker, `fabguard-init`, `fabguard-evaluate --durable`) |
+| `FABGUARD_PRODUCER_TOKEN`, `FABGUARD_ANALYST_TOKEN`, `FABGUARD_REVIEWER_TOKEN` | none | One bearer token per role, all three required by the API. Each must be at least 16 characters, use at least 8 distinct characters and differ from the others; the start-up error names each role that is missing, too short or too uniform (never the token). Generate one with `openssl rand -hex 24`. The published placeholders (`insecure-local-*`, `example-*`) are refused unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true` |
+| `FABGUARD_EMBEDDER` | `hash` | `hash` or `bge`; must match the embedder `fabguard-init` indexed with |
+| `FABGUARD_RETRIEVAL_MODE` | `auto` | `auto` resolves to `fts` (full-text, any term) with `hash` and `hybrid` with `bge`; `hybrid`, `fts`, `fts_and` and `vector` select that mode whatever the embedder. The worker logs the resolved mode at start. Measurements: [RETRIEVAL.md](RETRIEVAL.md) |
+
 ## Schema and migrations
 
 `fabguard-init` applies `migrations/*.sql` and indexes the reference corpus. Run it once, before the
@@ -195,3 +208,12 @@ integrity error.
 outage does not pause the stream it is reading. The alarm line says the submission is queued and
 the outcome follows as a separate `submission` line. With the queue full, further alarms are
 reported as not submitted and their evidence stays on disk.
+
+## Limits
+
+- **No rate limit on authentication.** The API has no per-caller rate limit and no lockout after
+  failed authentication: a wrong token costs the attacker one request and the server one constant-time
+  comparison per role, and nothing slows a guesser down. The defence is a long random token (see the
+  settings above); throttling has to come from a proxy or load balancer in front. A burst of 401
+  and 403 answers is visible in the API's request metrics.
+
