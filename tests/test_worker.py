@@ -869,6 +869,50 @@ def test_rejected_provider_credentials_are_released_with_a_long_delay_not_report
     assert db.get_incident(incident["id"])["state"] != "failed"
 
 
+@pytest.mark.parametrize("code", [400, 422])
+def test_a_provider_400_is_released_and_dead_lettered_not_saved_as_a_report(
+    runtime_case, monkeypatch, code
+):
+    """A model without json_schema support answers 400 on every call, so it is an operator fault."""
+    import io
+    import urllib.error
+
+    from fabguard import llm
+    from fabguard.llm import OpenAICompatibleLLM
+
+    def reject(*args, **kwargs):
+        raise urllib.error.HTTPError("http://127.0.0.1/v1", code, "bad", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(llm._OPENER, "open", reject)
+    db, incident, passage = runtime_case
+    provider = OpenAICompatibleLLM(
+        api_key="not-a-real-key", base_url="http://127.0.0.1:9/v1", model="no-schema-model"
+    )
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), provider, adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    worker = InvestigationWorker(
+        db,
+        RuntimeGraphRunner(db, graph),
+        max_infrastructure_releases=2,
+        infrastructure_delay_seconds=0,
+        configuration_delay_seconds=0,
+    )
+
+    assert worker.run_once().outcome == "infrastructure_error"
+    row = delivery(db)
+    assert row["status"] == "pending" and row["attempts"] == 0
+    assert f"HTTP {code}" in row["last_error"] and "ProviderConfigurationError" in row["last_error"]
+    assert db.get_incident(incident["id"])["reports"] == []
+
+    assert worker.run_once().outcome == "failed"
+    row = delivery(db)
+    assert row["status"] == "dead" and row["infrastructure_releases"] == 2
+    assert db.get_incident(incident["id"])["reports"] == []
+    assert db.get_incident(incident["id"])["state"] == "failed"
+
+
 @pytest.mark.parametrize(
     "error",
     [

@@ -40,11 +40,14 @@ class TransientLLMError(LLMError):
 
 
 class ProviderConfigurationError(LLMError):
-    """The provider rejected our credentials or model (HTTP 401, 403, 404).
+    """The provider rejected our credentials, model or request (HTTP 400, 401, 403, 404, 422).
 
     Retrying will not help and the incident is not at fault: every incident fails the same way
-    until an operator fixes the key or model name. It is not a domain failure, so it must never
-    become a saved "insufficient evidence" report.
+    until an operator fixes the key, the model name or the request settings (a model without
+    JSON-schema structured output, a retired request parameter). It is not a domain failure, so
+    it must never become a saved "insufficient evidence" report. A 400 that is specific to one
+    request, such as a prompt over the model's context length, is treated the same way and ends
+    in the dead-letter state after the release cap.
     """
 
 
@@ -612,6 +615,12 @@ def _exchange(
         if exc.code in {401, 403, 404}:
             raise ProviderConfigurationError(
                 f"provider returned HTTP {exc.code}: check FABGUARD_LLM_API_KEY and the model name"
+            ) from exc
+        if exc.code in {400, 422}:
+            raise ProviderConfigurationError(
+                f"provider returned HTTP {exc.code}: check that FABGUARD_LLM_MODEL supports "
+                "JSON-schema structured output (response_format json_schema) and accepts the "
+                "request parameters temperature and max_tokens"
             ) from exc
         raise LLMError(f"provider returned HTTP {exc.code}") from exc
     except (OSError, http.client.HTTPException) as exc:

@@ -347,7 +347,27 @@ def test_rejected_credentials_or_model_are_a_configuration_error(monkeypatch, co
 
 
 @pytest.mark.parametrize("code", [400, 422])
-def test_a_rejected_request_stays_a_plain_llm_error(monkeypatch, code):
+def test_a_rejected_request_is_a_configuration_error_that_names_the_request_settings(
+    monkeypatch, code
+):
+    """A model without json_schema support or a retired parameter fails on every call."""
+    from fabguard import llm
+    from fabguard.llm import ProviderConfigurationError, TransientLLMError
+    from fabguard.resilience import is_configuration_error, is_infrastructure_error
+
+    monkeypatch.setattr(llm._OPENER, "open", _raising_urlopen(_http_error(code)))
+    with pytest.raises(ProviderConfigurationError) as caught:
+        llm._default_transport("http://provider/v1", {}, b"{}", 5.0)
+    message = str(caught.value)
+    assert not isinstance(caught.value, TransientLLMError)
+    assert f"HTTP {code}" in message
+    assert "JSON-schema structured output" in message and "FABGUARD_LLM_MODEL" in message
+    assert "API_KEY" not in message
+    assert is_configuration_error(caught.value) and is_infrastructure_error(caught.value)
+
+
+@pytest.mark.parametrize("code", [405, 413, 418])
+def test_other_client_errors_stay_a_plain_llm_error(monkeypatch, code):
     from fabguard import llm
     from fabguard.llm import LLMError, ProviderConfigurationError
 

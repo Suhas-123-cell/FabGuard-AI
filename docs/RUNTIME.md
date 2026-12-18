@@ -16,7 +16,7 @@ whose fault the failure is.
 | Failure | Spends an attempt | Wait before the retry | Ends as |
 |---|---|---|---|
 | Provider outage, lost database connection, exhausted connection pool | no | 15 s | dead after 50 releases of the same delivery (about 12 minutes) |
-| Provider rejects the credentials or model (HTTP 401, 403, 404) | no | 5 minutes | dead after 50 releases (about 4 hours) |
+| Provider rejects the credentials, the model or the request (HTTP 400, 401, 403, 404, 422) | no | 5 minutes | dead after 50 releases (about 4 hours) |
 | Database refuses the worker's role, or lacks a table or column | no | 5 minutes | dead after 50 releases (about 4 hours) |
 | Anything else that raises (a mismatched artifact, a bug) | yes | 5 s, doubling per attempt, capped at 60 s | dead after 3 attempts |
 | Lease expired (worker killed, for example by the OOM killer) | yes | none | dead when claimed a fourth time |
@@ -25,6 +25,15 @@ whose fault the failure is.
 
 Rules that hold across the table:
 
+- **HTTP 400 and 422 from the provider are treated as an operator fault, like 401, 403 and 404.**
+  The usual cause is a model that does not support JSON-schema structured output or a request
+  parameter it no longer accepts, and that fails on every call. The delivery is released with the
+  same 5-minute delay and counts toward the dead-letter cap; the error names the HTTP code and says
+  to check that `FABGUARD_LLM_MODEL` supports JSON-schema structured output and accepts the request
+  parameters. A 400 that belongs to one request only (for example a prompt longer than the model's
+  context window) is treated the same way, because the response does not tell the two apart: that
+  delivery is retried 50 times and ends dead, with a reason that names the HTTP code, and it is not
+  saved as an insufficient-evidence report.
 - **A retry resumes from the LangGraph checkpoint.** Nodes that finished are not run again.
 - **Dead-lettering fails the revision and the incident in the same transaction.** The incident then
   accepts a new investigation request. The delivery's `last_error` records why, for example "gave
