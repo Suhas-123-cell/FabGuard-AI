@@ -14,6 +14,7 @@ from fabguard.retrieval import (
     ingest_documents,
     load_reference_corpus,
     postgres_retriever,
+    resolve_search_mode,
 )
 
 
@@ -258,3 +259,37 @@ def test_verify_indexed_embedder_against_a_real_index(postgres_runtime):
     assert verify_indexed_embedder(settings.database_url, "hash") == {"hash": expected}
     with pytest.raises(EmbedderMismatch):
         verify_indexed_embedder(settings.database_url, "bge")
+
+
+@pytest.mark.parametrize(
+    ("setting", "embedder", "expected"),
+    [
+        ("auto", "hash", "fts"),
+        ("auto", "bge", "hybrid"),
+        ("hybrid", "hash", "hybrid"),
+        ("hybrid", "bge", "hybrid"),
+        ("fts", "bge", "fts"),
+        ("fts", "hash", "fts"),
+        ("fts_and", "bge", "fts_and"),
+        ("vector", "hash", "vector"),
+    ],
+)
+def test_the_search_mode_follows_the_setting_and_auto_follows_the_embedder(
+    setting, embedder, expected
+) -> None:
+    assert resolve_search_mode(setting, embedder) == expected
+
+
+def test_an_unknown_search_mode_is_refused() -> None:
+    with pytest.raises(ValueError, match="unknown retrieval mode"):
+        resolve_search_mode("bm25", "hash")
+
+
+def test_the_retrieval_mode_setting_defaults_to_auto_and_rejects_other_values(monkeypatch) -> None:
+    from fabguard.config import RuntimeSettings
+
+    monkeypatch.delenv("FABGUARD_RETRIEVAL_MODE", raising=False)
+    assert RuntimeSettings(_env_file=None).retrieval_mode == "auto"
+    monkeypatch.setenv("FABGUARD_RETRIEVAL_MODE", "bm25")
+    with pytest.raises(ValueError):
+        RuntimeSettings(_env_file=None)

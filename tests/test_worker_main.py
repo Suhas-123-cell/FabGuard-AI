@@ -34,6 +34,7 @@ def entry(monkeypatch, tmp_path):
         loop=None,
         saver_url=None,
         embedder_check=None,
+        retriever=None,
         metrics_server=None,
         restored=False,
     )
@@ -72,7 +73,11 @@ def entry(monkeypatch, tmp_path):
         lambda url, embedder: setattr(calls, "embedder_check", embedder),
     )
     monkeypatch.setattr(worker, "_load_retriever", lambda path: object())
-    monkeypatch.setattr(worker, "postgres_retriever", lambda url: object())
+    monkeypatch.setattr(
+        worker,
+        "postgres_retriever",
+        lambda url, **kwargs: setattr(calls, "retriever", (url, kwargs)) or object(),
+    )
     monkeypatch.setattr(worker, "install_signal_handlers", lambda shutdown: lambda: None)
 
     def run(*argv: str) -> int:
@@ -179,3 +184,37 @@ def test_initialize_main_passes_its_arguments_through(monkeypatch, capsys):
     initialize.main()
     assert seen == {"migrations": "m", "corpus": "c.json"}
     assert "indexed 42 reviewed passages" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("embedder", "setting", "expected"),
+    [
+        ("hash", None, "fts"),  # the default: full-text beats hybrid with hashed vectors
+        ("bge", None, "hybrid"),
+        ("hash", "hybrid", "hybrid"),  # an explicit mode wins over the embedder
+        ("bge", "fts", "fts"),
+        ("bge", "vector", "vector"),
+        ("hash", "fts_and", "fts_and"),
+    ],
+)
+def test_main_passes_the_resolved_retrieval_mode_to_the_retriever(
+    entry, monkeypatch, caplog, embedder, setting, expected
+):
+    import logging
+
+    run, calls = entry
+    monkeypatch.setenv("FABGUARD_EMBEDDER", embedder)
+    monkeypatch.delenv("FABGUARD_RETRIEVAL_MODE", raising=False)
+    if setting:
+        monkeypatch.setenv("FABGUARD_RETRIEVAL_MODE", setting)
+    with caplog.at_level(logging.INFO, logger="fabguard.worker"):
+        assert run("--once") == 0
+    url, kwargs = calls.retriever
+    assert url == calls.database_url and kwargs == {"mode": expected}
+    assert f"reference retrieval mode {expected} " in caplog.text
+
+
+def test_main_does_not_build_a_postgres_retriever_for_the_memory_option(entry):
+    run, calls = entry
+    assert run("--once", "--retrieval", "memory") == 0
+    assert calls.retriever is None

@@ -38,9 +38,11 @@ from .observability import Heartbeat, WorkerMetrics, configure_logging, start_wo
 from .resilience import is_configuration_error, is_infrastructure_error
 from .retrieval import (
     InMemoryRetriever,
+    Retriever,
     ingest_documents,
     load_reference_corpus,
     postgres_retriever,
+    resolve_search_mode,
     verify_indexed_embedder,
 )
 from .storage import Database, LeaseLost
@@ -721,15 +723,27 @@ def main() -> None:
         print(f"fabguard-worker: configuration error: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(2) from None
     database = Database(settings.database_url, artifact_root=settings.artifact_root)
+    retriever: Retriever
     if args.retrieval == "postgres":
         # Fail at startup, not as silently worse retrieval, if init and worker disagree.
         verify_indexed_embedder(settings.database_url, settings.embedder)
+        search_mode = resolve_search_mode(settings.retrieval_mode, settings.embedder)
+        logger.info(
+            "reference retrieval mode %s (FABGUARD_RETRIEVAL_MODE=%s, embedder %s)",
+            search_mode,
+            settings.retrieval_mode,
+            settings.embedder,
+            extra={
+                "retrieval_mode": search_mode,
+                "retrieval_mode_setting": settings.retrieval_mode,
+                "embedder": settings.embedder,
+            },
+        )
+        retriever = postgres_retriever(settings.database_url, mode=search_mode)
+    else:
+        retriever = _load_retriever(args.references)
     investigation = InvestigationGraph(
-        retriever=(
-            postgres_retriever(settings.database_url)
-            if args.retrieval == "postgres"
-            else _load_retriever(args.references)
-        ),
+        retriever=retriever,
         llm=llm,
         adaptive=args.adaptive,
         deadline_seconds=settings.run_deadline_seconds,

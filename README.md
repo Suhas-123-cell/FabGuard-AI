@@ -67,7 +67,8 @@ synthetic alarm goes through the worker to a report, and a reviewer token approv
 - Reference retrieval over 58 passages: PostgreSQL full-text and pgvector rankings fused with
   Reciprocal Rank Fusion, a selectable `hash` or `bge` embedder, and a labelled retrieval
   evaluation ([Reference retrieval](docs/RETRIEVAL.md)). With the default offline `hash` embedder
-  the fused ranking scores below full-text alone on that evaluation; it wins only with `bge`.
+  the fused ranking scores below full-text alone on that evaluation, so `FABGUARD_RETRIEVAL_MODE=auto`
+  (the default) uses full-text with `hash` and the fused ranking with `bge`.
 - A 15-case workflow suite with five development and ten frozen evaluation fixtures.
 - `fabguard-monitor`: live or recorded single-channel monitoring with per-machine commissioning,
   whose alarms feed the same investigation path as replays.

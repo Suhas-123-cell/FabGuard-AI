@@ -98,6 +98,10 @@ class RuntimeSettings(BaseSettings):
     audio_enabled: bool = True
     graph_version: str = "fabguard-graph-v1"
     prompt_version: str = "fabguard-report-v1"
+    # How the worker ranks reference passages. `auto` picks full-text (any term) with the `hash`
+    # embedder and hybrid (full-text + vector, fused) with `bge`: see docs/RETRIEVAL.md for the
+    # measurements behind that choice. Any other value is used as written, whatever the embedder.
+    retrieval_mode: Literal["auto", "hybrid", "fts", "fts_and", "vector"] = "auto"
     # The API refuses to start with the published placeholder tokens (insecure-local-*,
     # example-*) unless this is true. Compose and the local Kubernetes overlay set it.
     allow_insecure_defaults: bool = False

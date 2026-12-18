@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -271,6 +271,23 @@ class InMemoryRetriever:
 SearchMode = Literal["hybrid", "fts", "fts_and", "vector"]
 RRF_K = 60
 RRF_CANDIDATES = 50
+
+
+def resolve_search_mode(setting: str, embedder: str) -> SearchMode:
+    """The search mode for FABGUARD_RETRIEVAL_MODE and the configured embedder.
+
+    An explicit mode is returned as written, whatever the embedder. ``auto`` is full-text with
+    any term for the ``hash`` embedder, whose vectors add noise (docs/RETRIEVAL.md: hybrid
+    0.849 Recall@5 against 0.907 for full-text), and hybrid for ``bge``, where fusing the vector
+    ranking is the best configuration measured (0.942 against 0.907).
+    """
+
+    if setting == "auto":
+        return "hybrid" if embedder == "bge" else "fts"
+    if setting not in ("hybrid", "fts", "fts_and", "vector"):
+        raise ValueError(f"unknown retrieval mode {setting!r}")
+    return cast(SearchMode, setting)
+
 
 _ELIGIBLE = """
     eligible AS (
@@ -575,4 +592,5 @@ __all__ = [
 
 
 if __name__ == "__main__":
+    "resolve_search_mode",
     main()
