@@ -91,6 +91,7 @@ flowchart LR
     obs["observability: promtool,<br/>dashboard queries"]
     aud["audit: pip-audit"]
     img["image: build linux/amd64"] --> scan["scan: Trivy,<br/>fixable CRITICAL/HIGH"]
+    tp["scan-third-party: Trivy on the<br/>pinned upstream images, advisory"]
     img --> smoke["smoke: Compose stack"]
   end
   dev --> side["codeql.yml, k8s.yml,<br/>terraform.yml"]
@@ -117,11 +118,11 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 
 | Layer | Status | Evidence in one line |
 |---|---|---|
-| Container image | **run** | Two Dockerfile targets, `slim` (API, worker, init) and `runtime` (everything, for the UI and the monitor). Both built, hadolint clean, and ran in their roles in Compose and on kind. Built for arm64 on the laptop and for amd64 on GitHub. Trivy found no *fixable* CRITICAL/HIGH in either; it does report CRITICAL and HIGH findings that have no fix yet, the same on both (see [Container image](#container-image)). |
+| Container image | **run** | Two Dockerfile targets, `slim` (API, worker, init) and `runtime` (everything, for the UI and the monitor). Both built, hadolint clean, and ran in their roles in Compose and on kind. Built for arm64 on the laptop and for amd64 on GitHub. Trivy found no *fixable* CRITICAL/HIGH in either; it does report CRITICAL and HIGH findings that have no fix yet, the same on both. The four upstream images the stack also runs (pgvector, Prometheus, Alertmanager, Grafana) are scanned but not gated, and all four carry fixable findings (see [Container image](#container-image)). |
 | Docker Compose | **run** | `make smoke` passed against the live stack, including Prometheus, Alertmanager (delivery of a synthetic alert to the local webhook receiver) and Grafana, on the laptop and in CI. Both ran it with `SMOKE_CHAOS=1`, which stops PostgreSQL and follows the outage through readiness, the alert, its notification and recovery. |
-| CI (`ci.yml`) | **run** on GitHub | All 8 jobs green on a pushed `main` commit: both image targets built for amd64, the tests with PostgreSQL, the Trivy gate on both images and the Compose smoke test with its database outage. Each job's command was also run locally. |
+| CI (`ci.yml`) | **run** on GitHub | Every job green on a pushed `main` commit: both image targets built for amd64, the tests with PostgreSQL, the Trivy gate on both images and the Compose smoke test with its database outage. Each job's command was also run locally. |
 | Release (`release.yml`) | **run** on GitHub | Rehearsed on `main` and then run for the tag `v0.1.0-rc.1`: both images built for amd64 and arm64, pushed by digest, scanned, executed on both architectures, smoke-tested, tagged and attested, and a GitHub pre-release created. The images were then pulled anonymously on the laptop and both attestations verified. No final (non-pre-release) version has been cut. |
-| Observability | stack **run**; 2 of 15 alerts fired on a real fault | Live Prometheus, Alertmanager and Grafana. All 15 alert rules have unit tests. Two have fired on a real fault: `FabGuardDatabaseUnreachableFromApi` in every smoke run (laptop and CI), and `FabGuardWorkerDown` when the worker was stopped by hand on the laptop. The smoke run also checks that the database alert is the first notification and that a worker-down alert is inhibited while it fires. `Watchdog` always fires; the other 12 rules are covered by unit tests only. |
+| Observability | stack **run**; two alerts fired on a real fault | Live Prometheus, Alertmanager and Grafana. Every alert rule has unit tests. Two have fired on a real fault: `FabGuardDatabaseUnreachableFromApi` in every smoke run (laptop and CI), and `FabGuardWorkerDown` when the worker was stopped by hand on the laptop. The smoke run also checks that the database alert is the first notification and that a worker-down alert is inhibited while it fires. `Watchdog` always fires; every other rule is covered by unit tests only. |
 | Kubernetes, local overlay | **run** | Deployed to kind by `k8s.yml` on a GitHub runner: install with migrations first, probes, the per-workload database roles, the two-image upgrade, an API restart that dropped no request, a one-minute PostgreSQL outage the worker rode out without a restart, and a stuck rollout that raised no Down alert in the example Prometheus. The API, the worker and the migration Job run the `slim` image and the UI runs `runtime`. |
 | Kubernetes, production overlay | **validated** | Renders, passes kubeconform and a Trivy policy scan. Never applied. |
 | AWS Terraform | **validated** | fmt, validate, a mock-provider apply (`terraform test`), tflint, Checkov, Trivy config and an offline plan against a local stand-in for STS. Never applied. |
@@ -263,35 +264,41 @@ the working tree; a final release (only the `v0.1.0-rc.1` pre-release exists).
 
 ## Container image
 
-**What exists.** `Dockerfile`: multi-stage with two targets, both base images pinned by digest
-(python 3.12 slim-bookworm, uv 0.11.16). `runtime` (the last stage, so the default) holds everything
-and serves the Streamlit UI, `fabguard-replay` and `fabguard-monitor`. `slim` (`--target slim`)
-leaves out the six packages that only those three import (streamlit, pyarrow, pandas, matplotlib,
-scipy, scikit-learn) and their exclusive dependencies, 29 packages in all, plus `app.py` and
-`reports/`, and serves the API, the worker and `fabguard-init`. `scripts/check_images.sh` imports
-exactly those three modules in a `docker run` and asserts the excluded packages are absent from
-`slim` and importable in `runtime`; the CI image job runs it on every build. Compose runs `slim`
-for `init`, `api`, `worker` and `alert-sink` and `runtime` for `ui` and `monitor`, and the release
-publishes both (`<version>` and `<version>-slim`) after testing them in those roles. The Kubernetes
-manifests use the same split (`slim` for the API, the worker and the migration Job, `runtime` for
-the UI), and so do the ECS task definitions (`slim` for the api, worker and migrate tasks, `runtime`
-for the ui and replay tasks): the deploy workflow builds both targets and pushes them to the one
-ECR repository as `sha-<commit>` and `sha-<commit>-slim`. The builder runs
-`uv sync --frozen --no-dev --no-editable`: every runtime dependency comes from `uv.lock` with its
-sha256 checked. `uv.lock` does not record build requirements, and the project itself is built from
-source in an isolated environment, so `pyproject.toml` pins the build backend and its dependencies
-(`hatchling` and five more) to exact versions in `[build-system]`. Those are version pins, not
-hashes: a hash-checked build needs a hashed build constraint passed to uv in the Dockerfile, which is
-not done. They are bumped by hand, together; the pins were checked by building the wheel
-with `uv build --wheel` (uv requested exactly those versions); the image build with them was not run. The runtime
-stages copy only the virtualenv (no uv, pip or build tools), prune third-party `tests/`
-directories and run `apt-get upgrade` so fixable Debian CVEs in the pinned base are patched at
-build time. User and group `10001:10001`, no home, no shell, app code root-owned, only `/app/runs`
-writable. It works with a read-only root filesystem. OCI labels take `VERSION`, `REVISION` and
-`CREATED` build arguments. The images have no `HEALTHCHECK` of their own, because each runs several
-different commands; Compose, Kubernetes and ECS each define the check per service.
-`.dockerignore` is an allow-list. The `bge` extra is not installed, so the image uses the `hash`
-embedder.
+**What exists.** One `Dockerfile`, multi-stage, with two targets. Both base images are pinned by
+digest (python 3.12 slim-bookworm, uv 0.11.16).
+
+| Target | Contains | Runs |
+|---|---|---|
+| `runtime` (the last stage, so the default) | everything | the Streamlit UI, `fabguard-replay`, `fabguard-monitor` |
+| `slim` (`--target slim`) | everything except the six packages only those three import (streamlit, pyarrow, pandas, matplotlib, scipy, scikit-learn) with their exclusive dependencies, 29 packages in all, and `app.py` and `reports/` | the API, the worker, `fabguard-init` |
+
+- **The same split everywhere.** Compose runs `slim` for `init`, `api`, `worker` and `alert-sink`
+  and `runtime` for `ui` and `monitor`. Kubernetes runs `slim` for the API, the worker and the
+  migration Job and `runtime` for the UI. ECS runs `slim` for the api, worker and migrate tasks and
+  `runtime` for the ui and replay tasks. The release publishes `<version>` and `<version>-slim`
+  after testing them in those roles; the AWS deploy workflow pushes `sha-<commit>` and
+  `sha-<commit>-slim` to one ECR repository.
+- **The split is checked.** `scripts/check_images.sh` imports those three modules in a `docker run`
+  and asserts that the excluded packages are absent from `slim` and importable in `runtime`. The
+  CI image job runs it on every build.
+- **Locked dependencies.** The builder runs `uv sync --frozen --no-dev --no-editable`: every
+  runtime dependency comes from `uv.lock` with its sha256 checked.
+- **Pinned build backend.** `uv.lock` does not record build requirements, and the project itself
+  is built from source in an isolated environment, so `pyproject.toml` pins the build backend and
+  its dependencies (`hatchling` and five more) to exact versions in `[build-system]`. Those are
+  version pins, not hashes: a hash-checked build needs a hashed build constraint passed to uv in
+  the Dockerfile, which is not done. They are bumped by hand, together. Every image build (CI,
+  the release, local) builds the project with them.
+- **What the final stages hold.** Only the virtualenv (no uv, pip or build tools), with
+  third-party `tests/` directories pruned. `apt-get upgrade` runs so that fixable Debian CVEs in
+  the pinned base are patched at build time.
+- **User and filesystem.** User and group `10001:10001`, no home, no shell, app code owned by
+  root, only `/app/runs` writable. It works with a read-only root filesystem.
+- **Labels and health checks.** OCI labels take `VERSION`, `REVISION` and `CREATED` build
+  arguments. The images have no `HEALTHCHECK` of their own, because each runs several different
+  commands; Compose, Kubernetes and ECS define the check per service.
+- **Build context and extras.** `.dockerignore` is an allow-list. The `bge` extra is not
+  installed, so the image uses the `hash` embedder.
 
 **Size, measured 2026-12-17** on a local build of `f1c8038` (arm64, Colima). `runtime`:
 `docker images` reports 1.24 GB on disk, `docker image inspect` Size is 271475753 bytes (271 MB) and
@@ -330,6 +337,22 @@ database date; this breakdown is from the run in Last verified. They come from t
 reports none). Nothing is suppressed in a `.trivyignore`, so the gate rechecks them whenever
 Debian ships a fix. No package was removed to shrink the list.
 
+**The upstream images are scanned, not gated.** The stack also runs four images this repository
+does not build: pgvector (in Compose, in Kubernetes, as the CI test database and as the `roles`
+container on ECS), Prometheus, Alertmanager and Grafana. `make scan-third-party` runs the same
+Trivy query on the digests pinned in `compose.yaml`, and the CI job of that name does so on every
+run, weekly included, and sends the findings to code scanning. It reports and does not fail,
+because a finding there is fixed by an upstream release and a pin bump, not by a change here. All
+four carry fixable CRITICAL or HIGH findings today; the counts are in
+[Last verified](#last-verified). Almost all are in Go binaries, built with an older Go standard
+library or `golang.org/x/net`: Prometheus, Alertmanager and Grafana themselves, and `gosu` in the
+pgvector image, which the entrypoint uses to drop root (the one CRITICAL is there). The rest are
+a few Debian packages in the pgvector image and Alpine packages in Grafana. Each pin is the newest
+release of its line, and the newer Grafana minor and the alternative tags that were scanned
+(distroless Prometheus and Alertmanager, bookworm pgvector) had as many findings or more, so there
+is no pin to move to yet. None of these findings was read for reachability. The three
+observability images listen on 127.0.0.1 only under Compose.
+
 The two CRITICAL findings were read against what the image contains and what FabGuard does:
 
 | Finding | What it needs | In this image |
@@ -355,37 +378,42 @@ so it is not bit-for-bit reproducible. Delete the layer when the base digest is 
 
 ## Docker Compose
 
-**What exists.** `compose.yaml` runs PostgreSQL 16 + pgvector (digest-pinned), `init` (one of two
-services with a build section: it builds the `slim` image for itself, `api`, `worker` and
-`alert-sink`; it migrates as the database owner), `db-roles` (a one-shot job that runs after `init`
-and creates three data-only database roles, using `deploy/k8s/base/config/runtime_role.sql`), `api`,
-`worker`, `ui` (the other build section: it builds the full `runtime` image for itself and the
-`monitor`), and two optional profiles: `tools` (the `monitor`) and `observability` (Prometheus,
-Alertmanager, a local webhook receiver `alert-sink` and Grafana). Each process type connects as its
-own role, with per-table grants and no `CREATE` on schema `public`: `fabguard_app` for the API (the
-only role that can insert approvals and tickets; `FABGUARD_RUNTIME_DB_USER`/`_PASSWORD`),
-`fabguard_worker` for the worker (`FABGUARD_WORKER_DB_USER`/`_PASSWORD`) and `fabguard_ui` for the
-UI and the monitor (`FABGUARD_UI_DB_USER`/`_PASSWORD`; replay uses the same role), all with LOCAL-ONLY
-default passwords. Each role is still shared by every replica of its process type. Only `init` and
-`db-roles` use the owner. There are two networks: `db` holds PostgreSQL and the services that open a
-database connection (`init`, `db-roles`, `api`, `worker`, `ui`, `monitor`), and the default network
-carries HTTP between the API, worker, UI and the observability containers. Prometheus, Alertmanager,
-Grafana and the alert sink are on the default network only and cannot reach PostgreSQL. The
-per-process role separation holds only while `POSTGRES_PASSWORD` is not the published default: the
-API, worker, UI and monitor containers can reach PostgreSQL, and the owner (a superuser) accepts the
-default password. Every app service has
-`read_only`, a 64 MB `/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`, `init`, CPU, memory and pid
-limits and a healthcheck (api `/readyz`, ui `/_stcore/health`, worker `/livez` on 9100). Order is
-`init` completed, then `api` healthy, then `ui` and `monitor`. Worker `stop_grace_period` is 60 s.
-Host ports bind to 127.0.0.1. The API and worker mount `runs/` read-only; only the UI mounts `data/`.
+**What exists.** `compose.yaml`, with these services:
 
-It starts with no configuration. The defaults for the database password and the three role tokens
-are marked LOCAL-ONLY in the file and must not be used anywhere a network can reach; the API
-refuses to start with the placeholder tokens unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true` is set,
-so the Compose file sets `FABGUARD_ALLOW_INSECURE_DEFAULTS` to `true` by default for its
-placeholder tokens (set it to `false` to have the API insist on real ones). The LLM
-provider defaults to `offline`, so no key is needed. The model is only needed by the UI Replay view
-and `fabguard-replay`; without it the stack starts and the Replay page shows a warning.
+| Service | Image | Role |
+|---|---|---|
+| `postgres` | PostgreSQL 16 + pgvector, pinned by digest | the database |
+| `init` | `slim` (this service has the build section for it) | applies the migrations and indexes the reference corpus, as the database owner |
+| `db-roles` | the pgvector image, for `psql` | one-shot, after `init`: creates the three data-only database roles from `deploy/k8s/base/config/runtime_role.sql` |
+| `api`, `worker` | `slim` | the API and the worker |
+| `ui` | `runtime` (this service has the build section for it) | the Streamlit UI |
+| `monitor` (profile `tools`) | `runtime` | `fabguard-monitor` |
+| `prometheus`, `alertmanager`, `grafana`, `alert-sink` (profile `observability`) | upstream images pinned by digest; `alert-sink` runs `slim` | metrics, alerts, the dashboard and a local webhook receiver |
+
+- **One database role per process type**, with per-table grants and no `CREATE` on schema
+  `public`: `fabguard_app` for the API (the only role that can insert approvals and tickets),
+  `fabguard_worker` for the worker, and `fabguard_ui` for the UI, the monitor and replay. Each
+  has a `FABGUARD_*_DB_USER` and `_PASSWORD` pair with a LOCAL-ONLY default password, and each is
+  shared by every replica of its process type. Only `init` and `db-roles` use the owner. The
+  limits of this separation are under [Database roles](#database-roles).
+- **Two networks.** `db` holds PostgreSQL and the services that open a database connection
+  (`init`, `db-roles`, `api`, `worker`, `ui`, `monitor`). The default network carries HTTP between
+  the API, the worker, the UI and the observability containers, which are on that network only
+  and cannot reach PostgreSQL.
+- **Hardening.** Every app service has `read_only`, a `/tmp` tmpfs (64 MB; 128 MB for the UI),
+  `cap_drop: ALL`, `no-new-privileges`, `init`, CPU, memory and pid limits, and a health check
+  (api `/readyz`, ui `/_stcore/health`, worker `/livez` on 9100).
+- **Order and shutdown.** `init` completes, then `api` is healthy, then `ui` and `monitor` start.
+  The worker's `stop_grace_period` is 60 s.
+- **Ports and mounts.** Host ports bind to 127.0.0.1. The API and the worker mount `runs/`
+  read-only; only the UI mounts `data/`.
+- **It starts with no configuration.** The defaults for the database password and the three role
+  tokens are marked LOCAL-ONLY in the file and must not be used anywhere a network can reach. The
+  API refuses the placeholder tokens unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, so the
+  Compose file sets that flag to `true` by default (set it to `false` to have the API insist on
+  real tokens). The LLM provider defaults to `offline`, so no key is needed.
+- **The model is optional.** Only the UI Replay view and `fabguard-replay` need it; without it
+  the stack starts and the Replay page shows a warning.
 
 ```bash
 make up                        # mkdir -p runs data; docker compose up -d --build
@@ -457,13 +485,14 @@ pull-request run. Jobs:
 
 | Job | What it runs | Local equivalent |
 |---|---|---|
-| `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), mypy on the 15 runtime modules listed in `pyproject.toml` (inside the `make lint-py` step, whose label names only ruff), shellcheck, actionlint, hadolint, `docker compose config --quiet`, the repeated-pins check | `make lint`, `make lint-pins`, plus `docker compose --env-file /dev/null config -q` for the compose step |
+| `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), mypy on the 15 runtime modules listed in `pyproject.toml`, shellcheck, actionlint, hadolint, `docker compose config --quiet`, the repeated-pins check | `make lint`, `make lint-pins`, plus `docker compose --env-file /dev/null config -q` for the compose step |
 | `secrets` | gitleaks over the full history with `.github/gitleaks.toml` | `make secrets` |
-| `test` | pytest with branch coverage against a pgvector service container, fail under 73% | `make test-pg` |
+| `test` | pytest with branch coverage against a pgvector service container, fail under 73%. One module applies `runtime_role.sql` with `psql` and runs the API, the worker and the UI's writes as the three least-privilege roles; it fails, and does not skip, when the runner has no `psql` 15 or later | `make test-pg` |
 | `observability` | promtool config, rules and rule unit tests; `amtool check-config` on the Alertmanager config; dashboard and alert queries checked against the real metric classes | `make obs-validate` |
 | `audit` | pip-audit of the locked runtime dependencies. pip-audit and its own dependencies are a dependency group in `uv.lock`, run from it in a throwaway environment; the group is not installed in the images or the dev environment | `make audit` |
 | `image` | Buildx build of both Dockerfile targets (`runtime` and `slim`), linux/amd64, GitHub Actions layer cache, `scripts/check_images.sh` on the pair, both saved as artifacts | `make build`, `docker build --target slim`, `scripts/check_images.sh` |
 | `scan` | Trivy 0.77.0 on the `runtime` image: SARIF to code scanning (not for fork PRs), then fail on fixable CRITICAL/HIGH; the same gate on the `slim` image | `make scan`, `make scan SCAN_TAR=...` |
+| `scan-third-party` | Trivy on each of the four upstream images pinned in `compose.yaml` (one matrix leg per image): the counts go to the job summary and the findings to code scanning. Advisory: it does not fail on findings and is not a required check | `make scan-third-party` |
 | `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery | `SMOKE_CHAOS=1 make smoke` |
 
 Also: `.pre-commit-config.yaml` (ruff, mypy on the runtime modules, hygiene hooks, gitleaks;
@@ -474,8 +503,8 @@ digest and run through Docker, so besides Docker and uv nothing needs installing
 see those pins; bump them by hand.
 
 `make setup` installs the locked dev environment. `make format` applies ruff. The Docker-based tool
-targets (`lint-shell`, `lint-workflows`, `lint-docker`, `secrets`, `scan`, `obs-validate`,
-`tf-validate`) bind-mount
+targets (`lint-shell`, `lint-workflows`, `lint-docker`, `secrets`, `scan`, `scan-third-party`,
+`obs-validate`, `tf-validate`) bind-mount
 the checkout; outside CI they first check that Docker can see it and stop with a message that
 says so if it cannot (Colima and Lima share only `$HOME` by default).
 
@@ -486,7 +515,7 @@ mypy checks the runtime modules, not the whole tree: `follow_imports = "silent"`
 `ignore_missing_imports` keep it to FabGuard's own code, and the tests, `app.py` and the training
 and evaluation modules are not in its file list.
 
-**Status: run on GitHub.** `ci.yml` ran on a pushed `main` commit and all eight jobs
+**Status: run on GitHub.** `ci.yml` ran on a pushed `main` commit and every job
 passed (the run, the commit and the numbers are in [Last verified](#last-verified)): the amd64 build
 of both image targets and its artifact hand-off to `scan` and `smoke`, the Trivy gate on both, the
 Compose smoke job and the PostgreSQL test job. actionlint (with shellcheck) is also clean on every
@@ -497,25 +526,33 @@ lowest-covered modules are the data-preparation and training commands (`train`, 
 
 ## Release
 
-**What exists.** `.github/workflows/release.yml`, triggered by a `v*` tag (or by hand, as a
-rehearsal; see below). `verify` requires a
-semantic-version tag, a commit that is an ancestor of `origin/main`, a tag equal to the
-`pyproject.toml` version (0.1.0; a pre-release suffix such as `-rc.1` is allowed), and a successful `ci.yml` run on the tagged commit
-(`gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success`), so a red commit cannot
-be published. `image` builds both targets (`runtime` and `slim`) for `linux/amd64` and `linux/arm64`
-under QEMU and pushes each to `ghcr.io/suhas-123-cell/fabguard-ai` by digest only, with a BuildKit
-SBOM and max-mode provenance. A pushed digest names a multi-arch index, so the workflow looks up
-each platform's own manifest digest in it and pulls, checks, Trivy-scans (fixable CRITICAL/HIGH) and
-runs that single-platform image, for both targets on both architectures. On the amd64 pair
-`scripts/check_images.sh` checks the contents, and both must carry the version and the commit in
-their labels. The amd64 pair then passes
-the Compose smoke test (without the observability profile), `slim` as init, API and worker and
-`runtime` as the UI. Only then are the tags `<version>`, `<major>.<minor>` and `sha-<short>` applied
-to the `runtime` digest, the same tags with a `-slim` suffix to the `slim` digest, and a GitHub
-build-provenance attestation created for each, so what is published is what was scanned and run.
-`github-release` runs `gh release create --generate-notes` (a pre-release if the tag has a hyphen)
-with the pull command and immutable digest. A pre-release tag such as `v0.1.0-rc.1` gets
-`<version>` and `sha-<short>` only: `<major>.<minor>` and `latest` are not moved by it.
+**What exists.** `.github/workflows/release.yml`, triggered by a `v*` tag, or by hand as a
+rehearsal (below). Three jobs, in order:
+
+1. **`verify`** refuses the tag unless all of these hold, so a red commit cannot be published:
+   - the tag is a semantic version and equals the `pyproject.toml` version (0.1.0; a pre-release
+     suffix such as `-rc.1` is allowed);
+   - the commit is an ancestor of `origin/main`;
+   - `ci.yml` succeeded on that commit
+     (`gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success`).
+2. **`image`** publishes only what it has scanned and run:
+   - it builds both targets (`runtime` and `slim`) for `linux/amd64` and `linux/arm64` under QEMU
+     and pushes each to `ghcr.io/suhas-123-cell/fabguard-ai` by digest only, with a BuildKit SBOM
+     and max-mode provenance;
+   - a pushed digest names a multi-arch index, so it looks up each platform's own manifest digest
+     and pulls, Trivy-scans (fixable CRITICAL/HIGH) and runs that single-platform image, for both
+     targets on both architectures;
+   - on the amd64 pair `scripts/check_images.sh` checks the contents, both must carry the version
+     and the commit in their labels, and the pair passes the Compose smoke test (without the
+     observability profile), `slim` as init, API and worker and `runtime` as the UI;
+   - only then does it apply the tags `<version>`, `<major>.<minor>` and `sha-<short>` to the
+     `runtime` digest and the same tags with a `-slim` suffix to the `slim` digest, and create a
+     GitHub build-provenance attestation for each.
+3. **`github-release`** runs `gh release create --generate-notes` (a pre-release if the tag has a
+   hyphen) with the pull command and the immutable digest.
+
+A pre-release tag such as `v0.1.0-rc.1` gets `<version>` and `sha-<short>` only: `<major>.<minor>`
+and `latest` are not moved by it.
 
 "Run workflow" on `main` is a rehearsal: the same jobs on the same commit rules, with the steps
 that make a release (tags, attestations, the GitHub release) skipped. It leaves untagged digests
@@ -541,16 +578,20 @@ attestation, and nothing in this repository requires it before a deploy.
 
 ## Observability
 
-**What exists.** `deploy/observability/`: a Prometheus config with four scrape targets (`api:8000`,
-`worker:9100`, Prometheus itself and Alertmanager), 15 alert rules with runbook annotations
-(`prometheus/rules/fabguard.rules.yml`: eleven for the API, worker and database, plus `Watchdog`,
-`FabGuardMonitoringTargetDown`, `FabGuardTargetMissing` and `FabGuardRestartLoop` that watch the
-monitoring path itself), promtool unit tests for them, an Alertmanager config with two inhibit
-rules (below), Grafana provisioning (datasource uid `fabguard-prometheus`) and one read-only dashboard
-`FabGuard overview` (18 panels, uid `fabguard-overview`). Both run as the Compose `observability`
-profile, digest-pinned, read-only, bound to 127.0.0.1. Prometheus sends firing alerts to
-Alertmanager, which groups them, shows them on `127.0.0.1:9093` and posts them to the `alert-sink`
-service (`scripts/alert_sink.py`), a local webhook receiver that keeps what it was sent.
+**What exists.** `deploy/observability/`, run as the Compose `observability` profile (images
+pinned by digest, read-only, bound to 127.0.0.1):
+
+- **Prometheus** with four scrape targets: `api:8000`, `worker:9100`, Prometheus itself and
+  Alertmanager.
+- **16 alert rules**, each with a runbook annotation (`prometheus/rules/fabguard.rules.yml`), and
+  promtool unit tests for every one. Twelve watch the API, the worker and the database. Four
+  watch the monitoring path itself: `Watchdog`, `FabGuardMonitoringTargetDown`,
+  `FabGuardTargetMissing` and `FabGuardRestartLoop`. The [Runbook](#runbook) lists them all.
+- **Alertmanager** with two inhibit rules (below). It groups the firing alerts, shows them on
+  `127.0.0.1:9093` and posts them to `alert-sink` (`scripts/alert_sink.py`), a local webhook
+  receiver that keeps what it was sent.
+- **Grafana** with a provisioned datasource (uid `fabguard-prometheus`) and one read-only
+  dashboard, `FabGuard overview` (18 panels, uid `fabguard-overview`).
 
 ```bash
 make up-observability           # then Prometheus > Status > Targets and Alerts; Grafana user admin
@@ -559,18 +600,18 @@ make obs-validate               # promtool check rules/config, promtool test rul
 ```
 
 `scripts/check_observability.py` imports the real metric classes and fails if a dashboard panel or
-alert queries a metric or label the code does not export, or an alert lacks a runbook; 36 queries
-passed. It was shown to reject a bad metric and a bad label.
+alert queries a metric or label the code does not export, or an alert lacks a runbook. It was
+shown to reject a bad metric and a bad label.
 
-**Status: run**, with limits. On a live stack all four targets were up, all 15 rules loaded and
+**Status: run**, with limits. On a live stack all four targets were up, every rule loaded and
 only the `Watchdog` (which always fires) was active on a healthy stack, every dashboard query
-evaluated, and Grafana served the provisioned dashboard. All 15 alerts have promtool unit tests (a
+evaluated, and Grafana served the provisioned dashboard. Every alert has promtool unit tests (a
 series that must fire and one that must not). Two also fired for real. `FabGuardDatabaseUnreachableFromApi`
 goes pending, then firing, reaches Alertmanager and the webhook, and resolves after PostgreSQL comes
 back, in the `SMOKE_CHAOS=1` phase of the smoke test, which the CI smoke job runs on every push
 (Last verified). `FabGuardWorkerDown` fired 141 s after the worker was stopped by hand on the
 smoke stack, reached the webhook, and resolved after the worker was started again (Last
-verified; one run, by hand, not part of the smoke test). `Watchdog` fires on every stack and the smoke test requires it. The other 12 rules
+verified; one run, by hand, not part of the smoke test). `Watchdog` fires on every stack and the smoke test requires it. The other 13 rules
 have not been exercised by a real fault. `FabGuardReadinessFailing` evaluates the last minute of
 503s, so it clears about a minute after the last one (it is covered by promtool cases only). The
 Streamlit UI exports no metrics, so no alert watches it. The thresholds are starting points for a
@@ -618,7 +659,7 @@ a no-permission ServiceAccount with no token mounted, an example-only Secret, Po
 pgvector as a single-replica StatefulSet, the `fabguard-init` Job, Deployments for api, worker and
 ui, PVCs, an API PodDisruptionBudget and HPA, and default-deny NetworkPolicies with only the real
 flows. Every container runs non-root with a read-only root, no capabilities and a RuntimeDefault
-seccomp profile. `overlays/local` runs on kind; `overlays/production` is a sketch (release image,
+seccomp profile, and has `ephemeral-storage` limits; every `emptyDir` has a size limit. `overlays/local` runs on kind; `overlays/production` is a sketch (release image,
 managed database, external Secret, ReadWriteMany storage, an ingress for `/v1` only, egress policies).
 `.github/workflows/k8s.yml` validates the manifests and deploys to a kind cluster on a runner.
 
@@ -676,6 +717,11 @@ infrastructure errors the worker exits 1, and the kubelet's crash back-off (up t
 delays its return after the database is back (see [Retries](RUNTIME.md#retries-and-dead-lettering)).
 A shorter outage does not restart it.
 
+Nothing alerts on a stuck rollout. The example Prometheus scrapes only running pods and there is
+no kube-state-metrics, so a new pod that cannot pull its image or be scheduled raises no alert
+while the old pods serve; `kubectl rollout status` in `deploy.sh` is the only detector
+([deploy/k8s/README.md](../deploy/k8s/README.md), "Monitoring example").
+
 Limits: kind has one node, so more than one worker or API replica across nodes, ReadWriteOnce
 sharing and topology spread were not exercised. The artifacts PVC is ReadWriteOnce locally and
 needs ReadWriteMany or another shared filesystem on a real cluster; the code stores artifacts as
@@ -690,39 +736,49 @@ AWS infrastructure as code (Terraform, ECS on Fargate, RDS PostgreSQL 16 + pgvec
 Secrets Manager, KMS, CloudWatch alarms, GitHub OIDC deploy pipeline) is written and statically
 validated. It has never been applied to an AWS account.
 
-**What exists.** `deploy/terraform/`: ten local modules (`kms`, `network`, `ecr`, `database`,
-`secrets`, `storage`, `iam`, `alb`, `ecs`, `observability`), a `bootstrap/` root for the S3 state
-bucket, and `envs/dev/` (S3 backend with native locking). Providers are pinned (aws `~> 6.75`,
-random `~> 3.8`) with committed lock files, and `required_version` is `>= 1.11`. Three ECS services
-(API, worker, UI) run the one `runtime` image, and every container, the one-off seed task
-included, runs as uid 10001; the ALB publishes only the API (`/v1/*`, `/livez`, `/readyz`,
-`/health`) and answers 404 for everything else, including `/metrics`. **The UI is not published by
-default**: its service runs no tasks unless `expose_ui` is set together with HTTPS and an OIDC login,
-because it has no login of its own. EFS holds `runs/` and `data/` because the UI writes artifacts as
-files that the API and worker read back. The database master password is generated by Terraform
-(ephemeral, write-only, never in state); only the migrate task holds it, as `PGPASSWORD`. The
-migrate task definition has two containers, `migrate` (`fabguard-init`) and then `roles`, which runs
-`deploy/k8s/base/config/runtime_role.sql` and creates three data-only roles: `fabguard_app` for the API,
-`fabguard_worker` for the worker and `fabguard_ui` for the UI and the replay task, each with per-table
-grants. The services get their own role's password as `PGPASSWORD` with a password-less URL. Neither
-the master password nor the role passwords rotate by themselves (see Known limits). Role tokens are
-generated the same way. The
-GitHub deploy role is trusted only for a job that has both the OIDC subject of one GitHub
-Environment of this repository and a `job_workflow_ref` of `deploy-aws.yml` on `main`, so another
-workflow file, a branch, a tag or a pull request cannot assume it; no AWS keys are stored in
-GitHub. The role's policy is scoped by resource, but it can register task definitions and pass the
-execution role, so it is worth as much as the database master credentials and every injected
-secret ([deploy/terraform/README.md](../deploy/terraform/README.md), "What the deploy role can reach").
-The `roles` container's psql image is served from a second ECR repository, `fabguard-mirror`, by
-the upstream digest; the deploy workflow copies it there once per pin, so a deploy does not pull
-from Docker Hub. Container health checks use `/livez` and not `/readyz`, so a
-database failover does not put every task in a restart loop. `deploy-aws.yml` runs only on manual
-dispatch from `main` (never on a push or a published release) and does nothing unless the repository variable
-`AWS_DEPLOY_ROLE_ARN` is set; it builds the image, scans it with Trivy and runs it, and only then
-pushes it to ECR, writes a CycloneDX SBOM and a GitHub provenance attestation for the pushed digest, runs the migration task, rolls out, smoke-tests `/livez` and `/readyz` through the ALB and rolls back to the
-previous task-definition revisions if that fails. `terraform.yml` runs fmt, validate, a
-mock-provider `terraform test` of `envs/dev`, tflint and Checkov with no credentials and never plans
-or applies against an account.
+**What exists.** `deploy/terraform/`:
+
+- **Layout.** Ten local modules (`kms`, `network`, `ecr`, `database`, `secrets`, `storage`, `iam`,
+  `alb`, `ecs`, `observability`), a `bootstrap/` root for the S3 state bucket, and `envs/dev/` (S3
+  backend with native locking). Providers are pinned (aws `~> 6.75`, random `~> 3.8`) with
+  committed lock files, and `required_version` is `>= 1.11`.
+- **Services and images.** Three ECS services (API, worker, UI) and three one-off tasks (migrate,
+  seed, replay). The api and worker services and the migrate task run the `slim` image
+  (`<tag>-slim`); the ui and replay tasks run `runtime`. Every container, the seed task included,
+  runs as uid 10001.
+- **What is published.** The ALB publishes only the API (`/v1/*`, `/livez`, `/readyz`, `/health`)
+  and answers 404 for everything else, `/metrics` included. **The UI is not published by
+  default**: its service runs no tasks unless `expose_ui` is set together with HTTPS and an OIDC
+  login, because it has no login of its own.
+- **Storage.** EFS holds `runs/` and `data/`, because the UI writes artifacts as files that the
+  API and the worker read back.
+- **Database credentials.** Terraform generates the master password (ephemeral, write-only, never
+  in state); only the migrate task holds it, as `PGPASSWORD`. That task definition has two
+  containers: `migrate` (`fabguard-init`) and then `roles`, which runs
+  `deploy/k8s/base/config/runtime_role.sql` and creates the three data-only roles (`fabguard_app`
+  for the API, `fabguard_worker` for the worker, `fabguard_ui` for the UI and the replay task).
+  Each service gets its own role's password as `PGPASSWORD` with a password-less URL. No password
+  rotates by itself (see Known limits). The role tokens are generated the same way.
+- **The psql image.** The `roles` container's image is served from a second ECR repository,
+  `fabguard-mirror`, by the upstream digest; the deploy workflow copies it there once per pin, so
+  a deploy does not pull from Docker Hub.
+- **Health checks** use `/livez` and not `/readyz`, so a database failover does not put every
+  task in a restart loop.
+- **The GitHub deploy role** is trusted only for a job that has both the OIDC subject of one
+  GitHub Environment of this repository and a `job_workflow_ref` of `deploy-aws.yml` on `main`,
+  so another workflow file, a branch, a tag or a pull request cannot assume it, and no AWS keys
+  are stored in GitHub. Its policy is scoped by resource, but it can register task definitions
+  and pass the execution role, so it is worth as much as the database master credentials and
+  every injected secret
+  ([deploy/terraform/README.md](../deploy/terraform/README.md), "What the deploy role can reach").
+- **`deploy-aws.yml`** runs only on manual dispatch from `main` (never on a push or a published
+  release) and does nothing unless the repository variable `AWS_DEPLOY_ROLE_ARN` is set. It builds
+  both image targets, scans them with Trivy and runs them, and only then pushes them to ECR,
+  writes a CycloneDX SBOM and a GitHub provenance attestation for the pushed digest, runs the
+  migration task, rolls out, smoke-tests `/livez` and `/readyz` through the ALB, and rolls back to
+  the previous task-definition revisions if that fails.
+- **`terraform.yml`** runs fmt, validate, a mock-provider `terraform test` of `envs/dev`, tflint
+  and Checkov with no credentials. It never plans or applies against an account.
 
 ```bash
 make tf-validate                                   # fmt -check, init -backend=false, validate, both roots, then terraform test in envs/dev (in Docker)
@@ -741,14 +797,17 @@ passes on GitHub; the commit and the numbers are in [Last verified](#last-verifi
 `terraform validate` and a plan never evaluate a value the provider computes (the database address,
 ARNs, the rendered `container_definitions`), which is how an output that indexed an empty list
 passed every earlier check and would have failed the first apply. `envs/dev/tests/wiring.tftest.hcl`
-applies the root against mock providers so those expressions run; it fails on that bug. Its values
+applies the root against mock providers so those expressions run; it fails on that bug. Its runs
+also cover the variants a default apply never reaches: `egress_mode = "vpc_endpoints"` (with and
+without images of your own), `private_aws_endpoints`, the HTTPS listener, a spot worker with a
+pinned model, and an LLM provider with its key secret
+([deploy/terraform/README.md](../deploy/terraform/README.md) lists what each asserts). Its values
 are invented, so it tests the wiring between modules, not AWS, and it does not test IAM policy
 content (policy documents are data sources, which the mock replaces).
 
-An offline `terraform plan` of `envs/dev` was rendered for this revision with mock credentials
-and a local stand-in for the single STS call: 139 resources to add for the default variables, 145
-with `egress_mode=vpc_endpoints` and 148 with `private_aws_endpoints = true`; no request went to
-AWS. Details are in [deploy/terraform/README.md](../deploy/terraform/README.md). **Unrun**, and unobserved, because there is no AWS account behind this:
+An offline `terraform plan` of `envs/dev` was also rendered by hand, with mock credentials and a
+local stand-in for the single STS call; no request went to AWS. The resource counts are in
+[Last verified](#last-verified) and the details in [deploy/terraform/README.md](../deploy/terraform/README.md). **Unrun**, and unobserved, because there is no AWS account behind this:
 Fargate creating `/app/data` under a read-only root, EFS access points with IAM authorisation, the
 secret injection syntax, Cloud Map registration, autoscaling and circuit-breaker behaviour, every
 alarm, the IAM sufficiency of the deploy role, `deploy-aws.yml` and the pgvector version RDS ships
@@ -800,6 +859,7 @@ access logs, single-AZ database by default, no staging or production environment
 | Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks in the full history (Last verified); seven historical `generic-api-key` false positives (six dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
 | Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix; 2 CRITICAL and 75 HIGH unfixed Debian findings remain in the local image (Last verified, [Container image](#container-image)) |
+| Upstream image scan | `make scan-third-party` and the CI job of that name: Trivy on the pgvector, Prometheus, Alertmanager and Grafana digests pinned in `compose.yaml` | run locally and on GitHub; **advisory, not a gate**. All four carry fixable CRITICAL/HIGH findings with no newer pin to move to (Last verified, [Container image](#container-image)) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
 | Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run locally and Checkov again by `terraform.yml` (0 failed checks; Trivy config 0 HIGH/CRITICAL; Last verified); kubeconform run; Pod Security enforcement run on kind (an earlier revision) |
 | Static analysis | `.github/workflows/codeql.yml` (python and actions, weekly and on push and PR) | run on GitHub (Last verified); findings not reviewed beyond the green result |
@@ -925,10 +985,11 @@ response finds its lines.
 | `FabGuardReadinessFailing` (critical) | `/readyz` or `/health` has been returning 503 (rate over the last minute above zero) continuously for 5 minutes: `event_deliveries` could not be queried within 3 seconds. It clears about a minute after the last 503, so an outage that is already over does not page. | 1. `docker compose ps postgres` and `pg_isready`. 2. Connection limits, disk and, on AWS, failover state. 3. Confirm `fabguard-init` ran (`docker compose logs init`). |
 | `FabGuardDatabaseUnreachableFromApi` (critical) | The API is up but has stopped reporting `fabguard_deliveries_pending`, which is omitted when the database does not answer in 2 seconds, for 1 minute. Fires even if nothing calls `/readyz`. It is meant to be the first page of a database outage and holds back the worker and symptom alerts. | Same three as `FabGuardReadinessFailing`; the API's own `/readyz` will show 503. |
 | `FabGuardHighServerErrorRate` (warning) | More than 5% of requests failed with 5xx for 10 minutes (and at least 0.05 requests/s, so one error on an idle API stays quiet). | 1. `sum by (route, status) (rate(fabguard_http_requests_total{status=~"5.."}[5m]))` to find the route. 2. Search the logs for that route at ERROR and use a `request_id` from a failed response. 3. A 503 mix points at the database being unreachable; a 500 mix at a code defect or at a database that answers but refuses the query (a missing grant or migration; the log line carries the driver's error class); check the latest deploy. |
+| `FabGuardAuthFailures` (warning) | The API answered 401 or 403 more than 0.2 times a second (12 a minute) for 5 minutes. The API has no rate limit or lockout of its own, so this is the only sign of someone guessing tokens. | 1. `sum by (route, status) (rate(fabguard_http_requests_total{status=~"401\|403"}[5m]))` to find the route and the code. 2. A steady 401 after a token rotation is a caller with the old token; 403 is a valid token on a route its role may not use. 3. Otherwise find the source in the API request logs (`"status":401`; `client` is the peer address), block it at the ingress or load balancer, and rotate the three role tokens if one may have been found. |
 | `FabGuardHighLatencyP95` (warning) | API p95 above 1 s for 10 minutes. | 1. `histogram_quantile` per route over `sum by (le, route)` to find which route. 2. Database load and slow queries (ingest and approve are synchronous writes). 3. API CPU throttling and memory. |
-| `FabGuardInvestigationsFailing` (warning) | `failed` or `dead` investigations above about 3 per 10 minutes. `failed` retries; `dead` used all 3 attempts, or was released 50 times by infrastructure errors, and failed closed with no report. | 1. Worker logs for "investigation attempt failed" (error class only). 2. The LLM provider: quota or malformed responses (timeouts and a rejected key show as `infrastructure_error`, see `FabGuardInfrastructureErrors`). 3. Database errors. |
-| `FabGuardInfrastructureErrors` (warning) | The worker keeps hitting provider or database errors (any `infrastructure_error` outcome for 10 minutes). The delivery is released without spending an attempt, so `failed` stays at zero and nothing finishes until the cause clears; a delivery released 50 times is dead-lettered and then shows as `dead` (`FabGuardInvestigationsFailing`). | 1. Worker logs for "worker result outcome=infrastructure_error" and the error class just before it. 2. A rejected `FABGUARD_LLM_API_KEY` or model name (HTTP 401/403/404, held back 5 minutes per delivery) or an unreachable provider (egress, DNS, outage). 3. The database: `FabGuardReadinessFailing` tells that case apart. The worker keeps retrying in its own process; after five minutes of nothing but these errors it exits 1 and the orchestrator restarts it (on Kubernetes, with crash back-off of up to 5 minutes). |
-| `FabGuardWorkerStalled` (critical) | The worker answers scrapes but has not completed a poll or graph step for 5 minutes, for example after a database restart or a hung provider call. Its own `/livez` returns 503 from about 3 minutes, so the orchestrator should already be restarting it. | 1. Worker logs around the last "worker result" line. 2. Ask the worker for `seconds_since_last_poll`: `docker compose exec worker python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/livez').read())"` (the port is not published to the host; a 503 raises HTTPError, which is the answer). 3. Restart the worker; the queue is durable. |
+| `FabGuardInvestigationsFailing` (warning) | `failed` or `dead` investigations above about 3 per 10 minutes. `failed` retries; `dead` used all 3 attempts, or was released 50 times by infrastructure errors, and failed closed with no report. | 1. Worker logs for "investigation attempt failed" (error class only). 2. The LLM provider: quota or malformed responses (timeouts, a rejected key and a rejected request show as `infrastructure_error`, see `FabGuardInfrastructureErrors`). 3. Database errors. |
+| `FabGuardInfrastructureErrors` (warning) | The worker keeps hitting provider or database errors (any `infrastructure_error` outcome for 10 minutes). The delivery is released without spending an attempt, so `failed` stays at zero and nothing finishes until the cause clears; a delivery released 50 times is dead-lettered and then shows as `dead` (`FabGuardInvestigationsFailing`). | 1. Worker logs for "worker result outcome=infrastructure_error" and the error class just before it. 2. A rejected `FABGUARD_LLM_API_KEY` or model name, or a model that does not accept the request (HTTP 400/401/403/404/422, held back 5 minutes per delivery; a 400 or 422 usually means the model lacks JSON-schema structured output), or an unreachable provider (egress, DNS, outage). 3. The database: `FabGuardReadinessFailing` tells that case apart. The worker keeps retrying in its own process; after five minutes of nothing but these errors it exits 1 and the orchestrator restarts it (on Kubernetes, with crash back-off of up to 5 minutes). |
+| `FabGuardWorkerStalled` (critical) | The worker answers scrapes but has not completed a poll or graph step for 5 minutes, for example after a database restart or a hung provider call. Its own `/livez` returns 503 from about 3 minutes. Kubernetes (liveness probe) and ECS (container health check) replace the worker on that. Compose only marks the container unhealthy and never restarts it. | 1. Worker logs around the last "worker result" line. 2. Ask the worker for `seconds_since_last_poll`: `docker compose exec worker python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/livez').read())"` (the port is not published to the host; a 503 raises HTTPError, which is the answer). 3. On Compose, `docker compose restart worker`; elsewhere check that the orchestrator did replace it. The queue is durable. |
 | `FabGuardDeliveriesBacklogGrowing` (warning) | Pending deliveries are above zero and above their value 15 minutes ago, for 15 minutes: work arrives faster than it finishes. | 1. A worker is up and logging "worker result". 2. `fabguard_investigation_duration_seconds` for slow runs. 3. Add worker replicas (claims use `SKIP LOCKED`); not load-tested. |
 | `FabGuardDeliveriesNotDraining` (warning) | The backlog did not reach zero in 30 minutes. | 1. Check `FabGuardWorkerStalled` and worker logs. 2. The provider (failed or dead investigations). 3. The number of workers. |
 | `Watchdog` (none) | Always firing by design: the heartbeat. Alertmanager sends it to its own receiver about every minute. Its absence, not its presence, is the signal. | 1. Compose: `GET /watchdog` on the `alert-sink` shows the count and the age of the last one. 2. If it stopped, Prometheus, Alertmanager or the route between them is down: check `FabGuardMonitoringTargetDown` and `docker compose ps prometheus alertmanager`. 3. Nothing pages on its absence in this repository; a real deployment needs a dead-man's-switch service. Never silence it. |
@@ -967,16 +1028,22 @@ test, on every CI run; Last verified).
 - Alertmanager's only receiver is the local `alert-sink` webhook, and there is no log aggregation or
   tracing backend. Nothing pages anyone. Of the six symptom alerts the inhibit rules hold back,
   only `FabGuardWorkerDown` was observed being withheld, and that one was posted by the test.
-  Thirteen of the 15 alert rules have never fired on a real fault.
+  Only two alert rules have fired on a real fault ([Observability](#observability)).
 - The Kubernetes production overlay is a sketch that has never been applied. kind ran one node;
   multi-node behaviour and multiple worker replicas were not tested.
 - No amd64 build or run was made on this machine (aarch64 only). The amd64 images were built,
   scanned and smoke-tested only by GitHub Actions. The release's arm64 images were built under
   QEMU, where they got an import check only; their smoke test was run by hand on this laptop,
   once, and is not part of the workflow.
-- The 2 CRITICAL and 75 HIGH Debian findings without a fix are accepted, not suppressed. The two
-  CRITICAL ones were read for reachability and the HIGH ones were not (see
+- The CRITICAL and HIGH Debian findings without a fix in the two FabGuard images are accepted,
+  not suppressed. The two CRITICAL ones were read for reachability and the HIGH ones were not.
+  The four upstream images (pgvector, Prometheus, Alertmanager, Grafana) carry fixable CRITICAL
+  and HIGH findings that are reported and not gated, and none was read for reachability (see
   [Container image](#container-image)).
+- The API has no rate limit and no lockout on failed authentication. One alert on the 401 and
+  403 rate is the only detection, and on Kubernetes and AWS nothing delivers that alert to a
+  person.
+- Nothing alerts on a stuck Kubernetes rollout (no kube-state-metrics).
 - No failover test: the checkpointer reconnect was verified by terminating database backends, not by
   restarting PostgreSQL under a running investigation or by an RDS Multi-AZ failover. The worker
   rode out a stopped PostgreSQL for about a minute, idle, in the Compose smoke test and on kind;

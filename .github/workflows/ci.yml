@@ -45,7 +45,7 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
       - run: uv sync --frozen --extra dev --python 3.12
-      - name: ruff check and ruff format --check
+      - name: ruff and mypy (make lint-py)
         run: make lint-py
       - name: shellcheck
         run: make lint-shell

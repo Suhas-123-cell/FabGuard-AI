@@ -1,7 +1,8 @@
 # FabGuard on Kubernetes
 
-Plain kustomize (no Helm). One container image runs every process; the command is chosen per
-workload.
+Plain kustomize (no Helm). Two images built from one Dockerfile run the processes (`slim` for the
+API, the worker and the migration Job, `runtime` for the UI; see "Two images" below); the command
+is chosen per workload.
 
 ```
 base/                      namespace, config, example Secret, PostgreSQL, migration Job, roles Job, api,
@@ -112,10 +113,12 @@ Limitations, stated plainly:
 The worker has no request port. It serves `/metrics` and `/livez` on 9100 from a thread in the same
 process. `/livez` answers 503 when the polling loop has not completed a poll or a graph-node
 boundary for 180 seconds (with the default settings), so a wedged loop gets the pod restarted, and
-the readiness probe uses the same endpoint, so a stalled worker also reads NotReady. The earlier
-kind run, made when liveness and readiness only hit `/metrics`, showed a worker stalling for about
-2.5 minutes after a Postgres restart before it exited and was restarted; the `/livez` probe paths
-have been rendered and schema-validated but were not re-run on a cluster. The heartbeat also beats
+the readiness probe uses the same endpoint, so a stalled worker also reads NotReady. The CI kind
+job (`k8s.yml`) deploys with these probes: `hack/deploy.sh` waits for the worker rollout, which
+completes only once `/livez` has answered 200 to the startup and readiness probes. The restart
+itself has not been seen on a cluster, because no test wedges the loop: the 503 after 180 seconds
+is covered by unit tests, and the liveness probe acting on it is standard Kubernetes behaviour that
+was not exercised here. The heartbeat also beats
 when a poll fails with an infrastructure error, so `/livez` does not report a database outage (see
 "After a database outage" below). `fabguard_deliveries_pending` not draining remains the alert-side
 backstop.
@@ -128,13 +131,13 @@ backstop.
   false`, `readOnlyRootFilesystem: true` (writes go to `emptyDir` on `/tmp`, or to the PVCs),
   `drop: [ALL]`, seccomp `RuntimeDefault`. Checked in a running pod: `CapEff` all zero,
   `NoNewPrivs 1`, `Seccomp 2`, writes to `/app` rejected.
-- The ServiceAccount has no permissions and no token is mounted.
-- Least privilege per workload: the API holds the three role tokens and the database URL; the worker
-  holds the database URLs and the LLM key and no token; the UI holds the producer and analyst tokens
 - Every `emptyDir` has a `sizeLimit` (64Mi for `/tmp`, 128Mi for the UI: the sizes Compose gives
   the same paths) and every container has `ephemeral-storage` requests and limits, so the kubelet
   evicts a pod that fills its scratch space or its log allowance before it fills the node's disk.
   Rendered and schema-validated, and the install runs with them; no test fills a volume.
+- The ServiceAccount has no permissions and no token is mounted.
+- Least privilege per workload: the API holds the three role tokens and the database URL; the worker
+  holds the database URLs and the LLM key and no token; the UI holds the producer and analyst tokens
   and the database URL, and not the reviewer token (an unauthenticated UI must not be able to approve).
 - **Least privilege in the database.** Four logins. The owner (`fabguard`, a superuser in the bundled
   PostgreSQL) is used by two Jobs only: `fabguard-init` creates the tables, then `fabguard-roles`
@@ -175,8 +178,12 @@ the two migration-component Jobs (`fabguard-init`, `fabguard-roles`) to postgres
 (kindnet enforces NetworkPolicy) a probe matrix produced exactly that: a pod in another namespace
 could reach none of api, postgres or worker; a pod labelled as `ui` reached api and postgres but not
 the worker or the internet; a pod labelled as `worker` reached only postgres; a pod in `monitoring`
-reached api and worker but not postgres. On a CNI that does not implement NetworkPolicy the objects
-are accepted and do nothing.
+reached api and worker but not postgres. The matrix was read after each probe pod had been running
+for a few seconds. kindnet programs a new pod's rules shortly after the pod starts, and in that
+window a pod that a policy selects can still connect out: a `ui`-labelled pod reached `1.1.1.1:443`
+in its first second and timed out from the fifth second on. That window is a property of the CNI,
+not of these manifests, and other CNIs differ. On a CNI that does not implement NetworkPolicy the
+objects are accepted and do nothing.
 
 ## Behaviour worth knowing
 
@@ -276,7 +283,15 @@ With the phase filter removed the same script fails as soon as the stuck pods ap
 which always fires), no Grafana, no persistent volume (data lives in an `emptyDir` limited to
 1Gi, with `--storage.tsdb.retention.size=512MB`), a single
 replica, and the example is not part of any overlay. Only the two Down alerts were watched on a
-cluster; the other 13 rules load from the same file the Compose stack tests.
+cluster; the other 14 rules load from the same file the Compose stack tests.
+
+**Nothing here alerts on a stuck rollout.** A new pod that cannot pull its image or cannot be
+scheduled is not a scrape target, there is no kube-state-metrics, and the old pods keep serving,
+so every rule stays quiet. (A new pod whose process starts but answers 503 on `/readyz` is a
+target, and its 503s count towards `FabGuardReadinessFailing`.) The only detector of a stuck
+rollout is `kubectl rollout status` inside `hack/deploy.sh`, which fails the deploy after its
+timeout. Alerting on it needs kube-state-metrics and a rule on
+`kube_deployment_status_replicas_unavailable`.
 
 ## PostgreSQL
 
