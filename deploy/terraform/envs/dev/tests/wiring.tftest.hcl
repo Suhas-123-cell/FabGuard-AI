@@ -110,6 +110,21 @@ run "first_apply_with_defaults" {
     condition     = !module.alb.oidc_provider_egress_enabled
     error_message = "The load balancer must have no route to the internet while the UI is not published."
   }
+
+  assert {
+    condition     = module.alb.listeners == [{ port = 80, protocol = "HTTP", action = "fixed-response" }] && startswith(output.app_url, "http://")
+    error_message = "Without a certificate there must be one plain-HTTP listener on 80 and no HTTPS listener."
+  }
+
+  assert {
+    condition     = output.llm_api_key_secret_arn == null && length(module.iam.execution_role_secret_arns) == 3
+    error_message = "With the offline provider no LLM key secret may exist, and the execution role reads only the database and token secrets."
+  }
+
+  assert {
+    condition     = module.ecs.worker_capacity_providers == ["FARGATE"]
+    error_message = "The worker must run on FARGATE unless worker_use_spot is set."
+  }
 }
 
 run "docker_hub_fallback" {
@@ -183,4 +198,245 @@ run "published_ui_can_reach_its_identity_provider" {
     condition     = module.alb.oidc_provider_egress_enabled
     error_message = "A published UI needs HTTPS egress from the load balancer to the OIDC provider."
   }
+}
+
+# Without a NAT gateway the tasks reach AWS only through the interface endpoints and the S3 gateway
+# endpoint, so their security groups must drop the 0.0.0.0/0:443 rule that the NAT mode needs. The
+# psql image still comes from the fabguard-mirror repository, so no manual copy is needed for it.
+#
+# The egress assertions compare jsonencode() of both sides: == also compares types, and a list
+# written in the test is a tuple while the module returns a list.
+run "vpc_endpoints_have_no_nat_and_narrow_egress" {
+  command = apply
+
+  variables {
+    egress_mode = "vpc_endpoints"
+  }
+
+  assert {
+    condition     = length(module.network.nat_gateway_ids) == 0
+    error_message = "egress_mode = vpc_endpoints must not create a NAT gateway."
+  }
+
+  assert {
+    condition = module.network.interface_endpoint_services == {
+      "ecr.api"        = "com.amazonaws.us-east-1.ecr.api"
+      "ecr.dkr"        = "com.amazonaws.us-east-1.ecr.dkr"
+      "logs"           = "com.amazonaws.us-east-1.logs"
+      "secretsmanager" = "com.amazonaws.us-east-1.secretsmanager"
+    }
+    error_message = "The ECR (api and dkr), CloudWatch Logs and Secrets Manager interface endpoints must exist."
+  }
+
+  assert {
+    condition     = module.network.endpoints_enabled && module.network.endpoints_security_group_id != null && module.network.s3_prefix_list_id != null
+    error_message = "The endpoints security group and the S3 gateway endpoint (its prefix list) must exist."
+  }
+
+  assert {
+    condition     = jsonencode(module.ecs.task_egress_https) == jsonencode({ internet = [], endpoints = ["api", "ui", "worker"], s3 = ["api", "ui", "worker"] })
+    error_message = "With offline LLM and no NAT every task may reach only the endpoints and S3 on 443, none the internet."
+  }
+
+  assert {
+    condition     = startswith(jsondecode(module.ecs.migrate_container_definitions)[1].image, "123456789012.dkr.ecr.us-east-1.amazonaws.com/mock@sha256:")
+    error_message = "The roles container must still pull the psql image from the mirror repository, which needs no copy by hand."
+  }
+}
+
+# The corrected example of terraform.tfvars.example: images of your own, pinned by digest.
+run "vpc_endpoints_with_images_of_your_own" {
+  command = apply
+
+  variables {
+    egress_mode                    = "vpc_endpoints"
+    seed_image                     = "123456789012.dkr.ecr.us-east-1.amazonaws.com/my-mirror@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    database_client_image          = "123456789012.dkr.ecr.us-east-1.amazonaws.com/my-mirror@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    mirrored_image_repository_arns = ["arn:aws:ecr:us-east-1:123456789012:repository/my-mirror"]
+  }
+
+  assert {
+    condition     = jsondecode(module.ecs.seed_container_definitions)[0].image == var.seed_image
+    error_message = "The seed task must run the image that seed_image names."
+  }
+
+  assert {
+    condition     = jsondecode(module.ecs.migrate_container_definitions)[1].image == var.database_client_image
+    error_message = "An operator-supplied psql image must be pulled as written, not rewritten to the fabguard-mirror repository."
+  }
+
+  assert {
+    condition     = contains(module.iam.execution_role_image_repository_arns, "arn:aws:ecr:us-east-1:123456789012:repository/my-mirror")
+    error_message = "The execution role must be allowed to pull from the repository that holds the operator's images."
+  }
+}
+
+run "database_client_image_must_be_pinned_by_digest" {
+  command = plan
+
+  variables {
+    egress_mode           = "vpc_endpoints"
+    database_client_image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/my-mirror:pgvector-pg16"
+  }
+
+  expect_failures = [var.database_client_image]
+}
+
+# Interface endpoints next to the NAT gateway: the NAT stays (the worker may need it for an LLM
+# provider) while the task security groups stop allowing the whole internet.
+run "private_aws_endpoints_sit_next_to_the_nat" {
+  command = apply
+
+  variables {
+    private_aws_endpoints = true
+  }
+
+  assert {
+    condition     = length(module.network.nat_gateway_ids) == 1
+    error_message = "private_aws_endpoints must keep the NAT gateway."
+  }
+
+  assert {
+    condition     = jsonencode(sort(keys(module.network.interface_endpoint_services))) == jsonencode(["ecr.api", "ecr.dkr", "logs", "secretsmanager"])
+    error_message = "private_aws_endpoints must create the four interface endpoints."
+  }
+
+  assert {
+    condition     = jsonencode(module.ecs.task_egress_https) == jsonencode({ internet = [], endpoints = ["api", "ui", "worker"], s3 = ["api", "ui", "worker"] })
+    error_message = "With the endpoints and an offline LLM no task may keep 0.0.0.0/0:443."
+  }
+}
+
+# The default NAT mode has none of that: every task needs the internet rule for the AWS APIs.
+run "single_nat_without_endpoints_keeps_the_internet_rule" {
+  command = apply
+
+  assert {
+    condition     = length(module.network.nat_gateway_ids) == 1 && length(module.network.interface_endpoint_services) == 0 && !module.network.endpoints_enabled
+    error_message = "The default must be one NAT gateway and no interface endpoints."
+  }
+
+  assert {
+    condition     = jsonencode(module.ecs.task_egress_https) == jsonencode({ internet = ["api", "ui", "worker"], endpoints = [], s3 = [] })
+    error_message = "Behind the NAT every task needs 0.0.0.0/0:443 and has no endpoint rules."
+  }
+}
+
+# Port 80 only redirects once there is a certificate; the rules move to the HTTPS listener.
+run "certificate_adds_an_https_listener_and_redirects_http" {
+  command = apply
+
+  variables {
+    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+  }
+
+  assert {
+    condition     = module.alb.https_enabled && startswith(output.app_url, "https://")
+    error_message = "A certificate must turn HTTPS on and make app_url an https URL."
+  }
+
+  assert {
+    condition = module.alb.listeners == [
+      { port = 80, protocol = "HTTP", action = "redirect" },
+      { port = 443, protocol = "HTTPS", action = "fixed-response" },
+    ]
+    error_message = "Port 80 must only redirect and a 443 HTTPS listener must exist."
+  }
+}
+
+run "spot_worker_and_pinned_model" {
+  command = apply
+
+  variables {
+    worker_use_spot = true
+    model_sha256    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+
+  assert {
+    condition     = module.ecs.worker_capacity_providers == ["FARGATE_SPOT"]
+    error_message = "worker_use_spot must put the worker service on FARGATE_SPOT."
+  }
+
+  # Only the two tasks that load the pickle get the pin.
+  assert {
+    condition = {
+      for task, definitions in module.ecs.task_container_definitions :
+      task => [for e in jsondecode(definitions)[0].environment : e.value if e.name == "FABGUARD_MODEL_SHA256"]
+      } == {
+      api     = []
+      migrate = []
+      replay  = [var.model_sha256]
+      seed    = []
+      ui      = [var.model_sha256]
+      worker  = []
+    }
+    error_message = "FABGUARD_MODEL_SHA256 must be set to model_sha256 on the ui and replay tasks and on no other."
+  }
+}
+
+# A provider other than offline needs the key secret, only the worker receives it, and the execution
+# role must be allowed to read it or the worker task would fail to start.
+run "groq_creates_the_llm_key_secret_and_wires_it_to_the_worker" {
+  command = apply
+
+  variables {
+    llm_provider = "groq"
+  }
+
+  assert {
+    condition     = output.llm_api_key_secret_arn != null
+    error_message = "A non-offline llm_provider must create the LLM API key secret."
+  }
+
+  assert {
+    condition = {
+      for task, definitions in module.ecs.task_container_definitions :
+      task => [for s in jsondecode(definitions)[0].secrets : s.valueFrom if s.name == "FABGUARD_LLM_API_KEY"]
+      } == {
+      api     = []
+      migrate = []
+      replay  = []
+      seed    = []
+      ui      = []
+      worker  = [output.llm_api_key_secret_arn]
+    }
+    error_message = "Only the worker task may receive FABGUARD_LLM_API_KEY, from the LLM key secret."
+  }
+
+  assert {
+    condition     = contains(module.iam.execution_role_secret_arns, output.llm_api_key_secret_arn)
+    error_message = "The execution role must be allowed to read the LLM key secret."
+  }
+
+  assert {
+    condition     = jsonencode(module.ecs.task_egress_https.internet) == jsonencode(["api", "ui", "worker"])
+    error_message = "Behind the NAT without endpoints every task keeps 0.0.0.0/0:443."
+  }
+}
+
+# Next to the endpoints, the internet rule that remains belongs to the worker, and only because it
+# calls an LLM provider.
+run "private_aws_endpoints_leave_the_internet_to_an_llm_worker" {
+  command = apply
+
+  variables {
+    private_aws_endpoints = true
+    llm_provider          = "groq"
+  }
+
+  assert {
+    condition     = jsonencode(module.ecs.task_egress_https) == jsonencode({ internet = ["worker"], endpoints = ["api", "ui", "worker"], s3 = ["api", "ui", "worker"] })
+    error_message = "With the endpoints only the worker keeps 0.0.0.0/0:443 when it uses an LLM provider."
+  }
+}
+
+run "an_llm_provider_needs_internet_egress" {
+  command = plan
+
+  variables {
+    egress_mode  = "vpc_endpoints"
+    llm_provider = "groq"
+  }
+
+  expect_failures = [var.llm_provider]
 }

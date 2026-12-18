@@ -37,3 +37,13 @@ output "s3_prefix_list_id" {
   description = "Prefix list of the S3 gateway endpoint, for task egress rules (ECR layers are served from S3)."
   value       = aws_vpc_endpoint.s3.prefix_list_id
 }
+
+output "nat_gateway_ids" {
+  description = "IDs of the NAT gateways; empty with egress_mode = vpc_endpoints."
+  value       = aws_nat_gateway.this[*].id
+}
+
+output "interface_endpoint_services" {
+  description = "Service name of each interface endpoint, keyed by its short name (ecr.api, ecr.dkr, logs, secretsmanager); empty when there are none."
+  value       = { for name, endpoint in aws_vpc_endpoint.interface : name => endpoint.service_name }
+}

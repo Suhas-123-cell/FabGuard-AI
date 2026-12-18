@@ -40,3 +40,14 @@ output "oidc_provider_egress_enabled" {
   description = "True when the load balancer may call out to the OIDC identity provider (only while the UI is published)."
   value       = length(aws_vpc_security_group_egress_rule.oidc_provider) == 1
 }
+
+output "listeners" {
+  description = "Port, protocol and default action type of every listener: one forwarding listener on 80 without a certificate, or a redirect on 80 and the HTTPS listener on 443 with one."
+  value = [
+    for listener in concat(aws_lb_listener.http_forward, aws_lb_listener.http_redirect, aws_lb_listener.https) : {
+      port     = listener.port
+      protocol = listener.protocol
+      action   = listener.default_action[0].type
+    }
+  ]
+}

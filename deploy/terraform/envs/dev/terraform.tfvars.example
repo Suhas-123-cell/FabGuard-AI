@@ -39,18 +39,24 @@ egress_mode = "single_nat" # or "vpc_endpoints" (no internet egress, costs more 
 # migration, then flip to true and set image_tag to the tag the deploy workflow pushed. See
 # deploy/terraform/README.md.
 enable_services = false
-# image_tag     = "<git sha>"
+# image_tag     = "sha-<first 12 characters of the commit>"
 
 # The model is a pickle that the UI and the replay task load, and both can write its EFS access
 # point. Pin its digest (the contents of runs/<run>/model.joblib.sha256) so it is checked against
 # configuration instead of a file beside it.
 # model_sha256 = "<64 hexadecimal characters>"
 
-# egress_mode = "vpc_endpoints" has no path to Docker Hub or public.ecr.aws. Mirror both images into
-# your own ECR repository first, then point these at the copies (README, "Without a NAT gateway").
-# seed_image                     = "<account>.dkr.ecr.<region>.amazonaws.com/<mirror>:aws-cli"
-# database_client_image          = "<account>.dkr.ecr.<region>.amazonaws.com/<mirror>:pgvector-pg16"
+# With egress_mode = "vpc_endpoints" (set above) there is no path to public.ecr.aws, where the seed
+# task's AWS CLI image lives. Copy that image by digest into an ECR repository of your own, then
+# point these at the copy (README, step 5, "With egress_mode = vpc_endpoints the seed task does not
+# work out of the box").
+# The psql image of the migrate task needs no copy by hand: mirror_database_client_image = true (the
+# default) serves it from the fabguard-mirror repository that Terraform creates.
+# seed_image                    = "<account>.dkr.ecr.<region>.amazonaws.com/<mirror>@sha256:<digest>"
 # mirrored_image_repository_arns = ["arn:aws:ecr:<region>:<account>:repository/<mirror>"]
+# Only to use a psql image of your own instead (it must end in @sha256:<64 hex characters>; it is
+# pulled as written, so its repository belongs in mirrored_image_repository_arns too):
+# database_client_image          = "<account>.dkr.ecr.<region>.amazonaws.com/<mirror>@sha256:<digest>"
 
 # Teardown convenience. Defaults protect data; flip these before `terraform destroy`.
 # deletion_protection      = false

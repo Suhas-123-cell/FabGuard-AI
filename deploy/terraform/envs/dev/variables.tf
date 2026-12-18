@@ -153,6 +153,11 @@ variable "database_client_image" {
   description = "Image with psql for the roles container of the migrate task, pinned by digest. Null (the default) uses the pinned pgvector image of the ecs module, served from the fabguard-mirror repository when mirror_database_client_image is true. An image set here is pulled as written; if it is in an ECR repository of your own, list that repository in mirrored_image_repository_arns."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.database_client_image == null || can(regex("@sha256:[0-9a-f]{64}$", var.database_client_image))
+    error_message = "database_client_image must be pinned by digest (it must end in @sha256:<64 hex characters>); a tag is not accepted."
+  }
 }
 
 variable "mirror_database_client_image" {

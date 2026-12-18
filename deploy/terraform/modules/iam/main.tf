@@ -2,6 +2,8 @@ locals {
   ecs_arn_prefix = "arn:${var.partition}:ecs:${var.region}:${var.account_id}"
   cluster_arn    = "${local.ecs_arn_prefix}:cluster/${var.cluster_name}"
 
+  execution_pull_repository_arns = concat([var.ecr_repository_arn], var.mirrored_image_repository_arns)
+
   github_oidc_provider_arn = (
     var.create_github_oidc_provider
     ? aws_iam_openid_connect_provider.github[0].arn
@@ -42,7 +44,7 @@ data "aws_iam_policy_document" "execution" {
   statement {
     sid       = "PullFabguardImage"
     actions   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
-    resources = concat([var.ecr_repository_arn], var.mirrored_image_repository_arns)
+    resources = local.execution_pull_repository_arns
   }
 
   statement {

@@ -278,8 +278,10 @@ internet egress for the worker security group the task runs in.
 **With `egress_mode = "vpc_endpoints"` the seed task (step 4) does not work out of the box**: its
 AWS CLI image comes from `public.ecr.aws`, which has no route. Copy it by digest into an ECR
 repository of your own, then set `seed_image` and `mirrored_image_repository_arns` (the repository
-ARN; pull permission only) in `terraform.tfvars` and apply before step 4. The same variables, with
-`database_client_image`, serve a psql image of your own. None of this was run. With
+ARN; pull permission only) in `terraform.tfvars` and apply before step 4. The psql image needs no
+such copy (the mirror above serves it); `database_client_image`, which must end in
+`@sha256:<64 hex characters>`, is only for a psql image of your own. `terraform.tfvars.example` shows
+the values. The mock apply covers how these variables are wired; none of it was run on AWS. With
 `enable_services = false` every
 service has zero tasks, so the workflow skips the smoke test and says so in the log.
 
@@ -540,7 +542,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 | Check | Command | Result |
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
-| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 5 runs pass |
+| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 15 runs pass |
 | Lint | `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
 | Policy scan | Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
 | Misconfiguration scan | Trivy config, HIGH and CRITICAL | 0 findings |
@@ -556,21 +558,39 @@ What each of these can and cannot see:
   first real apply.
 - **The mock apply closes part of that gap.** `envs/dev/tests/wiring.tftest.hcl` applies the whole
   root against mock providers, so every computed attribute has a value and those expressions run.
-  It fails on the output bug above. It also asserts that the `roles` container pulls the pinned
-  psql image from the mirror by digest (and from Docker Hub with the mirror off), that the seed task
-  is not root, and that `enable_services = true` is refused on the placeholder tag. A fifth run
-  publishes the UI (`expose_ui` with a certificate and OIDC settings), which evaluates the listener
-  rules and the load balancer's egress to the identity provider that the default never creates. The values are
-  invented, and the mock says what a provider returns only where the test file tells it to (it
-  sets `master_user_secret = []`, for example): it tests the wiring between modules, not AWS. IAM
-  policy documents are data sources, which the mock replaces, so their content is not tested here.
+  It fails on the output bug above. Its 15 runs cover:
+  - the defaults: the `roles` container pulls the pinned psql image from the mirror by digest, the
+    seed task is not root, one plain-HTTP listener, no LLM key secret, the worker on `FARGATE`;
+  - `mirror_database_client_image = false` (psql from Docker Hub), and `enable_services = true`
+    refused on the placeholder tag and accepted on a pushed one (slim and full images);
+  - the published UI (`expose_ui` with a certificate and OIDC settings), which evaluates the
+    listener rules and the load balancer's egress to the identity provider;
+  - `egress_mode = "vpc_endpoints"`: no NAT gateway, the four interface endpoints and the S3 prefix
+    list, task security groups with 443 only to the endpoints and S3; with images of your own
+    (`seed_image`, `database_client_image`, `mirrored_image_repository_arns`) used as written and
+    pullable by the execution role; a tag instead of a digest for `database_client_image` refused;
+  - `private_aws_endpoints = true`: the endpoints next to the NAT gateway, and no `0.0.0.0/0:443`
+    left on any task, or only on the worker with an LLM provider; the default NAT mode keeps it on all;
+  - `certificate_arn`: an HTTPS listener on 443 and port 80 only redirecting;
+  - `worker_use_spot` (worker on `FARGATE_SPOT`) with `model_sha256` (`FABGUARD_MODEL_SHA256` on the
+    ui and replay tasks and no other);
+  - `llm_provider = "groq"`: the key secret exists, only the worker task receives it, the execution
+    role may read it, and `vpc_endpoints` with a provider is refused.
+
+  The values are invented, and the mock says what a provider returns only where the test file tells
+  it to (it sets `master_user_secret = []`, for example): it tests the wiring between modules, not
+  AWS. IAM policy documents are data sources, which the mock replaces, so their content is not
+  tested here; the test reads the lists that the `iam` module puts into them (`secret_arns`, the
+  repositories the execution role may pull from) through module outputs instead.
 - **An offline plan of this revision was rendered.** `terraform plan` on `envs/dev` with mock
   access keys, the `skip_*` provider flags, `availability_zones` set (so nothing asks EC2 for
   them) and a local stand-in for the one call that is left, STS `GetCallerIdentity`, gave 139
   resources to add for the default variables, 145 with `egress_mode=vpc_endpoints` and 148 with
-  `private_aws_endpoints = true`. The stand-in logged that call and no other, and no request went
-  to AWS. A plan shows resource counts, security-group rules and IAM documents. It does not show
-  anything computed, and it does not prove that AWS accepts what it shows.
+  `private_aws_endpoints = true`. That count is a manual offline run, not part of the committed
+  tests; the mock apply above covers the same variants for their wiring and security-group rules but
+  does not count resources. The stand-in logged that call and no other, and no request went to AWS.
+  A plan shows resource counts, security-group rules and IAM documents. It does not show anything
+  computed, and it does not prove that AWS accepts what it shows.
 - **Checkov and Trivy read the source**, not a plan.
 
 - **Lock files.** `bootstrap/` and `envs/dev/` have committed `.terraform.lock.hcl` files with
