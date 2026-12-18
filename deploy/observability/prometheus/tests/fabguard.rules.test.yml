@@ -55,6 +55,43 @@ tests:
         exp_alerts: []
 
   - interval: 1m
+    name: refused requests fire the authentication alert only at a sustained rate
+    input_series:
+      # 30 refused requests a minute (0.5/s) from minute 10 on, split over 401 and 403
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents", status="401"}'
+        values: "0x10 0+24x30"
+      - series: 'fabguard_http_requests_total{method="POST", route="/v1/incidents/{incident_id}/approvals", status="403"}'
+        values: "0x10 0+6x30"
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents", status="200"}'
+        values: "0+600x40"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FabGuardAuthFailures
+        exp_alerts: []
+      # pending, not firing: the rate has been above the threshold for less than 5 minutes
+      - eval_time: 13m
+        alertname: FabGuardAuthFailures
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FabGuardAuthFailures
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The API is refusing more than one request in five seconds as unauthenticated or forbidden"
+              runbook: "The API has no rate limit or lockout of its own, so this alert is the only sign of someone guessing tokens. Find the route and code: `sum by (route, status) (rate(fabguard_http_requests_total{status=~\"401|403\"}[5m]))`. A steady 401 from one client after a token rotation is a caller still using the old token; 403 is a valid token on a route its role may not use. For anything else, find the source in the API request logs (`\"status\":401`; `client` is the peer address), block it at the ingress or load balancer, and rotate the three role tokens if one may have been found."
+
+  - interval: 1m
+    name: a few refused requests, such as a caller with an old token, stay quiet
+    input_series:
+      # 6 refused requests a minute (0.1/s), below the 0.2/s threshold
+      - series: 'fabguard_http_requests_total{method="GET", route="/v1/incidents", status="401"}'
+        values: "0+6x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FabGuardAuthFailures
+        exp_alerts: []
+
+  - interval: 1m
     name: p95 latency above one second
     input_series:
       # 2 requests/s, all slower than 1s (they land in the 2.5s bucket)

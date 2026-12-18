@@ -88,6 +88,22 @@ groups:
             Probe routes (/livez, /readyz, /health) are not counted, and the rule needs at least 0.05
             requests/s of real traffic so a single failed request on an idle API stays quiet.
 
+      - alert: FabGuardAuthFailures
+        expr: sum(rate(fabguard_http_requests_total{status=~"401|403"}[5m])) > 0.2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The API is refusing more than one request in five seconds as unauthenticated or forbidden"
+          runbook: >-
+            The API has no rate limit or lockout of its own, so this alert is the only sign of
+            someone guessing tokens. Find the route and code:
+            `sum by (route, status) (rate(fabguard_http_requests_total{status=~"401|403"}[5m]))`.
+            A steady 401 from one client after a token rotation is a caller still using the old
+            token; 403 is a valid token on a route its role may not use. For anything else, find
+            the source in the API request logs (`"status":401`; `client` is the peer address),
+            block it at the ingress or load balancer, and rotate the three role tokens if one may
+            have been found.
+
       - alert: FabGuardHighLatencyP95
         expr: |
           histogram_quantile(0.95,

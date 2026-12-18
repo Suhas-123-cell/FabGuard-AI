@@ -51,6 +51,7 @@ things to check.
 | `FabGuardDatabaseUnreachableFromApi` | the API is up but stopped reporting the pending gauge for 1m (shorter than `FabGuardWorkerDown`'s 2m on purpose: the cause has to fire before the symptom for Alertmanager to hold the symptom back) | critical |
 | `FabGuardHighServerErrorRate` | more than 5% of non-probe requests are 5xx for 10m, with at least 0.05 non-probe requests/s | warning |
 | `FabGuardHighLatencyP95` | API p95 above 1s for 10m (non-probe routes), with at least 0.05 requests/s | warning |
+| `FabGuardAuthFailures` | the API answered 401 or 403 more than 0.2 times a second (12 a minute) for 5m. The API has no rate limit or lockout, so this is the only sign of token guessing | warning |
 | `FabGuardInvestigationsFailing` | `failed` or `dead` investigations above about 3 per 10m for 5m | warning |
 | `FabGuardInfrastructureErrors` | the worker released work as `infrastructure_error` (LLM provider or database unreachable, no attempt spent) for 10m | warning |
 | `FabGuardWorkerStalled` | the worker has not completed a poll or graph-node step for 5m (its own `/livez` is 503 from 3m) | critical |
