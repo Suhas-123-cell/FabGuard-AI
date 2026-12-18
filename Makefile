@@ -43,6 +43,12 @@ SCAN_FORMAT   ?= table
 SCAN_OUTPUT   ?=
 SCAN_EXIT     ?= 1
 
+# tests/test_runtime_roles.py applies deploy/k8s/base/config/runtime_role.sql with the psql inside the
+# throwaway container (the host may have none). `docker exec -e NAME` with no value forwards NAME from
+# the environment the test sets; PGHOST and PGPORT are left out so psql uses the container's socket.
+TEST_PSQL_ENV := $(foreach v,PGUSER PGPASSWORD PGDATABASE FABGUARD_RUNTIME_DB_USER FABGUARD_RUNTIME_DB_PASSWORD \
+	FABGUARD_WORKER_DB_USER FABGUARD_WORKER_DB_PASSWORD FABGUARD_UI_DB_USER FABGUARD_UI_DB_PASSWORD,-e $(v))
+
 PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --cov-branch \
 	--cov-report=term-missing:skip-covered --cov-report=xml --cov-fail-under=$(COV_MIN)
 
@@ -103,7 +109,7 @@ test-cov: ## pytest with branch coverage and the fail-under floor (what CI runs;
 		|| { echo "set FABGUARD_TEST_POSTGRES_URL, or run 'make test-pg'" >&2; exit 2; }
 	$(PYTEST_COV)
 
-test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PORT)
+test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PORT), with psql from that container
 	@name="fabguard-test-pg-$$$$"; \
 	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true' EXIT; \
 	docker run -d --name "$$name" -e POSTGRES_USER=fabguard -e POSTGRES_PASSWORD=fabguard \
@@ -117,6 +123,7 @@ test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PO
 	done; \
 	[ "$$ready" = 1 ] || { echo "PostgreSQL did not become ready" >&2; docker logs "$$name" >&2; exit 1; }; \
 	FABGUARD_TEST_POSTGRES_URL="postgresql://fabguard:fabguard@127.0.0.1:$(PG_PORT)/fabguard_test" \
+	FABGUARD_TEST_PSQL="docker exec -i $(TEST_PSQL_ENV) $$name psql" \
 		$(PYTEST_COV)
 
 # Known, unfixed advisories only (no fixed release exists on PyPI as of the audit). orjson is in the

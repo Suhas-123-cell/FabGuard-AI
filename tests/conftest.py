@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -117,7 +118,34 @@ def postgres_runtime(tmp_path):
 
 
 @pytest.fixture
-def live_api(postgres_runtime):
+def serve_app():
+    """A context manager that serves an ASGI app on a loopback port and yields its base URL."""
+
+    @contextlib.contextmanager
+    def serve(app):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+            assert httpx.get(f"{url}/health").status_code == 200
+            yield url
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            listener.close()
+
+    return serve
+
+
+@pytest.fixture
+def live_api(postgres_runtime, serve_app):
     settings, db = postgres_runtime
     app = create_app(
         db,
@@ -129,20 +157,5 @@ def live_api(postgres_runtime):
         graph_version=settings.graph_version,
         prompt_version=settings.prompt_version,
     )
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not server.started and thread.is_alive() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert server.started
-        assert httpx.get(f"{url}/health").status_code == 200
+    with serve_app(app) as url:
         yield url, settings, db
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-        listener.close()

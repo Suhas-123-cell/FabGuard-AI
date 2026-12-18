@@ -107,6 +107,10 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
       - run: uv sync --frozen --extra dev --python 3.12
+      # tests/test_runtime_roles.py applies runtime_role.sql with the runner's psql and needs 15 or
+      # later. With CI set it fails, and does not skip, when psql is missing or older.
+      - name: psql version
+        run: psql --version
       - name: pytest with branch coverage (fails below the floor set in the Makefile)
         run: make test-cov
       - name: Coverage summary
