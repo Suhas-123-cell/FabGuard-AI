@@ -24,6 +24,16 @@ share of 0-10 kHz energy, so sensor gain cancels) did worse: balanced accuracy 0
 fitted on other bearings does not carry over with these features. See
 `reports/paderborn-evaluation/`.
 
+`notebooks/paderborn_kaggle.ipynb` runs this same evaluation on Kaggle for a machine without the
+disk or bandwidth for it: it clones the repository, calls `fabguard.paderborn.run` with
+`source="zenodo"` (the command-line default is `official`), shows the three summary tables and
+zips the output for download into `reports/paderborn-evaluation/`. It is the only notebook, it
+covers Paderborn alone and it has no saved outputs, so nothing in the repository records whether
+the committed Paderborn results came from the notebook or from the command. The IMS and Ferrara
+results come from `fabguard-ims` and `fabguard-ferrara`. To rerun Paderborn locally:
+`uv run fabguard-paderborn` (add `--source zenodo` for the mirror), which downloads about 5.4 GB one
+bearing at a time and rewrites `reports/paderborn-evaluation/`.
+
 **NASA/IMS run-to-failure (3 tests, 4 bearings each, 20 kHz snapshots every 10 minutes).** The
 archive is the 1,075,597,174-byte file that `fabguard.ims.URL` served on 2026-10-15; its SHA-256 is
 pinned in `ims.py` and checked before anything is unpacked. On 2026-12-17 that URL answered 403
