@@ -161,9 +161,10 @@ groups:
           runbook: >-
             The process answers scrapes but its poll loop is not moving (for example after a database
             restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes
-            without a poll, so the orchestrator should already be restarting it; if it keeps stalling,
-            read the worker logs around the last "worker result" line. The queue is durable and
-            nothing is lost.
+            without a poll. Kubernetes (liveness probe) and ECS (container health check) replace the
+            worker on that; Docker Compose only marks the container unhealthy and never restarts
+            it, so there run `docker compose restart worker`. If it keeps stalling, read the worker
+            logs around the last "worker result" line. The queue is durable and nothing is lost.
 
       - alert: FabGuardDeliveriesBacklogGrowing
         expr: |

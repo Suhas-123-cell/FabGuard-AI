@@ -273,6 +273,9 @@ services:
     # /livez on the worker's metrics port reports poll-loop progress: 503 when neither a poll nor a
     # graph-node boundary has completed within the heartbeat window (max(run deadline + 60s, 2 x
     # the maximum backoff), 180s with the defaults). A wedged loop therefore becomes unhealthy.
+    # Compose does not restart an unhealthy container (`restart:` acts only when the process exits):
+    # the health status and the FabGuardWorkerStalled alert are the signal, and
+    # `docker compose restart worker` is the fix. Kubernetes and ECS replace the worker themselves.
     healthcheck:
       test:
         - CMD
