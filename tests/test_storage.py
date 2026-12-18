@@ -11,7 +11,10 @@ from fabguard.storage import (
     ArtifactUnavailable,
     Conflict,
     Database,
+    NotFound,
     StaleRevision,
+    StorageError,
+    artifact_references,
     event_deliveries,
     utcnow,
 )
@@ -166,6 +169,72 @@ def test_registered_artifact_is_content_addressed_and_verified(db: Database):
 
     assert resolved.read_bytes() == b"original"
     assert resolved != source
+
+
+def _register(db: Database, content: bytes, key: str, **kwargs) -> str:
+    source = db.artifact_root / f"{key.replace(':', '-')}.bin"
+    source.write_bytes(content)
+    return db.register_artifact(
+        artifact_key=key, path=source, sha256=hashlib.sha256(content).hexdigest(), **kwargs
+    )
+
+
+def _corrupt_stored_object(db: Database, content: bytes) -> None:
+    stored = db.artifact_root / "objects" / hashlib.sha256(content).hexdigest()
+    stored.chmod(0o644)  # registration leaves the object read-only
+    stored.write_bytes(b"corrupted")
+
+
+def test_register_artifact_rejects_content_that_differs_from_the_declared_sha256(db: Database):
+    source = db.artifact_root / "actual.bin"
+    source.write_bytes(b"actual")
+    with pytest.raises(ValueError, match="does not match its declared sha256"):
+        db.register_artifact(
+            artifact_key="artifact:wrong-hash",
+            path=source,
+            sha256=hashlib.sha256(b"declared").hexdigest(),
+        )
+    assert not (db.artifact_root / "objects").exists()
+
+
+def test_register_artifact_detects_a_corrupted_stored_object(db: Database):
+    _register(db, b"original", "artifact:first")
+    _corrupt_stored_object(db, b"original")
+    with pytest.raises(StorageError, match="content-addressed artifact is corrupted"):
+        _register(db, b"original", "artifact:second")
+
+
+def test_resolve_artifact_detects_a_corrupted_stored_object(db: Database):
+    artifact_id = _register(db, b"original", "artifact:corrupt")
+    _corrupt_stored_object(db, b"original")
+    with pytest.raises(StorageError, match="failed integrity verification"):
+        db.resolve_artifact(artifact_id)
+
+
+def test_resolve_artifact_rejects_a_stored_path_outside_the_root(db: Database):
+    artifact_id = _register(db, b"original", "artifact:moved")
+    outside = db.artifact_root.parent / "outside.bin"
+    outside.write_bytes(b"original")  # same content, so only the path check can refuse it
+    with db.engine.begin() as conn:
+        conn.execute(
+            update(artifact_references)
+            .where(artifact_references.c.id == artifact_id)
+            .values(relative_path="../outside.bin")
+        )
+    with pytest.raises(StorageError, match="escapes configured root"):
+        db.resolve_artifact(artifact_id)
+
+
+def test_incident_owned_artifact_resolves_only_for_its_incident(db: Database):
+    first, _ = ingest(db, artifact(db), key="event:00000001")
+    second, _ = ingest(db, first["evidence_artifact_id"], key="event:00000002")
+    owned = _register(db, b"owned", "artifact:owned", owner_incident_id=first["id"])
+
+    assert db.resolve_artifact(owned, incident_id=first["id"]).read_bytes() == b"owned"
+    with pytest.raises(NotFound):
+        db.resolve_artifact(owned, incident_id=second["id"])
+    with pytest.raises(NotFound):
+        db.resolve_artifact(owned)
 
 
 def test_second_reviewer_gets_the_existing_ticket(db: Database):

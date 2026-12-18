@@ -29,13 +29,13 @@ from sqlalchemy.types import JSON
 
 from fabguard.storage import (
     MAX_APPROVAL_KEY_LENGTH,
-    Conflict,
     Database,
     metadata,
     tickets,
 )
 
 THREADS = 12
+ROUNDS = 5
 
 
 def register(db: Database) -> str:
@@ -71,8 +71,8 @@ def in_parallel(count: int, work: Callable[[int], Any]) -> list[Any]:
         return list(pool.map(run, range(count)))
 
 
-def ready_incident(db: Database) -> str:
-    incident, _ = ingest(db, register(db), "event:00000001")
+def ready_incident(db: Database, key: str = "event:00000001") -> str:
+    incident, _ = ingest(db, register(db), key)
     db.save_report(
         incident["id"],
         revision=1,
@@ -84,29 +84,33 @@ def ready_incident(db: Database) -> str:
 
 
 def test_concurrent_approvals_create_exactly_one_ticket(postgres_runtime):
+    """The documented contract: every caller gets 200 with the one ticket, whoever the reviewer."""
     _, db = postgres_runtime
-    incident_id = ready_incident(db)
 
-    def approve(index: int):
-        try:
+    for round_number in range(ROUNDS):
+        incident_id = ready_incident(db, f"event:round{round_number:04d}")
+
+        def approve(index: int, incident_id: str = incident_id, round_number: int = round_number):
+            # Not caught: a Conflict here is a failure, not an acceptable loser.
             return db.approve_ticket(
                 incident_id,
                 report_revision=1,
                 reviewer_id=f"reviewer-{index}",
                 action="create_internal_ticket",
-                idempotency_key=f"approval:{index:08d}",
+                idempotency_key=f"approval:{round_number:04d}{index:04d}",
             )
-        except Conflict as exc:  # a loser may be refused, but must never create a second ticket
-            return exc
 
-    results = in_parallel(THREADS, approve)
-    created = [r for r in results if isinstance(r, tuple) and r[1] is True]
-    assert len(created) == 1
-    with db.engine.connect() as conn:
-        assert conn.execute(text("SELECT count(*) FROM tickets")).scalar_one() == 1
-        assert conn.execute(text("SELECT count(*) FROM approvals")).scalar_one() <= THREADS
-    ticket_ids = {r[0]["id"] for r in results if isinstance(r, tuple)}
-    assert len(ticket_ids) == 1
+        results = in_parallel(THREADS, approve)
+        assert all(isinstance(r, tuple) for r in results)
+        assert [created for _, created in results].count(True) == 1
+        assert len({ticket["id"] for ticket, _ in results}) == 1
+        with db.engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT count(*) FROM tickets WHERE incident_id = :i"), {"i": incident_id}
+                ).scalar_one()
+                == 1
+            )
 
 
 def test_concurrent_ingest_of_one_key_creates_one_incident(postgres_runtime):

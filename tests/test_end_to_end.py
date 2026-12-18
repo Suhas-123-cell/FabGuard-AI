@@ -230,39 +230,63 @@ def test_delivery_that_kills_every_worker_is_dead_lettered_on_postgres(live_api,
 
 
 def test_concurrent_approval_requests_over_http_create_one_ticket(live_api, replay_fixture):
-    """Ten simultaneous approval requests, with shared and distinct keys, yield one ticket."""
+    """Ten simultaneous approvals, shared and distinct keys: all 200, one ticket, every round."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
     url, settings, db = live_api
-    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
-    db.save_report(
-        incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
-    )
-    barrier = Barrier(10)
-
-    def approve(index: int) -> httpx.Response:
-        barrier.wait(timeout=30)
-        key = "approval:shared001" if index < 5 else f"approval:distinct{index:03d}"
-        return httpx.post(
-            f"{url}/v1/incidents/{incident_id}/approve",
-            json={"report_revision": 1, "action": "create_internal_ticket"},
-            headers={
-                "Authorization": f"Bearer {settings.reviewer_token}",
-                "Idempotency-Key": key,
-            },
-            timeout=30,
+    first = submit(replay_fixture, settings, url)["incident"]
+    for round_number in range(5):
+        incident_id = first["id"]
+        if round_number:  # more incidents on the same evidence, so each round races afresh
+            incident_id = db.ingest_event(
+                delivery_key=f"event:approval-round-{round_number}",
+                evidence_artifact_id=first["evidence_artifact_id"],
+                prediction=first["prediction"],
+                evidence_version=first["evidence_version"],
+                model_version=first["model_version"],
+                graph_version=first["graph_version"],
+                prompt_version=first["prompt_version"],
+            )[0]["id"]
+        db.save_report(
+            incident_id, revision=1, status="ready", content={}, ticket_draft={"title": "Inspect"}
         )
+        barrier = Barrier(10)
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        responses = list(pool.map(approve, range(10)))
+        def approve(
+            index: int,
+            incident_id: str = incident_id,
+            barrier: Barrier = barrier,
+            round_number: int = round_number,
+        ):
+            barrier.wait(timeout=30)
+            key = (
+                f"approval:shared{round_number:03d}"
+                if index < 5
+                else f"approval:distinct{round_number:03d}{index:03d}"
+            )
+            return httpx.post(
+                f"{url}/v1/incidents/{incident_id}/approve",
+                json={"report_revision": 1, "action": "create_internal_ticket"},
+                headers={
+                    "Authorization": f"Bearer {settings.reviewer_token}",
+                    "Idempotency-Key": key,
+                },
+                timeout=30,
+            )
 
-    assert {r.status_code for r in responses} <= {200, 409}, [r.text for r in responses]
-    created = [r for r in responses if r.status_code == 200 and r.json()["created"]]
-    assert len(created) == 1
-    with db.engine.connect() as connection:
-        assert connection.execute(text("SELECT count(*) FROM tickets")).scalar_one() == 1
-    assert len({r.json()["ticket"]["id"] for r in responses if r.status_code == 200}) == 1
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            responses = list(pool.map(approve, range(10)))
+
+        # An approval of a revision that already has a ticket answers 200 with that ticket.
+        assert [r.status_code for r in responses] == [200] * 10, [r.text for r in responses]
+        assert [r.json()["created"] for r in responses].count(True) == 1
+        assert len({r.json()["ticket"]["id"] for r in responses}) == 1
+        with db.engine.connect() as connection:
+            count = connection.execute(
+                text("SELECT count(*) FROM tickets WHERE incident_id = :i"), {"i": incident_id}
+            ).scalar_one()
+        assert count == 1
 
 
 @pytest.mark.parametrize(("key_length", "status"), [(193, 200), (194, 422), (200, 422)])
