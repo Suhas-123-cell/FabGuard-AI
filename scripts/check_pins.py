@@ -38,6 +38,10 @@ SKIP_SUFFIXES = (".lock", ".hcl", ".png", ".svg", ".joblib", ".json", ".csv")
 SKIP_FILES = {"scripts/check_pins.py"}
 # The files Dependabot reads for images: a reference found here wins over a stale copy elsewhere.
 DEPENDABOT_FILES = ("Dockerfile", "compose.yaml")
+# The image this repository publishes. A digest of it in the docs (the attestation command quotes
+# one) is the output of a release, not a pinned dependency: the full and slim images have different
+# digests by design, and prose must not be able to change the result of this check.
+OWN_IMAGE = "ghcr.io/suhas-123-cell/fabguard-ai"
 
 
 # Directories that are never part of a checkout's sources; only used when git cannot list them.
@@ -102,6 +106,8 @@ def collect_image_pins(files: list[Path]) -> dict[str, dict[tuple[str | None, st
             continue
         for number, line in enumerate(lines, 1):
             for match in IMAGE_REF.finditer(line):
+                if match["repo"] == OWN_IMAGE:
+                    continue
                 where = f"{path.relative_to(ROOT)}:{number}"
                 pins[match["repo"]][(match["tag"], match["digest"])].append(where)
     return pins
