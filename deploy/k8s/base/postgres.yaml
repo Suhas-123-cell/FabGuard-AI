@@ -92,8 +92,10 @@ spec:
             requests:
               cpu: 100m
               memory: 256Mi
+              ephemeral-storage: 64Mi
             limits:
               memory: 512Mi
+              ephemeral-storage: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -109,9 +111,9 @@ spec:
               mountPath: /tmp
       volumes:
         - name: run
-          emptyDir: {}
+          emptyDir: {sizeLimit: 8Mi}
         - name: tmp
-          emptyDir: {}
+          emptyDir: {sizeLimit: 64Mi}
   volumeClaimTemplates:
     - metadata:
         name: data

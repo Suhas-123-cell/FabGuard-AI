@@ -131,6 +131,10 @@ backstop.
 - The ServiceAccount has no permissions and no token is mounted.
 - Least privilege per workload: the API holds the three role tokens and the database URL; the worker
   holds the database URLs and the LLM key and no token; the UI holds the producer and analyst tokens
+- Every `emptyDir` has a `sizeLimit` (64Mi for `/tmp`, 128Mi for the UI: the sizes Compose gives
+  the same paths) and every container has `ephemeral-storage` requests and limits, so the kubelet
+  evicts a pod that fills its scratch space or its log allowance before it fills the node's disk.
+  Rendered and schema-validated, and the install runs with them; no test fills a volume.
   and the database URL, and not the reviewer token (an unauthenticated UI must not be able to approve).
 - **Least privilege in the database.** Four logins. The owner (`fabguard`, a superuser in the bundled
   PostgreSQL) is used by two Jobs only: `fabguard-init` creates the tables, then `fabguard-roles`
@@ -269,7 +273,8 @@ are up, and that neither Down alert is pending or firing; then it rolls the Depl
 With the phase filter removed the same script fails as soon as the stuck pods appear as targets.
 
 **Limits:** no Alertmanager (alerts are visible in the Prometheus UI only, `Watchdog` included,
-which always fires), no Grafana, no persistent volume (data lives in an `emptyDir`), a single
+which always fires), no Grafana, no persistent volume (data lives in an `emptyDir` limited to
+1Gi, with `--storage.tsdb.retention.size=512MB`), a single
 replica, and the example is not part of any overlay. Only the two Down alerts were watched on a
 cluster; the other 13 rules load from the same file the Compose stack tests.
 

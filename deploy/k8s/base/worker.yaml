@@ -59,8 +59,8 @@ spec:
               valueFrom:
                 secretKeyRef: {name: fabguard-runtime, key: FABGUARD_WORKER_DATABASE_URL}
           resources:
-            requests: {cpu: 10m, memory: 32Mi}
-            limits: {memory: 128Mi}
+            requests: {cpu: 10m, memory: 32Mi, ephemeral-storage: 16Mi}
+            limits: {memory: 128Mi, ephemeral-storage: 64Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -114,8 +114,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 3
           resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {memory: 1Gi}
+            requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
+            limits: {memory: 1Gi, ephemeral-storage: 256Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -127,7 +127,7 @@ spec:
             - {name: artifacts, mountPath: /var/lib/fabguard/artifacts, readOnly: true}
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir: {sizeLimit: 64Mi}
         - name: wait
           configMap:
             name: fabguard-wait

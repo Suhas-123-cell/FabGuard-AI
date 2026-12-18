@@ -68,8 +68,8 @@ spec:
               valueFrom:
                 secretKeyRef: {name: fabguard-runtime, key: FABGUARD_OWNER_DB_NAME}
           resources:
-            requests: {cpu: 10m, memory: 32Mi}
-            limits: {memory: 128Mi}
+            requests: {cpu: 10m, memory: 32Mi, ephemeral-storage: 16Mi}
+            limits: {memory: 128Mi, ephemeral-storage: 64Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -115,8 +115,8 @@ spec:
               valueFrom:
                 secretKeyRef: {name: fabguard-runtime, key: FABGUARD_UI_DB_PASSWORD}
           resources:
-            requests: {cpu: 10m, memory: 32Mi}
-            limits: {memory: 128Mi}
+            requests: {cpu: 10m, memory: 32Mi, ephemeral-storage: 16Mi}
+            limits: {memory: 128Mi, ephemeral-storage: 64Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -127,7 +127,7 @@ spec:
             - {name: tmp, mountPath: /tmp}
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir: {sizeLimit: 8Mi}
         - name: role
           configMap:
             name: fabguard-role

@@ -138,6 +138,8 @@ spec:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
             - --storage.tsdb.retention.time=7d
+            # Keeps the data well inside the 1Gi limit of the emptyDir below.
+            - --storage.tsdb.retention.size=512MB
             - --web.listen-address=0.0.0.0:9090
           ports:
             - name: web
@@ -149,8 +151,8 @@ spec:
             httpGet: {path: /-/healthy, port: web}
             periodSeconds: 15
           resources:
-            requests: {cpu: 50m, memory: 128Mi}
-            limits: {memory: 384Mi}
+            requests: {cpu: 50m, memory: 128Mi, ephemeral-storage: 128Mi}
+            limits: {memory: 384Mi, ephemeral-storage: 1280Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -170,4 +172,4 @@ spec:
           configMap:
             name: fabguard-prometheus-rules
         - name: data
-          emptyDir: {}
+          emptyDir: {sizeLimit: 1Gi}

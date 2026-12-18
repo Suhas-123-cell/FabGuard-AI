@@ -94,8 +94,8 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 3
           resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {memory: 1Gi}
+            requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi}
+            limits: {memory: 1Gi, ephemeral-storage: 384Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -110,7 +110,7 @@ spec:
             - {name: recordings, mountPath: /app/data, readOnly: true}
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir: {sizeLimit: 128Mi}
         - name: artifacts
           persistentVolumeClaim:
             claimName: fabguard-artifacts
