@@ -129,6 +129,42 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # pyproject.toml allows 3.12 and 3.13, and the image ships 3.12. This runs the same suite on the
+  # other allowed version. A separate job rather than a matrix entry, so the name of the required
+  # `test` check does not change; it is not a required check and does not enforce the coverage floor.
+  test-python-313:
+    name: Tests (Python 3.13, PostgreSQL 16 + pgvector)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+        env:
+          POSTGRES_USER: fabguard
+          POSTGRES_PASSWORD: fabguard
+          POSTGRES_DB: fabguard_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U fabguard -d fabguard_test"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      FABGUARD_TEST_POSTGRES_URL: postgresql://fabguard:fabguard@127.0.0.1:5432/fabguard_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/uv-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen --extra dev --python 3.13
+      - name: pytest
+        run: uv run pytest -q
+
   observability:
     name: Alert rules, rule unit tests and dashboard queries (promtool)
     runs-on: ubuntu-24.04
