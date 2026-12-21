@@ -46,7 +46,9 @@ Rules that hold across the table:
   died, or the database dropped, before the delivery was marked done, closing the delivery finds
   the report and marks the delivery completed. The incident keeps its report.
 - **A late worker cannot revive a dead revision.** A worker that finishes after its revision was
-  dead-lettered is refused when it tries to save, and the revision stays failed.
+  dead-lettered is refused when it tries to save, and the revision stays failed. The failed
+  revision still counts as the latest, so the report of the revision before it can no longer be
+  approved (`stale_revision`); a new revision has to be requested, at the cost of another run.
 - **The lease is renewed at every graph-node boundary**, so it has to outlast one node, not the run.
 - **A database error while recording an outcome** counts as an infrastructure error: the lease
   expires and the delivery is reclaimed.
@@ -107,7 +109,7 @@ moving.
 | `offset` above 1,000,000, or `limit` outside 1 to 100 | 422 |
 | Malformed incident id | 404 on every incident route |
 | Approving a report revision that does not exist | 404 |
-| Approving an older revision that has no ticket | 409 with code `stale_revision` |
+| Approving an older revision that has no ticket | 409 with code `stale_revision`. Older means below the newest revision requested, whatever that revision's state: while a re-investigation is pending, and after it has failed, the earlier report cannot be approved. Request a new revision and approve its report |
 | Approving a revision that already has a ticket | 200 with that ticket and `created: false`, for any reviewer and any key, before and after a newer revision exists. No second ticket is made |
 | A write without `Idempotency-Key` | 400 |
 | A repeated `POST /v1/events` | 200 with `created: false` and the same incident shape as the first call |
