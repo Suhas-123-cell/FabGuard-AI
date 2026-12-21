@@ -132,55 +132,63 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 
 ### Last verified
 
-Every row in the first two tables below was observed on one commit, **`0c29b14`** (2026-12-21).
-The laptop is Apple Silicon (aarch64) with Colima, Python 3.12 and uv; the amd64 results are
-GitHub's. `git status` was clean when the laptop run started. The release rows that follow them
-were observed earlier, on **`f1c8038`** (2026-12-17), the commit the tag `v0.1.0-rc.1` points at,
-and were not repeated: no release has been cut since.
+Every row in the first two tables below was observed on one commit, **`263ad52`** (2026-12-21),
+except the Kubernetes rows: `k8s.yml` is path-filtered and did not run for `263ad52`, whose only
+change from **`8beaa8d`** is a `tflint-ignore` comment in `deploy/terraform`, so those rows are
+from the run on `8beaa8d`. The laptop is Apple Silicon (aarch64) with Colima, Python 3.12 and uv;
+the amd64 results are GitHub's. `git status` was clean when the laptop run started and when it
+ended. The release rows that follow them were observed earlier, on **`f1c8038`** (2026-12-17), the
+commit the tag `v0.1.0-rc.1` points at, and were not repeated: no release has been cut since.
 
 A commit cannot contain evidence about itself, so the commit that adds this page is not covered.
-If `git log 0c29b14..HEAD --stat` shows anything but documentation, this section is out of date
+If `git log 263ad52..HEAD --stat` shows anything but documentation, this section is out of date
 for those files.
 
-**GitHub Actions, on `0c29b14`.**
+**GitHub Actions, on `263ad52` (Kubernetes on `8beaa8d`).**
 
 | Workflow | Run | Result |
 |---|---|---|
-| CI | [50753702687](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702687) | success, all 12 jobs |
-| CI, tests | same run, job 156616247044 | 500 passed, 3 skipped, 79.97% branch coverage (floor 73%) |
-| CI, smoke with a database outage (linux/amd64) | same run, job 156617521975 | SMOKE TEST PASSED (98 checks) |
-| CI, Trivy gate | same run, job 156617521890 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
-| CI, third-party images (advisory) | same run, four jobs | fixable CRITICAL/HIGH: pgvector 39 (1 CRITICAL), Prometheus 16, Alertmanager 18, Grafana 136 |
-| Terraform | [50753702600](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702600) | success, all 5 jobs, tflint among them |
-| Terraform, mock apply | same run | `terraform test` on `envs/dev`: 15 passed, 0 failed |
+| CI | [50815843806](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50815843806) | success, all 13 jobs |
+| CI, tests | same run, job 156828792564 | 518 passed, 3 skipped, 80.53% branch coverage (floor 73%) |
+| CI, tests on Python 3.13 | same run, job 156828792587 | 518 passed, 3 skipped (no coverage floor) |
+| CI, smoke with a database outage (linux/amd64) | same run, job 156830424667 | SMOKE TEST PASSED (99 checks) |
+| CI, Trivy gate | same run, job 156830424812 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
+| CI, third-party images (advisory) | same run, four jobs | fixable CRITICAL/HIGH: pgvector 38 (1 CRITICAL), Prometheus 12, Alertmanager 14, Grafana 106 |
+| Terraform | [50815843583](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50815843583) | success, all 6 jobs, tflint and Trivy config among them |
+| Terraform, mock apply | same run | `terraform test` on `envs/dev`: 16 passed, 0 failed |
 | Terraform, Checkov | same run | 445 passed, 0 failed, 29 skipped |
-| Kubernetes | [50753702539](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702539) | success: render, validate and policy scan, then deploy to kind (job 156616383241) |
+| Terraform, Trivy config | same run | 0 HIGH or CRITICAL findings |
+| Kubernetes | [50815383326](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50815383326) | success: render, validate and policy scan, then deploy to kind (job 156824107572) |
 | Kubernetes, two images | same job | on upgrade the migration Job, the API and the worker moved to the new `slim` tag and the UI to the new `runtime` tag |
-| Kubernetes, rollout | same job | 2649 requests during an API restart, all 200 |
+| Kubernetes, rollout | same job | 2641 requests during an API restart, all 200 |
 | Kubernetes, database outage | same job | the worker logged that it was retrying, reached the database 2 s after PostgreSQL was ready, same pod, same container, restart count unchanged |
-| Kubernetes, stuck rollout | same job | both new pods stuck on a missing image; for 180 s the old pods stayed the only scrape targets, all up, and neither Down alert was pending or firing |
-| CodeQL | [50753702582](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702582) | success: python and actions |
+| Kubernetes, stuck rollout | same job | both new pods stuck; for 180 s the old pods stayed the only scrape targets, all up, and neither Down alert was pending or firing |
+| CodeQL | [50815843785](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50815843785) | success: python and actions |
 | AWS deploy | none | never run |
 
-**Laptop, on `0c29b14`.**
+The Terraform run on `8beaa8d` ([50815383403](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50815383403))
+failed in tflint: `allow_plain_http`, read only by its own validation, was reported as unused.
+`263ad52` added the `tflint-ignore` with its reason, and the run above is the one after it.
+
+**Laptop, on `263ad52`.**
 
 | Check | Command | Result |
 |---|---|---|
-| Tests with PostgreSQL | `make test-pg` | 502 passed, 1 skipped, 80.02% branch coverage |
-| Tests without PostgreSQL | `uv run pytest -q` | 443 passed, 60 skipped |
-| Lint | `make lint` | no findings (ruff, mypy, shellcheck, actionlint, hadolint); 16 pinned images agree |
-| Compose files | `docker compose config -q`, alone and with `compose.ui-approve.yaml` | both valid |
+| Tests with PostgreSQL | `make test-pg` | 520 passed, 1 skipped, 80.57% branch coverage |
+| Tests without PostgreSQL | `uv run pytest -q` | 461 passed, 60 skipped |
+| Lint | `make lint` | no findings (ruff, mypy, shellcheck, actionlint, hadolint); 17 pinned images and 2 repeated tool versions agree |
+| Compose files | `docker compose config -q`, alone, with `compose.ui-approve.yaml` and with `compose.db-port.yaml` | all three valid |
 | Observability | `make obs-validate` | 16 rules, rule tests pass, `amtool` accepts the config (2 inhibit rules), 37 queries ok |
-| Compose smoke test | `make smoke` | SMOKE TEST PASSED (77 checks) |
-| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (98 checks) |
+| Compose smoke test | `make smoke` | SMOKE TEST PASSED (78 checks) |
+| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (99 checks) |
 | Image targets | `scripts/check_images.sh` on `slim` and `runtime` | passed; 110.9 MB and 271.5 MB (arm64) |
 | Image vulnerability gate | `make scan`, both images | no fixable CRITICAL or HIGH |
-| Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 75 HIGH in each |
+| Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 77 HIGH in each |
 | Image SBOM | `make scan SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0` | CycloneDX 1.7, 199 components |
 | Dependency audit | `make audit` | no known vulnerabilities, 4 advisories ignored |
-| Secret scan | `make secrets` | no leaks in the history (149 commits across all refs) |
-| Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 15 passed |
-| Terraform config scan | Trivy 0.77.0 `config`, HIGH and CRITICAL | 0 findings |
+| Secret scan | `make secrets` | no leaks in the history (169 commits) |
+| Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 16 passed |
+| Terraform scans | `make tf-scan` | tflint no issues; Checkov 445 passed, 0 failed, 29 skipped; Trivy config 0 HIGH or CRITICAL |
 | Kubernetes manifests | `make k8s-validate` | 27 resources valid in each of base, local, production; 7 in the monitoring example; no HIGH or CRITICAL policy finding |
 
 **Release and Dependabot, GitHub Actions, on `f1c8038`.**
@@ -213,24 +221,26 @@ digest: SLSA provenance v1, signed for `release.yml` at `refs/tags/v0.1.0-rc.1`,
   which CI does not have (3 skipped there); the laptop has them and skips only the `bge` embedder
   test. Without PostgreSQL the PostgreSQL-gated tests skip too. Every test uses the offline LLM
   provider.
-- The Trivy gate passes `--ignore-unfixed`: "no fixable" is not an empty report. The 77 findings
-  without a fix are Debian 12.15 packages (68 `affected`, 8 `fix_deferred`, 1 `will_not_fix`); see
+- The Trivy gate passes `--ignore-unfixed`: "no fixable" is not an empty report. The 79 findings
+  without a fix are Debian 12.15 packages (70 `affected`, 8 `fix_deferred`, 1 `will_not_fix`); see
   [Container image](#container-image). The count moves with the vulnerability database.
 - The outage phase stops PostgreSQL: `/readyz` answers 503 while `/livez` stays 200,
   `FabGuardDatabaseUnreachableFromApi` goes pending, then firing, and reaches the webhook; no
   `FabGuardWorkerDown` notification arrives before it; a worker-down alert posted to Alertmanager
   is reported as inhibited and is not delivered; the receiver is told the database alert
   resolved after PostgreSQL returns; and the worker is still the same container, never
-  restarted, and investigates a new revision. 21 of the 98 checks belong to this phase.
+  restarted, and investigates a new revision. 21 of the 99 checks belong to this phase.
 - `terraform test` applies `envs/dev` against mock providers, and the offline plan (below) talks
   to a stand-in. Neither is AWS; see [AWS (Terraform)](#aws-terraform).
 - `make secrets` reads the git history of every ref, not the working tree.
 - The four ignored advisories are for orjson, each with its reason in the `audit` target.
 
-**Observed on `f1c8038` and not repeated on `0c29b14`.** Since then the Terraform gained module
-outputs, mock-apply tests, a digest check on one variable and a refactor of one IAM policy that
-leaves its resources as they were, and the alert rules gained `FabGuardAuthFailures`. None of
-that should change these rows, but they were not run again:
+**Observed on `f1c8038` and not repeated on `263ad52`.** Since then the Terraform gained module
+outputs, mock-apply tests, a digest check on one variable, the `allow_plain_http` opt-in and a
+refactor of one IAM policy that leaves its resources as they were; the alert rules gained
+`FabGuardAuthFailures` and an earlier `FabGuardWorkerStalled`; and Compose stopped publishing
+PostgreSQL. None of that should change these rows, but they were not run again (a repeat of the
+offline plan without a certificate now needs `-var allow_plain_http=true`):
 
 - A real worker-down outage: the smoke stack kept up (`SMOKE_KEEP=1`), then `docker stop` on the
   worker. `FabGuardWorkerDown` was pending after 20 s, firing after 141 s and at the webhook after
@@ -240,15 +250,13 @@ that should change these rows, but they were not run again:
   stand-in for STS planned 139 resources to add by default, 145 with `egress_mode=vpc_endpoints`
   and 148 with `private_aws_endpoints = true`; the stand-in logged `GetCallerIdentity` and nothing
   else.
-- tflint 0.66.0 and Checkov 3.4.15 on the laptop: no issues; 445 passed, 0 failed, 29 skipped
-  (both also ran on GitHub on `0c29b14`, above).
 
 **Observed before `f1c8038` and not repeated since.** These are history, not current evidence:
 
 - The two Kubernetes fault tests on a laptop kind cluster, on the working tree before it was
   committed: `outage-test.sh` and `monitoring-test.sh` passed, and `monitoring-test.sh` failed, as
   it should, on a copy of the scrape configuration without the pod-phase filter (the stuck pods
-  became targets and read down). GitHub's run above is on `0c29b14`.
+  became targets and read down). GitHub's run above is on `8beaa8d`.
 - The full manual kind exercise, several revisions earlier: a replayed recording reached review
   and an approval created a ticket, NetworkPolicy allowed exactly the intended flows, Pod
   Security rejected a non-compliant pod, the HPA scaled the API from 1 to 2 under load, and the
@@ -874,7 +882,7 @@ access logs, single-AZ database by default, no staging or production environment
 | Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
 | Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks in the full history (Last verified); seven historical `generic-api-key` false positives (six dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
-| Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix; 2 CRITICAL and 75 HIGH unfixed Debian findings remain in the local image (Last verified, [Container image](#container-image)) |
+| Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix; 2 CRITICAL and 77 HIGH unfixed Debian findings remain in the local image (Last verified, [Container image](#container-image)) |
 | Upstream image scan | `make scan-third-party` and the CI job of that name: Trivy on the pgvector, Prometheus, Alertmanager and Grafana digests pinned in `compose.yaml` | run locally and on GitHub; **advisory, not a gate**. All four carry fixable CRITICAL/HIGH findings with no newer pin to move to (Last verified, [Container image](#container-image)) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
 | Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run locally and Checkov again by `terraform.yml` (0 failed checks; Trivy config 0 HIGH/CRITICAL; Last verified); kubeconform run; Pod Security enforcement run on kind (an earlier revision) |
