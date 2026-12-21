@@ -505,6 +505,14 @@ pull-request run. Jobs:
 | `scan-third-party` | Trivy on each of the four upstream images pinned in `compose.yaml` (one matrix leg per image): the counts go to the job summary and the findings to code scanning. Advisory: it does not fail on findings and is not a required check | `make scan-third-party` |
 | `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery | `SMOKE_CHAOS=1 make smoke` |
 
+**The coverage total is uneven.** The runtime path is well covered: the API, worker, storage,
+graph, retrieval, observability and configuration modules are each above 90% of lines. The offline
+commands are not: training (`train.py`), the dataset download and audit, the retrieval evaluation
+and the other-rig loaders (Paderborn, Ferrara, IMS) are at roughly 35-75%. The numbers they
+produced, including the headline result, are backed mainly by the recorded runs in
+[`reports/`](../reports), not by tests that would catch a change to that code. `uv run coverage
+report` after `make test-pg` prints the table per module.
+
 Also: `.pre-commit-config.yaml` (ruff, mypy on the runtime modules, hygiene hooks, gitleaks;
 `pre-commit install` to use it; it does not run shellcheck, actionlint or hadolint, which `make lint` does),
 `.github/dependabot.yml` (uv, github-actions, docker, docker-compose and Terraform, weekly and
