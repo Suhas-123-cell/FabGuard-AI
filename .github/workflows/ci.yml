@@ -59,6 +59,8 @@ jobs:
           # The opt-in override that hands the UI the reviewer token must stay valid on its own
           # terms too; it is never part of the default stack.
           docker compose -f compose.yaml -f compose.ui-approve.yaml config --quiet
+          # The same for the override that publishes PostgreSQL on 127.0.0.1.
+          docker compose -f compose.yaml -f compose.db-port.yaml config --quiet
       - name: pinned images and tool versions repeated across files agree
         run: make lint-pins
 

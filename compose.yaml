@@ -2,7 +2,8 @@
 # worker, UI.
 #
 #   docker compose up -d --build          # everything; works with no configuration
-#   docker compose up -d postgres         # database only, for running the code from a checkout
+#   docker compose -f compose.yaml -f compose.db-port.yaml up -d postgres
+#                                         # database only, on 127.0.0.1:5432, for running from a checkout
 #   docker compose --profile tools run --rm -T monitor - --rate 48000   # see `monitor` below
 #   docker compose --profile observability up -d   # adds Prometheus :9090, Alertmanager :9093, Grafana :3000
 #
@@ -27,7 +28,9 @@
 # API, worker, UI and monitor containers can reach PostgreSQL, so any of them can log in as the owner
 # with that default and read or write everything. Set POSTGRES_PASSWORD to your own value to close
 # that (it is applied when the data volume is first created, so on an existing volume run
-# `docker compose down -v` first, or `ALTER ROLE fabguard PASSWORD ...`). The `db` network below
+# `docker compose down -v` first, or `ALTER ROLE fabguard PASSWORD ...`). PostgreSQL has no host
+# port here, so nothing outside the stack's containers can try that password; compose.db-port.yaml
+# publishes it on 127.0.0.1 for running the code from a checkout, when you ask. The `db` network below
 # keeps the other containers (Prometheus, Alertmanager, Grafana, the alert sink) away from
 # PostgreSQL altogether.
 #
@@ -140,8 +143,8 @@ services:
       POSTGRES_USER: fabguard
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fabguard} # LOCAL-ONLY default
       POSTGRES_DB: fabguard
-    ports:
-      - "127.0.0.1:${FABGUARD_POSTGRES_PORT:-5432}:5432"
+    # No host port: the superuser password above is a published default. compose.db-port.yaml
+    # adds 127.0.0.1:${FABGUARD_POSTGRES_PORT:-5432} for running the code from a checkout.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fabguard -d fabguard"]
       interval: 5s

@@ -172,7 +172,7 @@ up-observability: ## Same as `up`, plus Prometheus (127.0.0.1:9090), Alertmanage
 down: ## Stop the stack, including the observability profile (keeps the volumes)
 	docker compose --profile observability down
 
-smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/5432/9090/9093/3000 free); SMOKE_CHAOS=1 adds the PostgreSQL outage phase that CI runs
+smoke: ## Throwaway-project end-to-end test of the Compose stack (needs ports 8000/8501/9090/9093/3000 free); SMOKE_CHAOS=1 adds the PostgreSQL outage phase that CI runs
 	scripts/smoke_test.sh
 
 # `make scan` saves $(LOCAL_IMAGE) and scans the tarball; CI passes SCAN_TAR for the image it built.

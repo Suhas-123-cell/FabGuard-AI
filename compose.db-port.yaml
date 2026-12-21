@@ -1,0 +1,13 @@
+# Opt-in: publishes PostgreSQL on 127.0.0.1, for running FabGuard from a checkout against this
+# database (the README's "run each process directly", and the owner URL in .env.example).
+#
+#   docker compose -f compose.yaml -f compose.db-port.yaml up -d postgres
+#
+# compose.yaml alone gives PostgreSQL no host port. The owner `fabguard` is a superuser whose
+# password defaults to the published value `fabguard`, so with this file any local process that
+# knows that default can read and write everything. Set POSTGRES_PASSWORD (compose.yaml says how)
+# if anyone else uses this machine.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${FABGUARD_POSTGRES_PORT:-5432}:5432"

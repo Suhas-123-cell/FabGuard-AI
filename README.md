@@ -255,7 +255,7 @@ Or run each process directly:
 ```bash
 cp .env.example .env                    # set three distinct role tokens: openssl rand -hex 24
 export FABGUARD_LLM_PROVIDER=offline    # run directly, the provider defaults to Groq and needs a key
-docker compose up -d postgres
+docker compose -f compose.yaml -f compose.db-port.yaml up -d postgres   # publishes 127.0.0.1:5432
 uv run fabguard-init                    # migrations/*.sql plus the reference index; reads .env
 
 uv run fabguard-api                     # terminal 1; listens on 127.0.0.1:8000 (the port is fixed)

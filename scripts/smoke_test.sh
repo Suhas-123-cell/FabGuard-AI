@@ -37,9 +37,9 @@
 # human approval and ticket creation. The result says nothing about detection quality.
 #
 # Requirements: docker with the compose plugin, curl, jq, openssl; bash 3.2+ (macOS) or newer.
-# Host ports 8000, 8501 and 5432 must be free (override with FABGUARD_API_PORT,
-# FABGUARD_UI_PORT, FABGUARD_POSTGRES_PORT), plus 9090, 9093 and 3000 for the observability step
-# (FABGUARD_PROMETHEUS_PORT, FABGUARD_ALERTMANAGER_PORT, FABGUARD_GRAFANA_PORT).
+# Host ports 8000 and 8501 must be free (override with FABGUARD_API_PORT, FABGUARD_UI_PORT), plus
+# 9090, 9093 and 3000 for the observability step (FABGUARD_PROMETHEUS_PORT,
+# FABGUARD_ALERTMANAGER_PORT, FABGUARD_GRAFANA_PORT). PostgreSQL gets no host port.
 #
 # Environment knobs:
 #   SMOKE_PROJECT   Compose project name (default fabguard-smoke); never touch another project.
@@ -118,10 +118,10 @@ port_in_use() {
 
 require_free_ports() {
   local port
-  for port in "$FABGUARD_API_PORT" "$FABGUARD_UI_PORT" "$FABGUARD_POSTGRES_PORT" \
+  for port in "$FABGUARD_API_PORT" "$FABGUARD_UI_PORT" \
     "$FABGUARD_PROMETHEUS_PORT" "$FABGUARD_ALERTMANAGER_PORT" "$FABGUARD_GRAFANA_PORT"; do
     if port_in_use "$port"; then
-      die "host port $port is already in use; stop that process or override FABGUARD_API_PORT / FABGUARD_UI_PORT / FABGUARD_POSTGRES_PORT / FABGUARD_PROMETHEUS_PORT / FABGUARD_ALERTMANAGER_PORT / FABGUARD_GRAFANA_PORT"
+      die "host port $port is already in use; stop that process or override FABGUARD_API_PORT / FABGUARD_UI_PORT / FABGUARD_PROMETHEUS_PORT / FABGUARD_ALERTMANAGER_PORT / FABGUARD_GRAFANA_PORT"
     fi
   done
 }
@@ -140,7 +140,6 @@ configure_environment() {
   FABGUARD_LLM_API_KEY=""
   FABGUARD_API_PORT="${FABGUARD_API_PORT:-8000}"
   FABGUARD_UI_PORT="${FABGUARD_UI_PORT:-8501}"
-  FABGUARD_POSTGRES_PORT="${FABGUARD_POSTGRES_PORT:-5432}"
   FABGUARD_PROMETHEUS_PORT="${FABGUARD_PROMETHEUS_PORT:-9090}"
   FABGUARD_ALERTMANAGER_PORT="${FABGUARD_ALERTMANAGER_PORT:-9093}"
   FABGUARD_GRAFANA_PORT="${FABGUARD_GRAFANA_PORT:-3000}"
@@ -162,7 +161,7 @@ configure_environment() {
   export FABGUARD_PRODUCER_TOKEN FABGUARD_ANALYST_TOKEN FABGUARD_REVIEWER_TOKEN POSTGRES_PASSWORD \
     FABGUARD_RUNTIME_DB_PASSWORD FABGUARD_WORKER_DB_PASSWORD FABGUARD_UI_DB_PASSWORD \
     FABGUARD_LLM_PROVIDER FABGUARD_LLM_API_KEY FABGUARD_API_PORT FABGUARD_UI_PORT \
-    FABGUARD_POSTGRES_PORT FABGUARD_PROMETHEUS_PORT FABGUARD_ALERTMANAGER_PORT FABGUARD_GRAFANA_PORT \
+    FABGUARD_PROMETHEUS_PORT FABGUARD_ALERTMANAGER_PORT FABGUARD_GRAFANA_PORT \
     FABGUARD_GRAFANA_ADMIN_PASSWORD FABGUARD_RUNS_DIR FABGUARD_DATA_DIR
   if [[ "$OBSERVABILITY" = "1" ]]; then
     # COMPOSE_PROFILES applies to every compose call, so `down` also removes Prometheus and Grafana.
@@ -672,6 +671,10 @@ check_database_privileges() {
     [[ "$url" != *"$POSTGRES_PASSWORD"* ]] || die "$service holds the database owner's password"
   done
   pass "api, worker and ui connect as their own runtime roles, not the owner"
+  # Unpublished, `compose port` prints "invalid IP:0" (and exits 0); published, it ends in the port.
+  [[ ! "$(compose port postgres 5432 2>/dev/null)" =~ :[1-9][0-9]*$ ]] \
+    || die "PostgreSQL is published on a host port; only compose.db-port.yaml may do that"
+  pass "PostgreSQL has no host port"
   for user in fabguard_app fabguard_worker fabguard_ui; do
     [[ "$(psql_as_owner "select rolsuper or rolcreaterole or rolcreatedb from pg_roles where rolname = '$user'")" = "f" ]] \
       || die "$user is a superuser or can create roles or databases"

@@ -411,8 +411,10 @@ so it is not bit-for-bit reproducible. Delete the layer when the base digest is 
   (api `/readyz`, ui `/_stcore/health`, worker `/livez` on 9100).
 - **Order and shutdown.** `init` completes, then `api` is healthy, then `ui` and `monitor` start.
   The worker's `stop_grace_period` is 60 s.
-- **Ports and mounts.** Host ports bind to 127.0.0.1. The API and the worker mount `runs/`
-  read-only; only the UI mounts `data/`.
+- **Ports and mounts.** Host ports bind to 127.0.0.1. PostgreSQL has none: its superuser password
+  is a published default, so it is reachable from the host only with the opt-in
+  `compose.db-port.yaml`, for running the code from a checkout. The API and the worker mount
+  `runs/` read-only; only the UI mounts `data/`.
 - **It starts with no configuration.** The defaults for the database password and the three role
   tokens are marked LOCAL-ONLY in the file and must not be used anywhere a network can reach. The
   API refuses the placeholder tokens unless `FABGUARD_ALLOW_INSECURE_DEFAULTS=true`, so the
@@ -424,13 +426,14 @@ so it is not bit-for-bit reproducible. Delete the layer when the base digest is 
 ```bash
 make up                        # mkdir -p runs data; docker compose up -d --build
 make up-observability          # the same plus Prometheus 127.0.0.1:9090, Alertmanager :9093 and Grafana :3000
-make smoke                     # throwaway project fabguard-smoke; needs ports 8000, 8501, 5432, 9090, 9093, 3000
+make smoke                     # throwaway project fabguard-smoke; needs ports 8000, 8501, 9090, 9093, 3000
 make down                      # stops everything, keeps the volumes
 docker compose --env-file /dev/null config -q     # file is valid
 ```
 
-UI 127.0.0.1:8501, API 127.0.0.1:8000. Override ports with `FABGUARD_API_PORT`, `FABGUARD_UI_PORT`,
-`FABGUARD_POSTGRES_PORT`, `FABGUARD_PROMETHEUS_PORT`, `FABGUARD_ALERTMANAGER_PORT`,
+UI 127.0.0.1:8501, API 127.0.0.1:8000; PostgreSQL 127.0.0.1:5432 only with `compose.db-port.yaml`.
+Override ports with `FABGUARD_API_PORT`, `FABGUARD_UI_PORT`, `FABGUARD_POSTGRES_PORT`,
+`FABGUARD_PROMETHEUS_PORT`, `FABGUARD_ALERTMANAGER_PORT`,
 `FABGUARD_GRAFANA_PORT`. The Grafana admin
 password is `FABGUARD_GRAFANA_ADMIN_PASSWORD` (LOCAL-ONLY default). `runs/` is a bind mount written
 by the container user: macOS (Docker Desktop, Colima) maps ownership and needs nothing. On Linux run
@@ -898,6 +901,7 @@ by one script, used by the Compose `db-roles` service, the Kubernetes `fabguard-
 - Each role is shared by all replicas of its process type.
 - On Compose the separation holds only while `POSTGRES_PASSWORD` is not the published default: the
   API, worker, UI and monitor can reach PostgreSQL, and the owner accepts the default password.
+  No process on the host can, unless `compose.db-port.yaml` publishes the database port.
   Prometheus, Alertmanager, Grafana and the alert sink are on a separate network and cannot reach it.
 
 ### Approval is attributed to a token, not to a person
