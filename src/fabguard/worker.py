@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from .config import ConfigurationError, RuntimeSettings
+from .config import ConfigurationError, RuntimeSettings, load_runtime_settings
 from .graph import (
     AudioEvidence,
     GraphRunContext,
@@ -701,7 +701,7 @@ def main() -> None:
     parser.add_argument("--retrieval", choices=("postgres", "memory"), default="postgres")
     parser.add_argument("--adaptive", action="store_true")
     args = parser.parse_args()
-    settings = RuntimeSettings()
+    settings = load_runtime_settings("fabguard-worker")
     configure_logging(
         settings.log_format,
         # Per-node latency lines are INFO; keep them behind FABGUARD_TRACE_NODES.

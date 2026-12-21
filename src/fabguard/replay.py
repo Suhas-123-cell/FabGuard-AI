@@ -17,7 +17,11 @@ from joblib import load
 
 from fabguard.alerting import DEFAULT_ALERT_RULE, persistent_score
 from fabguard.calibration import calibrated_threshold
-from fabguard.config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
+from fabguard.config import (
+    ConfigurationError,
+    exit_on_configuration_error,
+    load_runtime_settings,
+)
 from fabguard.data import CHANNEL_MAPPING, read_numeric_table
 from fabguard.signals import assess_quality, extract_recording_features
 from fabguard.storage import Database, file_sha256
@@ -247,7 +251,7 @@ def register_and_submit(
 
 
 def main() -> None:
-    settings = RuntimeSettings()
+    settings = load_runtime_settings("fabguard-replay")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording_id")
     parser.add_argument("--manifest", default=settings.manifest)

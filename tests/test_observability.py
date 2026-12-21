@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 
 from fabguard.api import Principal, create_app
-from fabguard.config import RuntimeSettings
+from fabguard.config import ConfigurationError, RuntimeSettings
 from fabguard.observability import (
     APPROVAL_RESULTS,
     EVENT_RESULTS,
@@ -552,7 +552,7 @@ def test_settings_defaults_and_validation(monkeypatch):
     assert (configured.log_format, configured.log_level) == ("json", "WARNING")
     assert configured.worker_metrics_port == 9100
     monkeypatch.setenv("FABGUARD_WORKER_METRICS_PORT", "70000")
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError, match="FABGUARD_WORKER_METRICS_PORT"):
         RuntimeSettings(_env_file=None)
 
 

@@ -278,3 +278,58 @@ def test_an_empty_model_pin_means_no_pin(monkeypatch, value):
 def test_a_model_pin_is_kept_when_set(monkeypatch):
     monkeypatch.setenv("FABGUARD_MODEL_SHA256", "ab" * 32)
     assert RuntimeSettings(_env_file=None).model_sha256 == "ab" * 32
+
+
+def test_an_invalid_setting_names_the_variable_and_not_its_value(monkeypatch):
+    monkeypatch.setenv("FABGUARD_LLM_TIMEOUT_SECONDS", "secret-looking-abc")
+    monkeypatch.setenv("FABGUARD_LOG_LEVEL", "bogus")
+    with pytest.raises(ConfigurationError) as raised:
+        RuntimeSettings(_env_file=None)
+    message = str(raised.value)
+    assert "FABGUARD_LLM_TIMEOUT_SECONDS" in message and "FABGUARD_LOG_LEVEL" in message
+    assert "secret-looking-abc" not in message and "bogus" not in message
+
+
+@pytest.mark.parametrize(
+    ("module", "program"),
+    [
+        ("worker", "fabguard-worker"),
+        ("initialize", "fabguard-init"),
+        ("replay", "fabguard-replay"),
+        ("monitor", "fabguard-monitor"),
+        ("retrieval", "fabguard-index-references"),
+        ("retrieval_eval", "fabguard-eval-retrieval"),
+        ("evaluate", "fabguard-evaluate"),
+    ],
+)
+def test_every_entry_point_reports_an_invalid_setting_in_one_line(
+    tmp_path, monkeypatch, capsys, module, program
+):
+    """A mistyped value used to end in a pydantic traceback and exit 1, unlike a missing one."""
+    import importlib
+    import sys
+
+    monkeypatch.chdir(tmp_path)  # no .env here
+    monkeypatch.setenv("FABGUARD_LOG_LEVEL", "bogus")
+    monkeypatch.setattr(sys, "argv", [program])
+    with pytest.raises(SystemExit) as stopped:
+        importlib.import_module(f"fabguard.{module}").main()
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"{program}: configuration error:") and "FABGUARD_LOG_LEVEL" in err
+    assert "Traceback" not in err
+
+
+def test_the_api_reports_an_invalid_setting_in_one_line(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from fabguard import api
+
+    _runtime_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS", "-1")
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: api.create_runtime_app())
+    with pytest.raises(SystemExit) as stopped:
+        api.main()
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert "FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS" in err and "Traceback" not in err

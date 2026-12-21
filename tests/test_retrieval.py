@@ -286,10 +286,10 @@ def test_an_unknown_search_mode_is_refused() -> None:
 
 
 def test_the_retrieval_mode_setting_defaults_to_auto_and_rejects_other_values(monkeypatch) -> None:
-    from fabguard.config import RuntimeSettings
+    from fabguard.config import ConfigurationError, RuntimeSettings
 
     monkeypatch.delenv("FABGUARD_RETRIEVAL_MODE", raising=False)
     assert RuntimeSettings(_env_file=None).retrieval_mode == "auto"
     monkeypatch.setenv("FABGUARD_RETRIEVAL_MODE", "bm25")
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError, match="FABGUARD_RETRIEVAL_MODE"):
         RuntimeSettings(_env_file=None)

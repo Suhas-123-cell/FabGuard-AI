@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Any, Literal, NoReturn
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +19,14 @@ def exit_on_configuration_error(program: str, exc: ConfigurationError) -> NoRetu
     """One line on stderr and exit code 2, the way every entry point reports a bad setting."""
     print(f"{program}: configuration error: {exc}", file=sys.stderr, flush=True)
     raise SystemExit(2) from None
+
+
+def load_runtime_settings(program: str) -> RuntimeSettings:
+    """The runtime settings, or a one-line report and exit code 2 if a value is invalid."""
+    try:
+        return RuntimeSettings()
+    except ConfigurationError as exc:
+        exit_on_configuration_error(program, exc)
 
 
 class FeatureConfig(BaseModel):
@@ -129,6 +137,22 @@ class RuntimeSettings(BaseSettings):
     # After SIGTERM/SIGINT an in-flight investigation may keep running for this long; at the
     # next graph-node boundary after it elapses the delivery is released (not failed).
     worker_shutdown_grace_seconds: int = Field(default=20, ge=0)
+
+    def __init__(self, **values: Any) -> None:
+        # A mistyped value would otherwise end the program in a pydantic traceback. Name each
+        # variable and what it accepts, never the value: it may be a secret in the wrong place.
+        try:
+            super().__init__(**values)
+        except ValidationError as exc:
+            problems = [
+                f"FABGUARD_{str(error['loc'][0]).upper()}: {error['msg']}"
+                if error["loc"]
+                else str(error["msg"])
+                for error in exc.errors(include_input=False)
+            ]
+            raise ConfigurationError(
+                "invalid value in the environment or .env: " + "; ".join(problems)
+            ) from None
 
     @field_validator("model_sha256", mode="before")
     @classmethod

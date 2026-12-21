@@ -135,6 +135,11 @@ moving.
 
 The settings that change how a process starts or ranks. Everything is read from the environment
 (or `.env` when a process is run directly); [`.env.example`](../.env.example) lists the rest.
+A value that does not parse, such as `FABGUARD_LOG_LEVEL=verbose` or a timeout that is not a
+whole number, stops each command that reads these settings at start, as a missing database URL
+does: one line, `configuration error: invalid value in the environment or .env:
+FABGUARD_LOG_LEVEL: ...`, naming the variable and what it accepts but not the value, and exit
+code 2.
 
 | Setting | Default | Meaning |
 |---|---|---|

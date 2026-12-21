@@ -562,13 +562,13 @@ def index_reference_corpus(
 
 
 def main() -> None:
-    from .config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
+    from .config import ConfigurationError, exit_on_configuration_error, load_runtime_settings
 
     parser = argparse.ArgumentParser(description="Index reviewed FabGuard references")
     parser.add_argument("--corpus", default="references/corpus.json")
     parser.add_argument("--embedder", choices=("hash", "bge"), help="default: FABGUARD_EMBEDDER")
     args = parser.parse_args()
-    settings = RuntimeSettings()
+    settings = load_runtime_settings("fabguard-index-references")
     try:
         database_url = settings.require_database_url()
     except ConfigurationError as exc:

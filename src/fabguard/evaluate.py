@@ -18,7 +18,12 @@ from typing import Any
 import pandas as pd
 from langgraph.checkpoint.memory import InMemorySaver
 
-from fabguard.config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
+from fabguard.config import (
+    ConfigurationError,
+    RuntimeSettings,
+    exit_on_configuration_error,
+    load_runtime_settings,
+)
 from fabguard.graph import (
     AudioEvidence,
     GraphRunContext,
@@ -593,7 +598,7 @@ def main() -> None:
         "--durable", action="store_true", help="persist both variants in PostgreSQL"
     )
     args = parser.parse_args()
-    settings = RuntimeSettings()
+    settings = load_runtime_settings("fabguard-evaluate")
     if settings.trace_nodes:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     manager: AbstractContextManager[Any] = nullcontext(None)

@@ -37,7 +37,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from fabguard.alerting import DEFAULT_ALERT_RULE
 from fabguard.calibration import MIN_BASELINE_WINDOWS, InsufficientBaseline
-from fabguard.config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
+from fabguard.config import (
+    ConfigurationError,
+    exit_on_configuration_error,
+    load_runtime_settings,
+)
 from fabguard.signals import (
     DEFAULT_HOP_SECONDS,
     DEFAULT_SAMPLE_RATE_HZ,
@@ -379,7 +383,7 @@ def _events(
 
 
 def main() -> None:
-    settings = RuntimeSettings()
+    settings = load_runtime_settings("fabguard-monitor")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("source", help="a WAV file, or - for raw s16le mono PCM on stdin")
     parser.add_argument("--rate", type=int, default=SAMPLE_RATE_HZ, help="stdin sample rate")
