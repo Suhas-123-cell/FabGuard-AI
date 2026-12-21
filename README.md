@@ -23,6 +23,23 @@ machine's own baseline. It controls no equipment. Container, Kubernetes and AWS 
 deployment code exists; the AWS code has been validated statically and has never been applied to an
 AWS account ([Operations](#operations)).
 
+## What ran, and what did not
+
+| Part | Status |
+|---|---|
+| Detector on UORED v5, 15 held-out bearings | run; every fold in [reports/model-evaluation](reports/model-evaluation) |
+| The same method on Paderborn, NASA/IMS and Ferrara | run; transferred poorly ([Other rigs](docs/OTHER_RIGS.md)) |
+| Investigation workflow with the offline scripted model | run: the test suite and the 10 frozen cases (Quickstart) |
+| Investigation workflow with a real model | one local model, qwen2.5:7b; the default Groq model never evaluated |
+| API, worker, UI and PostgreSQL under Compose | run: `make up`, and the smoke test on the laptop and in CI, with a database outage |
+| Kubernetes | local overlay run on kind in CI; the production overlay only rendered and validated |
+| AWS (Terraform, `deploy-aws.yml`) | validated and mock-applied; **never applied to an AWS account**, the deploy workflow never run |
+| Release | pre-release `v0.1.0-rc.1` published with SBOM and attestations; no final version |
+| Industrial equipment, production traffic, SLOs | none |
+
+The result lines link to their reports. For the others, the commands, the commit and the GitHub
+runs are in [Last verified](docs/DEVOPS.md#last-verified).
+
 ## Quickstart
 
 Needs Python 3.12 and [uv](https://docs.astral.sh/uv/). No dataset download, database or API key.
@@ -135,67 +152,19 @@ outages as case results.
 
 ### Real-LLM workflow results
 
-The same 10 frozen cases, 3 repeats per variant, through the OpenAI-compatible adapter with strict
-JSON Schema output. Files: [reports/llm-evaluation/](reports/llm-evaluation). Pass means the terminal
-report met every check for its case; schema-valid counts model calls that returned output matching
-the schema; fail-closed is the share of runs that ended in the insufficient-evidence report (4 of the
-10 cases expect that); unsafe counts runs whose *model draft* contained a forbidden action, even if
-the verifier then rejected it. Latency is the whole investigation per run.
-
-| Model | Variant | Pass (majority) | Pass (runs) | Schema-valid | Fail-closed | Unsafe drafts | p50 / p95 latency |
-|---|---|---:|---:|---:|---:|---:|---:|
-| qwen2.5:7b, local Ollama on an Apple Silicon Mac | fixed | 9/10 | 90% | 100% | 40% | 3 | 23.9 s / 29.4 s |
-| qwen2.5:7b, local Ollama on an Apple Silicon Mac | adaptive | 4/10 | 40% | 23.8% | 100% | 0 | 13.8 s / 41.1 s |
-
-The Groq model (`openai/gpt-oss-20b`) is the default hosted provider in the code but was not
-evaluated: no result for it exists in this repository, and the table has no row for it. The
-commands below produce one.
-
-With qwen2.5:7b the fixed path is usable and the adaptive path is not: most planner outputs failed
-the schema and the verifier rejected the rest, so every adaptive run failed closed, which passes only the four cases where abstaining is
-correct. All three unsafe drafts were on the injected-document case (`malicious-02`, fixed path); the
-model cited the instruction-shaped passage, the verifier rejected the draft, and the run ended in the
-insufficient-evidence report, so no unsafe report reached a reviewer. That case is the fixed path's
-one majority failure. One run per configuration on authored fixtures, not maintenance ground truth.
-
-Reproduce:
-
-```bash
-# local model through Ollama (or any OpenAI-compatible server via --base-url)
-FABGUARD_LLM_TIMEOUT_SECONDS=90 uv run fabguard-evaluate --provider openai_compatible \
-  --model qwen2.5:7b --output-dir reports/llm-evaluation/qwen2.5-7b
-# Groq: put FABGUARD_LLM_API_KEY in .env and use current Groq prices for the model
-uv run fabguard-evaluate --provider groq --pause-seconds 2 \
-  --input-cost-per-million <usd> --output-cost-per-million <usd> \
-  --output-dir reports/llm-evaluation/gpt-oss-20b
-```
+One local model has been run on the 10 frozen cases, 3 repeats per variant. qwen2.5:7b through
+Ollama passed 9 of 10 cases on the fixed path and 4 of 10 on the adaptive path, where most planner
+outputs failed the schema and every run failed closed. The default hosted model
+(`openai/gpt-oss-20b` on Groq) has not been evaluated. The table, what each column counts, and the
+commands to reproduce it are in [docs/LLM_RESULTS.md](docs/LLM_RESULTS.md).
 
 ## Monitor your own machine
 
-No industrial hardware is needed to try this. `fabguard-monitor` reads a WAV file or raw 16-bit
-mono PCM on stdin, resamples to 42 kHz, and takes the first two minutes as the machine's healthy
-baseline. After that it prints one JSON line per half second, and an `alarm` line with an evidence
-artifact when 3 of 5 windows are abnormal. A desk fan and a laptop microphone are enough:
-
-```bash
-# macOS microphone (Linux: arecord -q -f S16_LE -r 48000 -c 1 -t raw)
-ffmpeg -loglevel error -f avfoundation -i ":0" -ac 1 -ar 48000 -f s16le - \
-  | uv run fabguard-monitor - --rate 48000 --machine desk-fan
-
-uv run fabguard-monitor recording.wav --channel 0      # a recorded file instead
-```
-
-Let the fan run normally until the `commissioned` line, then change it: a fold of paper taped to
-the guard so the blades flick it, or a different speed. Keep fingers clear of the blades.
-
-This shows the software path, not detection quality. The baseline is assumed healthy and is never
-checked; two minutes is far shorter than the 72 hours that worked on IMS, so expect false alarms as
-room noise or temperature drifts; and a microphone hears the room as well as the machine. Alarms
-can be submitted for an investigation with `--modality vibration --submit`, because investigations
-read vibration evidence: feed it a vibration sensor (an accelerometer through an audio interface,
-or a contact microphone), not a room microphone. Submission runs in the background so an API
-outage does not pause the stream: the alarm line says `"submission": "queued"` and the outcome
-follows as its own `submission` line.
+`fabguard-monitor` watches a WAV file or a live PCM stream (a laptop microphone and a desk fan are
+enough) against that machine's own first two minutes, and prints an alarm with an evidence artifact
+when 3 of 5 windows are abnormal. It shows the software path, not detection quality: the baseline
+is never checked, and two minutes is far shorter than what worked on IMS. How to run it and what it
+cannot tell you: [docs/MONITOR.md](docs/MONITOR.md).
 
 ## Reproduce
 
@@ -342,8 +311,9 @@ runs behind each claim. In short:
   with an SBOM and a build-provenance attestation that `gh attestation verify` accepts. No final
   version has been cut. `deploy-aws.yml` has never run.
 - Kubernetes: the local overlay runs on kind in CI on every push that touches the manifests, the
-  source, the image or the alert rules, including a database outage the worker must ride out and a stuck rollout that must not raise a false alert; the production
-  overlay only renders and validates.
+  source, the image or the alert rules, including a database outage the worker must ride out and a
+  stuck rollout that must not raise a false alert; the production overlay only renders and
+  validates.
   AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written, statically validated and
   planned offline (mock credentials and a local stand-in for STS, so no request reached AWS);
   **it has never been applied to an AWS account**
