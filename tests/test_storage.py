@@ -829,6 +829,20 @@ def test_only_the_lease_owner_can_finish_an_event(db: Database):
         assert conn.execute(select(event_deliveries.c.status)).scalar_one() == "completed"
 
 
+def test_the_owner_cannot_finish_an_event_after_its_lease_expired(db: Database):
+    """Past the lease another worker may have claimed the event, so finishing it is refused."""
+    from fabguard.storage import LeaseLost
+
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a", lease_seconds=60)
+    assert event is not None
+    expire_lease(db, event.id)
+    with pytest.raises(LeaseLost):
+        db.finish_event(event.id, "worker-a")
+    with db.engine.connect() as conn:
+        assert conn.execute(select(event_deliveries.c.status)).scalar_one() == "leased"
+
+
 def test_an_approval_key_cannot_be_reused_for_another_revision_or_incident(db: Database):
     first = _approvable(db)
     _approve(db, first["id"], reviewer="op-1", key="approval:reuse-0001")
