@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from fabguard.graph import InvestigationGraph, build_langgraph, postgres_saver_factory
@@ -226,3 +227,52 @@ def test_incident_view_lists_incidents_awaiting_review_and_loads_the_chosen_one(
     assert app.text_input[0].value == incident["id"]
     click(app, "Load / refresh incident")
     assert app.session_state["incident"]["id"] == incident["id"]
+
+
+@pytest.mark.parametrize("typed", ["../../metrics", "x/../../v1/incidents?state=review", "42"])
+def test_the_incident_box_sends_nothing_that_is_not_an_incident_uuid(monkeypatch, tmp_path, typed):
+    """The box went into the URL as typed, so a path could steer the UI's analyst token."""
+    import httpx
+
+    monkeypatch.setenv("FABGUARD_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("FABGUARD_MODEL", str(tmp_path / "missing.joblib"))
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-fixture-012345")
+    requested = []
+
+    def fake_get(url, headers=None, timeout=None, params=None):
+        requested.append(url)
+        return httpx.Response(200, json=[], request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("Incident").run()
+    before = list(requested)  # the review list loads on its own
+    app.text_input[0].set_value(typed).run()
+    click(app, "Load / refresh incident")
+
+    assert not app.exception
+    assert requested == before
+    assert any("not an incident UUID" in item.value for item in app.error)
+
+
+def test_the_incident_box_sends_the_uuid_in_its_canonical_form(monkeypatch, tmp_path):
+    import httpx
+
+    incident = _incident_with_ticket_draft()
+    monkeypatch.setenv("FABGUARD_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("FABGUARD_MODEL", str(tmp_path / "missing.joblib"))
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-fixture-012345")
+    requested = []
+
+    def fake_get(url, headers=None, timeout=None, params=None):
+        requested.append(url)
+        return httpx.Response(200, json=incident, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("Incident").run()
+    app.text_input[0].set_value(f"  {incident['id'].upper()} ").run()
+    click(app, "Load / refresh incident")
+
+    assert not app.exception
+    assert requested[-1].endswith(f"/v1/incidents/{incident['id'].lower()}")

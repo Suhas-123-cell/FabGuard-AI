@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 
 import httpx
@@ -217,16 +218,24 @@ elif view == "Incident":
     st.session_state.setdefault("incident_id", st.session_state.get("incident", {}).get("id", ""))
     incident_id = st.text_input("Incident UUID", key="incident_id")
     if st.button("Load / refresh incident", disabled=not incident_id or not API_TOKEN):
+        # The box goes into the URL with the UI's token, so send only what the API's own
+        # incident check accepts: anything else could be a path to another endpoint.
         try:
-            response = httpx.get(
-                f"{API_URL.rstrip('/')}/v1/incidents/{incident_id}",
-                headers=api_headers(),
-                timeout=10,
-            )
-            response.raise_for_status()
-            st.session_state["incident"] = response.json()
-        except httpx.HTTPError as error:
-            st.error(f"API request failed: {error}")
+            incident_uuid: str | None = str(uuid.UUID(incident_id.strip()))
+        except ValueError:
+            incident_uuid = None
+            st.error("That is not an incident UUID.")
+        if incident_uuid is not None:
+            try:
+                response = httpx.get(
+                    f"{API_URL.rstrip('/')}/v1/incidents/{incident_uuid}",
+                    headers=api_headers(),
+                    timeout=10,
+                )
+                response.raise_for_status()
+                st.session_state["incident"] = response.json()
+            except httpx.HTTPError as error:
+                st.error(f"API request failed: {error}")
     incident = st.session_state.get("incident")
     if incident:
         st.caption(
