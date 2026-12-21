@@ -216,8 +216,12 @@ branches to `main`. The role's trust policy requires two things of the job's tok
 credentials: another workflow file, or a copy of this one on a branch or tag, cannot, even before
 the Environment has any rules. What that leaves open is `main` itself. Anyone who can push to
 `main` can change the workflow and then deploy, so protect `main` (required reviews) and keep the
-required reviewer on the Environment; both live in GitHub, not in Terraform, and neither is
-configured on this repository yet. The workflow also refuses a commit that has no successful CI run.
+required reviewer on the Environment. Both live in GitHub, not in Terraform. On this repository
+the Environment `dev` exists and admits only `main`, and a ruleset protects `main`, but neither
+asks for a review: `dev` has no required reviewer, the ruleset requires no pull request, and the
+owner can bypass it. [GitHub settings](../../docs/DEVOPS.md#github-settings) has the details and
+what to switch on before `AWS_DEPLOY_ROLE_ARN` is set. The workflow also refuses a commit that has
+no successful CI run.
 
 **What the deploy role can reach.** Treat it as equal to the stack's most sensitive credentials.
 Its policy is scoped by resource (this ECR repository and the mirror, these three services, the
@@ -238,10 +242,12 @@ they go through the seed bucket once. Only the replay task (step 7) and a publis
 skip this step if you will only post events from your own producer.
 
 ```bash
+# Still in deploy/terraform/envs/dev, where terraform output works; the files are at the repo root.
+REPO=$(git rev-parse --show-toplevel)
 BUCKET=$(terraform output -raw seed_bucket_name)
-aws s3 cp runs/uored-v5-seed17/model.joblib        "s3://$BUCKET/runs/uored-v5-seed17/"
-aws s3 cp runs/uored-v5-seed17/model.joblib.sha256 "s3://$BUCKET/runs/uored-v5-seed17/"
-aws s3 sync data/raw/csv "s3://$BUCKET/data/raw/csv"
+aws s3 cp "$REPO/runs/uored-v5-seed17/model.joblib"        "s3://$BUCKET/runs/uored-v5-seed17/"
+aws s3 cp "$REPO/runs/uored-v5-seed17/model.joblib.sha256" "s3://$BUCKET/runs/uored-v5-seed17/"
+aws s3 sync "$REPO/data/raw/csv" "s3://$BUCKET/data/raw/csv"
 
 aws ecs run-task --cluster fabguard-dev --task-definition fabguard-dev-seed \
   --capacity-provider-strategy capacityProvider=FARGATE,weight=1 \
