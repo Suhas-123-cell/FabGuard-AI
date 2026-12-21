@@ -266,10 +266,22 @@ tests:
       # advances for 10 minutes, then freezes at its minute-10 value (600 s after the epoch)
       - series: 'fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker", instance="worker:9100"}'
         values: "0+60x10 600x20"
+    # The last beat is at 10m. Above 180 s from 14m (1-minute evaluation), pending for 2 minutes,
+    # so firing at 16m: the 5 minutes the summary and the README state, rounded up to a step.
     alert_rule_test:
       - eval_time: 9m
         alertname: FabGuardWorkerStalled
         exp_alerts: []
+      - eval_time: 15m
+        alertname: FabGuardWorkerStalled
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: FabGuardWorkerStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-worker}
+            exp_annotations:
+              summary: "The worker has not completed a poll or graph-node step for over 5 minutes"
+              runbook: "The process answers scrapes but its poll loop is not moving (for example after a database restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes without a poll. Kubernetes (liveness probe) and ECS (container health check) replace the worker on that; Docker Compose only marks the container unhealthy and never restarts it, so there run `docker compose restart worker`. If it keeps stalling, read the worker logs around the last \"worker result\" line. The queue is durable and nothing is lost."
       - eval_time: 20m
         alertname: FabGuardWorkerStalled
         exp_alerts:

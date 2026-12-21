@@ -152,8 +152,10 @@ groups:
             (egress, DNS, outage) or an unreachable database. FabGuardReadinessFailing tells the
             database case apart.
 
+      # 180 s is the quiet spell after which the worker's own /livez answers 503 (run deadline + 60 s
+      # at the default deadline); with `for: 2m` the alert fires 5 minutes after the last beat.
       - alert: FabGuardWorkerStalled
-        expr: time() - max by (job) (fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker"}) > 300
+        expr: time() - max by (job) (fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker"}) > 180
         for: 2m
         labels: {severity: critical}
         annotations:
