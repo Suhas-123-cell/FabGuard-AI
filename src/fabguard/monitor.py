@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from math import gcd
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -231,7 +231,8 @@ def _submit_with_retry(
     """Submit an alarm, retrying outages; never raise. Runs on the submitter thread.
 
     The idempotency key is derived from the artifact id, so retrying is safe. Client errors
-    (4xx) are not retried: repeating a rejected request cannot help. A final failure is
+    (4xx) are not retried: repeating a rejected request cannot help. Nor is any other error,
+    such as an artifact outside FABGUARD_ARTIFACT_ROOT: it is not an outage. A final failure is
     returned as ``{"error": ...}`` and the artifact stays on disk for a later manual submit.
     """
     for attempt in range(1, attempts + 1):
@@ -247,6 +248,15 @@ def _submit_with_retry(
             if client_error or attempt == attempts:
                 return {"error": f"{type(exc).__name__}: {exc}"}
             sleep(min(30.0, 2.0**attempt))
+        except Exception as exc:
+            # Raised here, it would end the submitter thread: this alarm would stay "queued"
+            # with no outcome line, and every later alarm would queue behind a dead thread.
+            logger.error(
+                "alarm submission failed",
+                exc_info=True,
+                extra={"artifact_id": artifact["artifact_id"], "attempt": attempt},
+            )
+            return {"error": f"{type(exc).__name__}: {exc}"}
     return {"error": "no submission attempt was made"}
 
 
@@ -263,6 +273,9 @@ class _Submitter:
         self._submit, self._attempts, self._sleep = submit, attempts, sleep
         self._pending: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=capacity)
         self._finished: queue.Queue[dict[str, Any]] = queue.Queue()
+        # Offered alarms whose outcome the caller has not been given yet, by artifact id.
+        # Only the caller's thread reads or changes it.
+        self._unreported: dict[str, str] = {}
         self._thread = threading.Thread(target=self._work, name="fabguard-submit", daemon=True)
         self._thread.start()
 
@@ -286,21 +299,28 @@ class _Submitter:
             self._pending.put_nowait(artifact)
         except queue.Full:
             return False
+        self._unreported[artifact["artifact_id"]] = artifact["artifact_path"]
         return True
 
     def finished(self) -> Iterator[dict[str, Any]]:
         """Results that are ready now; never waits."""
         while True:
             try:
-                yield self._finished.get_nowait()
+                outcome = self._finished.get_nowait()
             except queue.Empty:
                 return
+            self._unreported.pop(outcome["artifact_id"], None)
+            yield outcome
 
     def close(self) -> Iterator[dict[str, Any]]:
         """Wait for the queued submissions (the stream has ended) and return their results."""
         self._pending.put(None)
         self._thread.join()
         yield from self.finished()
+
+    def unreported(self) -> list[str]:
+        """Artifact paths of alarms whose outcome was never given to the caller."""
+        return list(self._unreported.values())
 
 
 def run(
@@ -311,15 +331,30 @@ def run(
     submit: Any = None,
     submit_attempts: int = 4,
     sleep: Any = time.sleep,
-) -> Iterator[dict[str, Any]]:
+) -> Generator[dict[str, Any]]:
     """Yield one event per window, plus one ``submission`` event per submitted alarm.
 
     An alarm is written to disk and queued for submission (``"submission": "queued"``). The
-    outcome arrives later as its own event, between chunks or when the stream ends.
+    outcome arrives later as its own event, between chunks or when the stream ends. If the
+    stream stops early (Ctrl-C, or the caller closes the generator), each alarm without an
+    outcome is logged as a warning naming its artifact, so it can be submitted by hand.
     """
     submitter = (
         None if submit is None else _Submitter(submit, attempts=submit_attempts, sleep=sleep)
     )
+    try:
+        yield from _events(chunks, monitor, output_directory, submitter)
+    finally:
+        for path in submitter.unreported() if submitter is not None else ():
+            logger.warning("alarm not submitted before exit; submit %s manually", path)
+
+
+def _events(
+    chunks: Iterable[np.ndarray],
+    monitor: Monitor,
+    output_directory: str | Path,
+    submitter: _Submitter | None,
+) -> Iterator[dict[str, Any]]:
     for chunk in chunks:
         for event in monitor.feed(chunk):
             if "artifact" in event:
@@ -388,11 +423,13 @@ def main() -> None:
     monitor = Monitor(
         baseline_seconds=args.baseline_seconds, modality=args.modality, source=args.machine
     )
+    events = run(chunks, monitor, output_directory=args.output_dir, submit=submit)
     try:
-        for event in run(chunks, monitor, output_directory=args.output_dir, submit=submit):
+        for event in events:
             print(json.dumps(event), flush=True)
     except KeyboardInterrupt:
-        pass
+        # Closing the stream now, not whenever it is collected, logs the alarms not submitted.
+        events.close()
     if monitor.model is None:
         sys.exit(f"stream ended after {len(monitor.baseline)} of {monitor.needed} baseline windows")
 

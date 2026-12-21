@@ -208,3 +208,57 @@ def test_client_error_is_not_retried(tmp_path):
 
     events = _events(_machine(100, fault_after=80), tmp_path, submit=rejected, sleep=lambda _: None)
     assert len(calls) == 1 and "422" in _submission(events)["result"]["error"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("artifact is outside FABGUARD_ARTIFACT_ROOT"), RuntimeError("unexpected")],
+)
+def test_an_unexpected_submission_error_is_reported_not_lost(tmp_path, error):
+    """An error outside the retried kinds used to kill the submitter thread without a word.
+
+    The alarm stayed "queued" for good, no outcome line was written, and every later alarm
+    queued behind a thread that no longer existed.
+    """
+    calls = []
+
+    def broken(artifact):
+        calls.append(1)
+        raise error
+
+    events = _events(_machine(100, fault_after=80), tmp_path, submit=broken, sleep=lambda _: None)
+    outcome = _submission(events)
+    assert len(calls) == 1  # not an outage, so not retried
+    assert outcome["result"]["error"] == f"{type(error).__name__}: {error}"
+    assert Path(outcome["artifact_path"]).is_file()
+
+
+def test_an_interrupted_stream_names_the_alarms_it_did_not_submit(tmp_path, caplog):
+    """Ctrl-C used to drop queued submissions with the daemon thread and say nothing."""
+    import threading
+
+    release = threading.Event()
+
+    def stuck(artifact):
+        release.wait(30)
+        return {"created": True}
+
+    monitor = Monitor(baseline_seconds=61.0, modality="vibration", source="fan-1")
+    signal = _machine(100, fault_after=80)
+    chunks = (signal[i : i + 9_999] for i in range(0, signal.size, 9_999))
+    stream = run(chunks, monitor, output_directory=tmp_path, submit=stuck)
+    alarm = next(e for e in stream if e["event"] == "alarm")
+    with caplog.at_level("WARNING", logger="fabguard.monitor"):
+        stream.close()  # what an interrupted caller does to the generator
+    release.set()
+    unsent = [r for r in caplog.records if "not submitted" in r.getMessage()]
+    assert len(unsent) == 1 and alarm["artifact_path"] in unsent[0].getMessage()
+
+
+def test_a_finished_stream_reports_no_unsubmitted_alarms(tmp_path, caplog):
+    with caplog.at_level("WARNING", logger="fabguard.monitor"):
+        events = _events(
+            _machine(100, fault_after=80), tmp_path, submit=lambda a: {"created": True}
+        )
+    assert _submission(events)["result"] == {"created": True}
+    assert not [r for r in caplog.records if "not submitted" in r.getMessage()]

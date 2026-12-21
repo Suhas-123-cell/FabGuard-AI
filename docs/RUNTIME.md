@@ -206,8 +206,12 @@ integrity error.
 
 `fabguard-monitor --submit` posts alarms from one background thread with a queue of 8, so an API
 outage does not pause the stream it is reading. The alarm line says the submission is queued and
-the outcome follows as a separate `submission` line. With the queue full, further alarms are
-reported as not submitted and their evidence stays on disk.
+the outcome follows as a separate `submission` line. Every queued alarm gets one: an outage is
+tried up to four times in all, and any other failure, such as an artifact outside
+`FABGUARD_ARTIFACT_ROOT`, is reported at once as an error. With the queue full, further alarms are
+reported as not submitted and their evidence stays on disk. If the monitor is stopped (Ctrl-C)
+before an alarm's outcome arrives, it logs a warning on stderr naming that alarm's artifact, to be
+submitted by hand.
 
 ## Limits
 
