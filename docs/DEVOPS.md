@@ -132,50 +132,64 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 
 ### Last verified
 
-Every row in the tables below was observed on one commit, **`f1c8038`** (2026-12-17), which is
-also the commit the tag `v0.1.0-rc.1` points at. The laptop is Apple Silicon (aarch64) with
-Colima, Python 3.12 and uv; the amd64 results are GitHub's. `git status` was clean when the laptop
-run started, and only documentation was edited in the working tree while it ran.
+Every row in the first two tables below was observed on one commit, **`0c29b14`** (2026-12-21).
+The laptop is Apple Silicon (aarch64) with Colima, Python 3.12 and uv; the amd64 results are
+GitHub's. `git status` was clean when the laptop run started. The release rows that follow them
+were observed earlier, on **`f1c8038`** (2026-12-17), the commit the tag `v0.1.0-rc.1` points at,
+and were not repeated: no release has been cut since.
 
-Three later commits are not documentation only, and none of them changes behaviour: `d74fb9a`
-corrected the text of one alert annotation (the runbook of `FabGuardInfrastructureErrors`) and
-the same text in its rule unit test, `974b7e3` reworded two comments in `deploy-aws.yml`, and
-`c9f85da` updated the image sizes quoted in a comment at the top of the `Dockerfile`. On
-`c9f85da`, which contains all three, CI
-([50146099700](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50146099700)),
-Kubernetes
-([50146099594](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50146099594)) and CodeQL
-([50146099607](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50146099607)) ran green,
-and `make obs-validate`, `make lint-workflows` and `make lint-docker` passed on the laptop;
-nothing else below was repeated for them. (CI also ran green on `d74fb9a`,
-[50145200720](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50145200720); its
-Kubernetes run and the CI run of `974b7e3` were cancelled by the next push, which is what the
-workflows' concurrency setting does.)
-A commit cannot contain evidence about itself, so the commit that adds this page is not covered
-either. If `git log c9f85da..HEAD --stat` shows anything but documentation, this section is out
-of date for those files.
+A commit cannot contain evidence about itself, so the commit that adds this page is not covered.
+If `git log 0c29b14..HEAD --stat` shows anything but documentation, this section is out of date
+for those files.
 
-**GitHub Actions, on `f1c8038`.**
+**GitHub Actions, on `0c29b14`.**
 
 | Workflow | Run | Result |
 |---|---|---|
-| CI | [50138290430](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290430) | success, all 8 jobs |
-| CI, tests | same run | 432 passed, 3 skipped, 79.65% branch coverage (floor 73%) |
-| CI, smoke with a database outage (linux/amd64) | same run, job 154606332307 | SMOKE TEST PASSED (98 checks) |
-| CI, Trivy gate | same run, job 154606332280 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
-| Terraform | [50138290972](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290972) | success, all 5 jobs |
-| Terraform, mock apply | same run | `terraform test`: 5 passed, 0 failed |
+| CI | [50753702687](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702687) | success, all 12 jobs |
+| CI, tests | same run, job 156616247044 | 500 passed, 3 skipped, 79.97% branch coverage (floor 73%) |
+| CI, smoke with a database outage (linux/amd64) | same run, job 156617521975 | SMOKE TEST PASSED (98 checks) |
+| CI, Trivy gate | same run, job 156617521890 | no fixable CRITICAL or HIGH in `runtime` or `slim` |
+| CI, third-party images (advisory) | same run, four jobs | fixable CRITICAL/HIGH: pgvector 39 (1 CRITICAL), Prometheus 16, Alertmanager 18, Grafana 136 |
+| Terraform | [50753702600](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702600) | success, all 5 jobs, tflint among them |
+| Terraform, mock apply | same run | `terraform test` on `envs/dev`: 15 passed, 0 failed |
 | Terraform, Checkov | same run | 445 passed, 0 failed, 29 skipped |
-| Kubernetes | [50138290206](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290206) | success: render, validate and policy scan, then deploy to kind (job 154603885286) |
+| Kubernetes | [50753702539](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702539) | success: render, validate and policy scan, then deploy to kind (job 156616383241) |
 | Kubernetes, two images | same job | on upgrade the migration Job, the API and the worker moved to the new `slim` tag and the UI to the new `runtime` tag |
-| Kubernetes, rollout | same job | 2455 requests during an API restart, none failed |
-| Kubernetes, database outage | same job | PostgreSQL away for 60 s: the worker logged that it was retrying, reached the database 2 s after PostgreSQL was ready, same pod, same container, restart count 0 |
+| Kubernetes, rollout | same job | 2649 requests during an API restart, all 200 |
+| Kubernetes, database outage | same job | the worker logged that it was retrying, reached the database 2 s after PostgreSQL was ready, same pod, same container, restart count unchanged |
 | Kubernetes, stuck rollout | same job | both new pods stuck on a missing image; for 180 s the old pods stayed the only scrape targets, all up, and neither Down alert was pending or firing |
-| CodeQL | [50138290927](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138290927) | success: python and actions |
-| Dependabot Updates | [50138553019](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138553019) and three more | success |
+| CodeQL | [50753702582](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50753702582) | success: python and actions |
+| AWS deploy | none | never run |
+
+**Laptop, on `0c29b14`.**
+
+| Check | Command | Result |
+|---|---|---|
+| Tests with PostgreSQL | `make test-pg` | 502 passed, 1 skipped, 80.02% branch coverage |
+| Tests without PostgreSQL | `uv run pytest -q` | 443 passed, 60 skipped |
+| Lint | `make lint` | no findings (ruff, mypy, shellcheck, actionlint, hadolint); 16 pinned images agree |
+| Compose files | `docker compose config -q`, alone and with `compose.ui-approve.yaml` | both valid |
+| Observability | `make obs-validate` | 16 rules, rule tests pass, `amtool` accepts the config (2 inhibit rules), 37 queries ok |
+| Compose smoke test | `make smoke` | SMOKE TEST PASSED (77 checks) |
+| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (98 checks) |
+| Image targets | `scripts/check_images.sh` on `slim` and `runtime` | passed; 110.9 MB and 271.5 MB (arm64) |
+| Image vulnerability gate | `make scan`, both images | no fixable CRITICAL or HIGH |
+| Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 75 HIGH in each |
+| Image SBOM | `make scan SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0` | CycloneDX 1.7, 199 components |
+| Dependency audit | `make audit` | no known vulnerabilities, 4 advisories ignored |
+| Secret scan | `make secrets` | no leaks in the history (149 commits across all refs) |
+| Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 15 passed |
+| Terraform config scan | Trivy 0.77.0 `config`, HIGH and CRITICAL | 0 findings |
+| Kubernetes manifests | `make k8s-validate` | 27 resources valid in each of base, local, production; 7 in the monitoring example; no HIGH or CRITICAL policy finding |
+
+**Release and Dependabot, GitHub Actions, on `f1c8038`.**
+
+| Workflow | Run | Result |
+|---|---|---|
 | Release, rehearsal (Run workflow on `main`) | [50140324367](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50140324367) | success in about 10 minutes: both targets built for amd64 and arm64 and pushed by digest, scanned, checked, run on both architectures and smoke-tested; the tag, attestation and release steps skipped, as designed |
 | Release, tag `v0.1.0-rc.1` | [50142527082](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50142527082) | success, all 3 jobs: the same steps, then the tags `0.1.0-rc.1` and `sha-f1c8038` (and both with `-slim`), two attestations and a GitHub [pre-release](https://github.com/Suhas-123-cell/FabGuard-AI/releases/tag/v0.1.0-rc.1) |
-| AWS deploy | none | never run |
+| Dependabot Updates | [50138553019](https://github.com/Suhas-123-cell/FabGuard-AI/actions/runs/50138553019) and three more | success |
 
 **The published release, checked from the laptop.** Without credentials the registry serves
 `0.1.0-rc.1`, `0.1.0-rc.1-slim`, `sha-f1c8038` and `sha-f1c8038-slim`, each an index with
@@ -189,33 +203,9 @@ digests without a build (`SMOKE_BUILD=0`), passed natively on arm64 (77 checks).
 digest: SLSA provenance v1, signed for `release.yml` at `refs/tags/v0.1.0-rc.1`, commit
 `f1c8038`, on a GitHub-hosted runner.
 
-**Laptop, on `f1c8038`.**
-
-| Check | Command | Result |
-|---|---|---|
-| Tests with PostgreSQL | `make test-pg` | 434 passed, 1 skipped, 79.70% branch coverage |
-| Tests without PostgreSQL | `uv run pytest -q` | 394 passed, 41 skipped |
-| Lint | `make lint` | no findings (ruff, mypy on 15 files, shellcheck, actionlint, hadolint); 16 pinned images agree |
-| Compose files | `docker compose config -q`, alone and with `compose.ui-approve.yaml` | both valid |
-| Observability | `make obs-validate` | 15 rules, rule tests pass, `amtool` accepts the config (2 inhibit rules), 36 queries ok |
-| Compose smoke test | `make smoke` | SMOKE TEST PASSED (77 checks) |
-| Smoke test with a database outage | `SMOKE_CHAOS=1 make smoke` | SMOKE TEST PASSED (98 checks) |
-| A real worker-down outage | the smoke stack kept up (`SMOKE_KEEP=1`), then `docker stop` on the worker | `FabGuardWorkerDown` pending after 20 s, firing after 141 s, at the webhook after 153 s; inactive 20 s after the worker was started again, and the webhook was told it resolved after 59 s |
-| Image targets | `scripts/check_images.sh` on `slim` and `runtime` | passed; 110.8 MB and 271.5 MB (arm64) |
-| Image vulnerability gate | `make scan`, both images | no fixable CRITICAL or HIGH |
-| Image findings without a fix | Trivy without `--ignore-unfixed`, both images | 2 CRITICAL, 75 HIGH in each |
-| Image SBOM | `make scan SCAN_FORMAT=cyclonedx SCAN_OUTPUT=runs/sbom.cdx.json SCAN_EXIT=0` | CycloneDX 1.7, 199 components |
-| Dependency audit | `make audit` | no known vulnerabilities, 4 advisories ignored |
-| Secret scan | `make secrets` | no leaks in the history (131 commits) |
-| Terraform | `make tf-validate` | fmt clean, both roots valid, `terraform test` 5 passed |
-| Terraform lint | `tflint --recursive` (0.66.0) | no issues |
-| Terraform scanners | Checkov 3.4.15; Trivy 0.77.0 config | 445 passed, 0 failed, 29 skipped; 0 HIGH or CRITICAL |
-| Terraform offline plan | `terraform plan` on `envs/dev`, mock keys, a local stand-in for STS | 139 to add by default, 145 with `egress_mode=vpc_endpoints`, 148 with `private_aws_endpoints = true`; the stand-in logged `GetCallerIdentity` and nothing else |
-| Kubernetes manifests | `make k8s-validate` | 27 resources valid in each of base, local, production; 7 in the monitoring example; no HIGH or CRITICAL policy finding |
-
 **How to read the rows.**
 
-- One run each. Nothing here is a repeat series, and apart from the alert timings above no
+- One run each. Nothing here is a repeat series, and apart from the alert timings below no
   timing is recorded.
 - The local images are arm64. The amd64 images were built, scanned and run only by GitHub. The
   release's arm64 images were built under QEMU on GitHub and run both there and on the laptop.
@@ -232,17 +222,33 @@ digest: SLSA provenance v1, signed for `release.yml` at `refs/tags/v0.1.0-rc.1`,
   is reported as inhibited and is not delivered; the receiver is told the database alert
   resolved after PostgreSQL returns; and the worker is still the same container, never
   restarted, and investigates a new revision. 21 of the 98 checks belong to this phase.
-- `terraform test` applies `envs/dev` against mock providers, and the offline plan talks to a
-  stand-in. Neither is AWS; see [AWS (Terraform)](#aws-terraform).
+- `terraform test` applies `envs/dev` against mock providers, and the offline plan (below) talks
+  to a stand-in. Neither is AWS; see [AWS (Terraform)](#aws-terraform).
 - `make secrets` reads the git history of every ref, not the working tree.
 - The four ignored advisories are for orjson, each with its reason in the `audit` target.
 
-**Observed before `f1c8038` and not repeated on it.** These are history, not current evidence:
+**Observed on `f1c8038` and not repeated on `0c29b14`.** Since then the Terraform gained module
+outputs, mock-apply tests, a digest check on one variable and a refactor of one IAM policy that
+leaves its resources as they were, and the alert rules gained `FabGuardAuthFailures`. None of
+that should change these rows, but they were not run again:
+
+- A real worker-down outage: the smoke stack kept up (`SMOKE_KEEP=1`), then `docker stop` on the
+  worker. `FabGuardWorkerDown` was pending after 20 s, firing after 141 s and at the webhook after
+  153 s; it was inactive 20 s after the worker was started again, and the webhook was told it
+  resolved after 59 s.
+- The Terraform offline plan: `terraform plan` on `envs/dev` with mock keys against a local
+  stand-in for STS planned 139 resources to add by default, 145 with `egress_mode=vpc_endpoints`
+  and 148 with `private_aws_endpoints = true`; the stand-in logged `GetCallerIdentity` and nothing
+  else.
+- tflint 0.66.0 and Checkov 3.4.15 on the laptop: no issues; 445 passed, 0 failed, 29 skipped
+  (both also ran on GitHub on `0c29b14`, above).
+
+**Observed before `f1c8038` and not repeated since.** These are history, not current evidence:
 
 - The two Kubernetes fault tests on a laptop kind cluster, on the working tree before it was
   committed: `outage-test.sh` and `monitoring-test.sh` passed, and `monitoring-test.sh` failed, as
   it should, on a copy of the scrape configuration without the pod-phase filter (the stuck pods
-  became targets and read down). GitHub's run above is on `f1c8038`.
+  became targets and read down). GitHub's run above is on `0c29b14`.
 - The full manual kind exercise, several revisions earlier: a replayed recording reached review
   and an approval created a ticket, NetworkPolicy allowed exactly the intended flows, Pod
   Security rejected a non-compliant pod, the HPA scaled the API from 1 to 2 under load, and the
