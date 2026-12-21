@@ -42,6 +42,9 @@ variable "certificate_arn" {
   default     = null
 }
 
+# Read only by its own validation below: it exists to make plain HTTP a choice, so tflint's
+# unused-declaration rule does not apply.
+# tflint-ignore: terraform_unused_declarations
 variable "allow_plain_http" {
   description = <<-EOT
     Accept serving the API over plain HTTP when certificate_arn is null. The producer, analyst and
