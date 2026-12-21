@@ -534,7 +534,8 @@ and three skipped results, the others one result per comment):
 | CKV_AWS_18, 144, CKV2_AWS_62 | Seed and state buckets | No logging bucket, replication or event notifications for write-once or reproducible data |
 | CKV_AWS_145 | State bucket | SSE-S3 instead of a customer key (state is only readable via IAM) |
 
-A second scanner, Trivy (`trivy config`), reports no HIGH or CRITICAL findings once three accepted
+A second scanner, Trivy (`trivy config`, in `make tf-scan` and the `trivy config` job of
+`terraform.yml`), reports no HIGH or CRITICAL findings once three accepted
 ones carry a `# trivy:ignore` with reason (internet-facing ALB restricted by security group, HTTP
 dev listener, SSE-S3 on the state bucket); its LOW/MEDIUM findings are the same accepted items.
 
@@ -549,9 +550,9 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
 | Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 15 runs pass |
-| Lint | `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
-| Policy scan | Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
-| Misconfiguration scan | Trivy config, HIGH and CRITICAL | 0 findings |
+| Lint | `make tf-scan`, first step: `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
+| Policy scan | `make tf-scan`, second step: Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
+| Misconfiguration scan | `make tf-scan`, third step: `trivy config --severity HIGH,CRITICAL` with the checks built into Trivy 0.77.0 | 0 findings |
 | Workflows | `make lint-workflows` (actionlint with shellcheck) | no findings |
 
 What each of these can and cannot see:

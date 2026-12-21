@@ -23,6 +23,8 @@ HADOLINT_IMAGE   := hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0
 TRIVY_IMAGE      := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 GITLEAKS_IMAGE   := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
 TERRAFORM_IMAGE  := hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
+TFLINT_IMAGE     := ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
+CHECKOV_IMAGE    := bridgecrew/checkov:3.4.15@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc
 PROMETHEUS_IMAGE := $(shell sed -n 's|.*\(prom/prometheus:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 ALERTMANAGER_IMAGE := $(shell sed -n 's|.*\(prom/alertmanager:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}\).*|\1|p' compose.yaml | head -n 1)
 # Every image compose.yaml pins by digest: the database and the three observability images.
@@ -62,7 +64,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
 .PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov docker-mount-check \
-	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate obs-validate
+	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate tf-scan obs-validate
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -239,6 +241,15 @@ tf-validate: docker-mount-check ## terraform fmt -check, init -backend=false, va
 			terraform -chdir="$$root" validate -no-color; \
 			if [ -d "$$root/tests" ]; then terraform -chdir="$$root" test -no-color; fi; \
 		done'
+
+# Trivy uses the checks built into its release, not a download, so the result is fixed by the pin.
+tf-scan: docker-mount-check ## tflint, Checkov and Trivy config on deploy/terraform, as terraform.yml runs them
+	$(DOCKER_RUN) --entrypoint sh $(TFLINT_IMAGE) -ec \
+		'cd $(TF_DIR) && tflint --init >/dev/null && tflint --recursive --format compact'
+	$(DOCKER_RUN) --network none $(CHECKOV_IMAGE) \
+		-d $(TF_DIR) --framework terraform --compact --quiet --skip-path '.terraform'
+	$(DOCKER_RUN) --network none $(TRIVY_IMAGE) config --skip-check-update --quiet \
+		--severity HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' $(TF_DIR)
 
 obs-validate: docker-mount-check ## promtool and amtool: check the configs and rules, run the rule unit tests; check dashboard queries
 	$(DOCKER_RUN) --entrypoint sh $(PROMETHEUS_IMAGE) -ec ' \

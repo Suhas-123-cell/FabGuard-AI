@@ -28,8 +28,10 @@ env:
   # The version the configuration was validated with. required_version is ">= 1.11".
   TERRAFORM_VERSION: "1.17.3"
   TFLINT_VERSION: "v0.66.0"
-  # checkov 3.4.15, pinned by digest so the scan cannot change under an unchanged commit.
-  CHECKOV_IMAGE: bridgecrew/checkov@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc
+  # Pinned by digest so a scan cannot change under an unchanged commit; `make tf-scan` runs the same
+  # images (scripts/check_pins.py keeps the two copies equal).
+  CHECKOV_IMAGE: bridgecrew/checkov:3.4.15@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 
 jobs:
   # `terraform fmt -recursive` only descends below its working directory, so run it once from the
@@ -126,3 +128,24 @@ jobs:
             -v "$PWD/deploy/terraform:/tf:ro" \
             "$CHECKOV_IMAGE" \
             -d /tf --framework terraform --compact --quiet --skip-path '.terraform'
+
+  trivy:
+    name: trivy config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Fails on any HIGH or CRITICAL finding. The three accepted ones carry a `# trivy:ignore` with
+      # the reason (grep -rn "trivy:ignore" deploy/terraform). --skip-check-update uses the checks
+      # built into this release, so the job needs no network and the pin fixes the result.
+      - name: trivy config (HIGH and CRITICAL)
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/deploy/terraform:/tf:ro" \
+            "$TRIVY_IMAGE" \
+            config --skip-check-update --quiet --severity HIGH,CRITICAL --exit-code 1 \
+            --skip-dirs '**/.terraform' /tf

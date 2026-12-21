@@ -510,7 +510,7 @@ see those pins; bump them by hand.
 
 `make setup` installs the locked dev environment. `make format` applies ruff. The Docker-based tool
 targets (`lint-shell`, `lint-workflows`, `lint-docker`, `secrets`, `scan`, `scan-third-party`,
-`obs-validate`, `tf-validate`) bind-mount
+`obs-validate`, `tf-validate`, `tf-scan`) bind-mount
 the checkout; outside CI they first check that Docker can see it and stop with a message that
 says so if it cannot (Colima and Lima share only `$HOME` by default).
 
@@ -783,14 +783,12 @@ validated. It has never been applied to an AWS account.
   writes a CycloneDX SBOM and a GitHub provenance attestation for the pushed digest, runs the
   migration task, rolls out, smoke-tests `/livez` and `/readyz` through the ALB, and rolls back to
   the previous task-definition revisions if that fails.
-- **`terraform.yml`** runs fmt, validate, a mock-provider `terraform test` of `envs/dev`, tflint
-  and Checkov with no credentials. It never plans or applies against an account.
+- **`terraform.yml`** runs fmt, validate, a mock-provider `terraform test` of `envs/dev`, tflint,
+  Checkov and Trivy config with no credentials. It never plans or applies against an account.
 
 ```bash
 make tf-validate                                   # fmt -check, init -backend=false, validate, both roots, then terraform test in envs/dev (in Docker)
-cd deploy/terraform && tflint --init && tflint --recursive           # needs tflint installed
-docker run --rm -v "$PWD:/tf:ro" bridgecrew/checkov:3.4.15 -d /tf --framework terraform --compact --quiet --skip-path .terraform
-docker run --rm -v "$PWD:/tf:ro" aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --skip-dirs .terraform /tf
+make tf-scan                                       # tflint, Checkov, then Trivy config (HIGH and CRITICAL), from the images terraform.yml pins (in Docker)
 ```
 
 Apply and destroy steps, the first-run order and the scanner-exception table are in

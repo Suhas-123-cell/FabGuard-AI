@@ -6,7 +6,7 @@ Prometheus in the Kubernetes example. A bump that reaches one copy only would ma
 something other than compose, or the kind job run a different database than the one developers use.
 This check reads every ``repo:tag@sha256:digest`` reference in the tracked files and requires one
 tag and one digest per repository, then compares the few versions that live in two forms (the
-Terraform CLI version in a workflow and in the Makefile).
+Terraform CLI and tflint versions in a workflow and in the Makefile).
 
 Two copies are not copies at all, so they cannot drift: the Makefile reads the pgvector and
 Prometheus pins from compose.yaml, and CI reads the uv version from the Dockerfile
@@ -168,6 +168,12 @@ def version_pairs() -> list[tuple[str, str | None, str, str | None]]:
             find("Makefile", r"^TERRAFORM_IMAGE\s*:=\s*hashicorp/terraform:([0-9][^@\s]*)@"),
             ".github/workflows/terraform.yml TERRAFORM_VERSION",
             find(".github/workflows/terraform.yml", r'^\s*TERRAFORM_VERSION:\s*"?([0-9][^"\s]*)"?'),
+        ),
+        (
+            "Makefile TFLINT_IMAGE tag",
+            find("Makefile", r"^TFLINT_IMAGE\s*:=\s*\S*/tflint:(v[0-9][^@\s]*)@"),
+            ".github/workflows/terraform.yml TFLINT_VERSION",
+            find(".github/workflows/terraform.yml", r'^\s*TFLINT_VERSION:\s*"?(v[0-9][^"\s]*)"?'),
         ),
     ]
 
