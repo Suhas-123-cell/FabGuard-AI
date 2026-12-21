@@ -35,8 +35,8 @@ uv run fabguard-evaluate --provider offline --output-dir runs/investigation-eval
 ```
 
 `make help` lists the daily commands; `make lint`, `make test-pg`, `make audit` and `make scan` run
-what CI runs (`make lint` includes mypy on the runtime modules; its pin check also works on a source
-archive without `.git`). The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
+what CI runs (`make lint` includes mypy on the runtime modules). On a source archive without `.git`
+only its pin check (`make lint-pins`) works; the rest of `make lint` needs a git checkout. The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
 starts a throwaway pgvector container and runs them). The last command runs the
 10 frozen workflow cases through the LangGraph investigation with a scripted model and writes
 `runs/investigation-eval/metrics.csv`. Add `FABGUARD_TRACE_NODES=true` in front of it to log each
@@ -341,8 +341,8 @@ runs behind each claim. In short:
   images for amd64 and arm64 on GHCR, each scanned, run and smoke-tested before it was tagged,
   with an SBOM and a build-provenance attestation that `gh attestation verify` accepts. No final
   version has been cut. `deploy-aws.yml` has never run.
-- Kubernetes: the local overlay runs on kind in CI on every push, including a database outage the
-  worker must ride out and a stuck rollout that must not raise a false alert; the production
+- Kubernetes: the local overlay runs on kind in CI on every push that touches the manifests, the
+  source, the image or the alert rules, including a database outage the worker must ride out and a stuck rollout that must not raise a false alert; the production
   overlay only renders and validates.
   AWS: Terraform for ECS on Fargate, RDS, EFS and an ALB is written, statically validated and
   planned offline (mock credentials and a local stand-in for STS, so no request reached AWS);
