@@ -37,9 +37,24 @@ variable "allowed_cidrs" {
 }
 
 variable "certificate_arn" {
-  description = "ACM certificate for HTTPS. Null serves plain HTTP (dev only)."
+  description = "ACM certificate for HTTPS. Null serves plain HTTP, which needs allow_plain_http = true."
   type        = string
   default     = null
+}
+
+variable "allow_plain_http" {
+  description = <<-EOT
+    Accept serving the API over plain HTTP when certificate_arn is null. The producer, analyst and
+    reviewer bearer tokens then cross the network unencrypted, so this must be chosen, not inherited:
+    default false, and without a certificate the plan fails until it is set to true.
+  EOT
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = var.certificate_arn != null || var.allow_plain_http
+    error_message = "Set certificate_arn for HTTPS, or set allow_plain_http = true to accept that the API's bearer tokens travel over plain HTTP."
+  }
 }
 
 variable "expose_ui" {

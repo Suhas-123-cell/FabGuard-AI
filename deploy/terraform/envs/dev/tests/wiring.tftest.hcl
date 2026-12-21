@@ -86,6 +86,18 @@ mock_provider "random" {}
 variables {
   allowed_cidrs     = ["203.0.113.7/32"]
   github_repository = "example-owner/example-repo"
+  # As terraform.tfvars.example sets it; the runs below that add a certificate turn it off.
+  allow_plain_http = true
+}
+
+run "plain_http_needs_an_explicit_opt_in" {
+  command = plan
+
+  variables {
+    allow_plain_http = false
+  }
+
+  expect_failures = [var.allow_plain_http]
 }
 
 run "first_apply_with_defaults" {
@@ -327,7 +339,8 @@ run "certificate_adds_an_https_listener_and_redirects_http" {
   command = apply
 
   variables {
-    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+    certificate_arn  = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+    allow_plain_http = false
   }
 
   assert {

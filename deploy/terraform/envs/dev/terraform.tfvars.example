@@ -14,8 +14,11 @@ github_repository = "Suhas-123-cell/FabGuard-AI"
 egress_mode = "single_nat" # or "vpc_endpoints" (no internet egress, costs more at this size)
 # availability_zones = ["us-east-1a", "us-east-1b"] # omit to look up the first two
 
-# HTTPS: set an ACM certificate ARN (in the same region). Null serves plain HTTP on port 80.
+# HTTPS: set an ACM certificate ARN (in the same region), and remove allow_plain_http.
 # certificate_arn = "arn:aws:acm:us-east-1:111111111111:certificate/00000000-0000-0000-0000-000000000000"
+# Without a certificate the API is served on plain HTTP, port 80, and the bearer tokens cross the
+# network unencrypted (only from allowed_cidrs). Terraform refuses that unless it is accepted here.
+allow_plain_http = true
 
 # alarm_email = "you@example.com"
 

@@ -16,7 +16,9 @@ API credentials. The load balancer therefore routes only `/v1/*`, `/livez`, `/re
 to the API and answers 404 for every other path, and the UI service runs no tasks. `expose_ui = true`
 publishes it, and Terraform then insists on HTTPS (`certificate_arn`) and an OIDC login in front of
 it (`ui_oidc`, an ALB `authenticate-oidc` action). The ALB is plain HTTP unless `certificate_arn` is set, so bearer
-tokens cross the network in clear text from `allowed_cidrs` addresses in the default configuration.
+tokens cross the network in clear text from `allowed_cidrs` addresses. That has to be chosen: without
+a certificate Terraform refuses to plan until `allow_plain_http = true`, which
+`terraform.tfvars.example` sets with a comment.
 
 **Nothing creates an incident by itself.** The deployed stack is an API and a worker. The only
 process in the image that registers an evidence artifact and posts an event is the replay path
@@ -490,9 +492,10 @@ Levers (same assumptions):
   account-wide `RDSOSMetrics` group that Enhanced Monitoring writes to is not one of them; see
   Destroy.) TLS is required to RDS (`rds.force_ssl`), EFS (file
   system policy, plus TLS in the mount) and S3 (bucket policy).
-- **Plain HTTP in dev:** without `certificate_arn` the ALB serves HTTP on 80, so bearer tokens cross
-  the internet unencrypted, restricted to your CIDR. Set `certificate_arn` for HTTPS (TLS 1.3/1.2
-  policy; port 80 then only redirects).
+- **Plain HTTP in dev, only when chosen:** without `certificate_arn` the ALB serves HTTP on 80, so
+  bearer tokens cross the internet unencrypted, restricted to your CIDR. `allow_plain_http`
+  defaults to false, and the plan fails until it is true or a certificate is set; the example
+  tfvars sets it. Set `certificate_arn` for HTTPS (TLS 1.3/1.2 policy; port 80 then only redirects).
 - **The UI is not published and holds fewer credentials.** `expose_ui` defaults to false, and
   publishing it requires HTTPS and an OIDC login (checked in the variable validation and again as a
   precondition on the listener rule). The UI task gets the producer and analyst tokens and the
@@ -549,7 +552,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 | Check | Command | Result |
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
-| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 15 runs pass |
+| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 16 runs pass |
 | Lint | `make tf-scan`, first step: `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
 | Policy scan | `make tf-scan`, second step: Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
 | Misconfiguration scan | `make tf-scan`, third step: `trivy config --severity HIGH,CRITICAL` with the checks built into Trivy 0.77.0 | 0 findings |
@@ -565,7 +568,7 @@ What each of these can and cannot see:
   first real apply.
 - **The mock apply closes part of that gap.** `envs/dev/tests/wiring.tftest.hcl` applies the whole
   root against mock providers, so every computed attribute has a value and those expressions run.
-  It fails on the output bug above. Its 15 runs cover:
+  It fails on the output bug above. Its 16 runs cover:
   - the defaults: the `roles` container pulls the pinned psql image from the mirror by digest, the
     seed task is not root, one plain-HTTP listener, no LLM key secret, the worker on `FARGATE`;
   - `mirror_database_client_image = false` (psql from Docker Hub), and `enable_services = true`
@@ -578,7 +581,8 @@ What each of these can and cannot see:
     pullable by the execution role; a tag instead of a digest for `database_client_image` refused;
   - `private_aws_endpoints = true`: the endpoints next to the NAT gateway, and no `0.0.0.0/0:443`
     left on any task, or only on the worker with an LLM provider; the default NAT mode keeps it on all;
-  - `certificate_arn`: an HTTPS listener on 443 and port 80 only redirecting;
+  - `certificate_arn`: an HTTPS listener on 443 and port 80 only redirecting, without
+    `allow_plain_http`; and no certificate with `allow_plain_http = false` refused;
   - `worker_use_spot` (worker on `FARGATE_SPOT`) with `model_sha256` (`FABGUARD_MODEL_SHA256` on the
     ui and replay tasks and no other);
   - `llm_provider = "groq"`: the key secret exists, only the worker task receives it, the execution
@@ -589,7 +593,9 @@ What each of these can and cannot see:
   AWS. IAM policy documents are data sources, which the mock replaces, so their content is not
   tested here; the test reads the lists that the `iam` module puts into them (`secret_arns`, the
   repositories the execution role may pull from) through module outputs instead.
-- **An offline plan of this revision was rendered.** `terraform plan` on `envs/dev` with mock
+- **An offline plan of an earlier revision was rendered**, before `allow_plain_http` existed (a
+  repeat without a certificate needs `-var allow_plain_http=true`; the variable adds no resource).
+  `terraform plan` on `envs/dev` with mock
   access keys, the `skip_*` provider flags, `availability_zones` set (so nothing asks EC2 for
   them) and a local stand-in for the one call that is left, STS `GetCallerIdentity`, gave 139
   resources to add for the default variables, 145 with `egress_mode=vpc_endpoints` and 148 with
