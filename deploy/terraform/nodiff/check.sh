@@ -168,7 +168,8 @@ case $phase in
     ' "$module" >"$module.new"
     mv "$module.new" "$module"
     grep -q 'health_check_custom_config {}' "$module" || {
-      echo "tf-nodiff: could not build the control copy of modules/ecs" >&2
+      echo "tf-nodiff: modules/ecs has no health_check_custom_config block to build the control from;" \
+        "if that is intended, update the control and the hand-written state in this script" >&2
       exit 1
     }
     for name in current control; do
