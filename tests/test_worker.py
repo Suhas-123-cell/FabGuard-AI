@@ -21,7 +21,7 @@ from fabguard.llm import (
     TransientLLMError,
 )
 from fabguard.retrieval import InMemoryRetriever, Passage
-from fabguard.storage import Database, event_deliveries, utcnow
+from fabguard.storage import Database, LeaseLost, event_deliveries, utcnow
 from fabguard.worker import (
     InvestigationWorker,
     RuntimeGraphRunner,
@@ -439,6 +439,36 @@ def test_lost_ownership_stops_before_publishing_report(runtime_case):
     result = InvestigationWorker(db, RuntimeGraphRunner(db, graph)).run_once()
     assert result.outcome == "lease_lost"
     assert db.get_incident(incident["id"])["reports"] == []
+
+
+def test_lost_ownership_stops_the_report_of_an_already_finished_graph(runtime_case, monkeypatch):
+    """Resuming a terminal checkpoint runs no node, so the check before the save is the only one."""
+    db, incident, passage = runtime_case
+    llm = LocalTemplateLLM()
+    graph = build_langgraph(
+        InvestigationGraph(InMemoryRetriever([passage]), llm, adaptive=False),
+        checkpointer=InMemorySaver(),
+    )
+    runner = RuntimeGraphRunner(db, graph)
+    investigation = db.resumable_investigation(incident["id"], 1)
+    saved: list[int] = []
+
+    def crash(incident_id, *, revision, **report):
+        saved.append(revision)
+        raise ConnectionError("lost before the report was saved")
+
+    monkeypatch.setattr(db, "save_report", crash)
+    with pytest.raises(ConnectionError):
+        runner(db.get_incident(incident["id"]), investigation)
+
+    def not_ours(*, interruptible: bool = True):
+        raise LeaseLost("another worker owns the delivery")
+
+    with pytest.raises(LeaseLost):
+        runner(db.get_incident(incident["id"]), investigation, ensure_owned=not_ours)
+
+    assert saved == [1]  # only the first attempt got as far as the save
+    assert llm.usage.logical_calls == 1
 
 
 def test_shutdown_during_a_provider_call_keeps_that_call(runtime_case):
