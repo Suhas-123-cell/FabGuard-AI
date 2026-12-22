@@ -6,7 +6,7 @@ FabGuard replays recorded bearing signals, detects abnormal conditions, and prod
 
 **Release scope:** one dataset, small feature-based models, a Streamlit demo, and a persistent multi-role investigation graph. The release is local. Its central results are bearing-separated detection performance and a measured comparison between fixed and adaptive investigation.
 
-This replaces the earlier platform roadmap. It is the build specification the project was implemented from, kept as written (it says what was planned, in the future tense) apart from the dated "as built" notes; scheduling notes that concerned only the author were removed on 2026-12-17. The [README](../README.md) reports what was built and measured; this document is not evidence that anything was completed.
+This replaces the earlier platform roadmap. It is the build specification the project was implemented from, kept as written (it says what was planned, in the future tense) apart from the dated "as built" notes; scheduling notes that concerned only the author were removed on 2026-12-17 and, from section 8 (effort hours, contingency and weekly schedule), on 2026-12-22. The [README](../README.md) reports what was built and measured; this document is not evidence that anything was completed.
 
 ## 1. Data audit comes first
 
@@ -190,18 +190,16 @@ The commitment was the local release, with no cloud rollout or deferred feature 
 
 **As built (2026-12-17).** The local release was completed first. An operations layer was then added on top of it: a container image, Docker Compose, CI and release workflows, Prometheus and Grafana, Kubernetes manifests and AWS infrastructure as code (Terraform). [DEVOPS.md](DEVOPS.md) describes it and how far each part was checked. The AWS code has never been applied to an AWS account, so there is still no cloud deployment. Nothing in that layer changes the detector, the investigation graph or any evaluation result.
 
-| Milestone | Effort estimate | Completion evidence |
-|---|---:|---|
-| Data and audio audit | 6–10 h | Manifest, confound table, exclusions, quality plots |
-| DSP and grouped ML evaluation | 16–24 h | Primary LOBO results and separate confound audit |
-| Replay, API, storage, Streamlit | 8–12 h | Durable incident visible end to end |
-| Retrieval and persistent graph | 12–18 h | Cited report, bounded routing, checkpoint resume |
-| Ablation and failure checks | 12–18 h | Paired comparison, crash and approval checks |
-| Packaging and demo | 4–6 h | Reproduction instructions, model card, actual results |
-| **Subtotal** | **58–88 h** | |
-| **With 25% contingency** | **73–110 h** | Rounded upward |
+| Milestone | Completion evidence |
+|---|---|
+| Data and audio audit | Manifest, confound table, exclusions, quality plots |
+| DSP and grouped ML evaluation | Primary LOBO results and separate confound audit |
+| Replay, API, storage, Streamlit | Durable incident visible end to end |
+| Retrieval and persistent graph | Cited report, bounded routing, checkpoint resume |
+| Ablation and failure checks | Paired comparison, crash and approval checks |
+| Packaging and demo | Reproduction instructions, model card, actual results |
 
-At 15–20 hours a week that is approximately **4–8 weeks**. Re-estimate after the first two milestones; freeze scope and use the fixed variant if adaptive retrieval fails its adoption rule. Do not drop the audit, grouped evaluation, ablation, or recovery checks to make the demo look finished.
+Freeze scope and use the fixed variant if adaptive retrieval fails its adoption rule. Do not drop the audit, grouped evaluation, ablation, or recovery checks to make the demo look finished.
 
 Stop criteria: unusable audio means vibration-only; weak results remain visible; no adaptive benefit means the fixed variant is the default. A documented failed hypothesis is a valid result.
 
