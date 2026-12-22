@@ -163,7 +163,8 @@ class EventInput(BaseModel):
 
 class ApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    report_revision: int = Field(ge=1)
+    # The column is a PostgreSQL integer: a larger number is an invalid request, not a 500.
+    report_revision: int = Field(ge=1, le=2_147_483_647)
     action: Literal["create_internal_ticket"]
     reviewer_id: Text | None = Field(default=None, min_length=1, max_length=100)
 

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -331,3 +332,22 @@ def test_live_api_over_real_http_rejects_a_non_finite_score_with_a_422_and_a_hug
     huge = httpx.post(f"{url}/v1/events", content=b" " * (3 * 1024 * 1024), headers=headers)
     assert huge.status_code == 413
     assert httpx.post(f"{url}/v1/events", content=b"{bad").status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("revision", "status"), [(2_147_483_647, 404), (2_147_483_648, 422), (10**30, 422)]
+)
+def test_a_report_revision_beyond_postgres_integers_is_refused_not_a_server_error(
+    live_api, revision, status
+):
+    url, settings, _ = live_api
+    response = httpx.post(
+        f"{url}/v1/incidents/{uuid4()}/approve",
+        headers={
+            "Authorization": f"Bearer {settings.reviewer_token}",
+            "Idempotency-Key": "approve:huge-revision",
+        },
+        json={"report_revision": revision, "action": "create_internal_ticket"},
+        timeout=10,
+    )
+    assert response.status_code == status, response.text

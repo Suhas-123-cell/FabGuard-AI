@@ -116,7 +116,7 @@ moving.
 | A NUL character in a version, the evaluation scope or `reviewer_id` | 422 (PostgreSQL text cannot hold it) |
 | `offset` above 1,000,000, or `limit` outside 1 to 100 | 422 |
 | Malformed incident id | 404 on every incident route |
-| Approving a report revision that does not exist | 404 |
+| Approving a report revision that does not exist | 404; 422 if the number is below 1 or above 2147483647 |
 | Approving an older revision that has no ticket | 409 with code `stale_revision`. Older means below the newest revision requested, whatever that revision's state: while a re-investigation is pending, and after it has failed, the earlier report cannot be approved. Request a new revision and approve its report |
 | Approving a revision that already has a ticket | 200 with that ticket and `created: false`, for any reviewer and any key, before and after a newer revision exists. No second ticket is made |
 | A write without `Idempotency-Key` | 400 |
