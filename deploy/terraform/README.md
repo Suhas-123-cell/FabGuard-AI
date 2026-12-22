@@ -631,15 +631,15 @@ What each of these can and cannot see:
   hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64 (aws 6.75.0, random 3.9.1).
 - **Application assumptions** checked locally against PostgreSQL 16 + pgvector in Docker: the
   passwordless URL plus `PGPASSWORD` (above); all six migrations apply (the Compose smoke test runs them against pgvector and checks that every file is recorded in `schema_migrations`), including
-  `CREATE EXTENSION vector` and the HNSW index; a container started with `--read-only` and `/tmp`
-  as a tmpfs can have a volume mounted at `/app/data` although the image has no such directory; the
+  `CREATE EXTENSION vector` and the HNSW index; the image has an empty, root-owned `/app/data` for
+  the recordings to be mounted on under a read-only root filesystem; the
   AWS CLI v2.44.1 image runs with a read-only root filesystem and `HOME=/tmp`, which is how the
   seed task is configured.
 
 ## What is not verified
 
-- Nothing was applied. Specifically unobserved: that Fargate creates the `/app/data` mount point
-  under a read-only root filesystem (it works in plain Docker); EFS access-point plus IAM
+- Nothing was applied. Specifically unobserved: the EFS mounts at `/app/runs` and `/app/data`
+  under a read-only root filesystem; EFS access-point plus IAM
   authorisation with a deny-only file system policy; the `arn:...:password::` JSON-key secret
   injection; Cloud Map registration of awsvpc tasks; the autoscaling and circuit-breaker behaviour;
   the first run of every alarm.
