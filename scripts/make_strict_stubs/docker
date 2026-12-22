@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stub for scripts/check_make_strict.sh. The bind-mount check succeeds; every other docker call
+# fails, as it does for an image that cannot be pulled.
+case "$*" in *"--entrypoint test"*) exit 0 ;; esac
+echo "stub docker: failed" >&2
+exit 125

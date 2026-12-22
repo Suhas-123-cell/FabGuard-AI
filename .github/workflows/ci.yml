@@ -63,6 +63,8 @@ jobs:
           docker compose -f compose.yaml -f compose.db-port.yaml config --quiet
       - name: pinned images and tool versions repeated across files agree
         run: make lint-pins
+      - name: Makefile recipes stop on a failure and run with CI unset
+        run: make check-strict
 
   secrets:
     name: Secret scan (gitleaks)

@@ -63,7 +63,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 # tool then reports that a file does not exist. docker-mount-check turns that into one clear error.
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
-.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov docker-mount-check \
+.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins check-strict sync-pins secrets format test test-cov docker-mount-check \
 	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate tf-nodiff tf-scan obs-validate
 
 help: ## List the targets
@@ -72,7 +72,7 @@ help: ## List the targets
 setup: ## Install the locked dev environment (Python 3.12) with uv
 	uv sync --frozen --extra dev --python 3.12
 
-lint: lint-py lint-shell lint-workflows lint-docker lint-pins ## Everything the CI lint job runs
+lint: lint-py lint-shell lint-workflows lint-docker lint-pins check-strict ## Everything the CI lint job runs
 
 lint-py: ## ruff check, ruff format --check, and mypy on the runtime modules
 	uv run ruff check $(PY_PATHS)
@@ -80,7 +80,7 @@ lint-py: ## ruff check, ruff format --check, and mypy on the runtime modules
 	uv run mypy
 
 docker-mount-check: # not listed by `make help`: a prerequisite of the targets that bind-mount the checkout
-	@[ -n "$$CI" ] || docker run --rm -v "$(CURDIR):/mnt:ro" --entrypoint test $(PGVECTOR_IMAGE) -f /mnt/Makefile || { \
+	@[ -n "$${CI:-}" ] || docker run --rm -v "$(CURDIR):/mnt:ro" --entrypoint test $(PGVECTOR_IMAGE) -f /mnt/Makefile || { \
 		echo "error: Docker cannot see $(CURDIR). The Docker VM does not share this path with the host"; \
 		echo "       (Colima and Lima share only \$$HOME by default). Move the checkout under a shared"; \
 		echo "       path or add the path to the VM's mounts, then run make again."; exit 1; }
@@ -96,6 +96,9 @@ lint-docker: docker-mount-check ## hadolint on the Dockerfile
 
 lint-pins: ## the pgvector, Prometheus, Python and Terraform pins repeated across files must agree
 	python3 scripts/check_pins.py
+
+check-strict: ## recipes stop on a failure and run with CI unset, under this make (scripts/check_make_strict.sh)
+	MAKE="$(MAKE)" scripts/check_make_strict.sh
 
 sync-pins: ## rewrite every copy of an image pin to the one in compose.yaml or the Dockerfile (after a Dependabot bump)
 	python3 scripts/check_pins.py --fix
