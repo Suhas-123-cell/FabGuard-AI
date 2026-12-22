@@ -116,10 +116,11 @@ flowchart LR
   ghcr -.->|"image reference"| k8s["Kubernetes overlays<br/>(local run on kind;<br/>production is a sketch)"]
 ```
 
-The release steps are under [Release](#release). `deploy-aws.yml` builds its own `linux/amd64` image, scans it with Trivy and runs it, and only then
-pushes it to ECR, writes an SBOM of it and a GitHub provenance attestation for the pushed digest; it
-does not pull the GHCR image, so the release's attestation does not describe what runs on ECS.
-`release.yml` has run for a pre-release; `deploy-aws.yml` has never run (see [Not here](#not-here)).
+The release steps are under [Release](#release). `deploy-aws.yml` builds its own `linux/amd64`
+image, scans it with Trivy and runs it, and only then pushes it to ECR, writes an SBOM of it and a
+GitHub provenance attestation for the pushed digest; it does not pull the GHCR image, so the
+release's attestation does not describe what runs on ECS. `release.yml` has run for a pre-release;
+`deploy-aws.yml` has never run (see [Not here](#not-here)).
 
 ## Verification at a glance
 
@@ -677,10 +678,10 @@ scraped after each restart. A process that dies within seconds of starting never
 also fires when the target goes down and comes back three times. Both counts are a floor, not the
 number of restarts.
 
-Alertmanager's only receiver is the local `alert-sink` webhook, so nothing leaves the machine and **no person is notified**: an e-mail, Slack or PagerDuty
-target needs credentials this repository cannot ship. Alerts are visible in Prometheus, Alertmanager
-and Grafana. Logs are JSON on stdout with no aggregation. Grafana was checked through its HTTP API,
-not a browser.
+Alertmanager's only receiver is the local `alert-sink` webhook, so nothing leaves the machine and
+**no person is notified**: an e-mail, Slack or PagerDuty target needs credentials this repository
+cannot ship. Alerts are visible in Prometheus, Alertmanager and Grafana. Logs are JSON on stdout
+with no aggregation. Grafana was checked through its HTTP API, not a browser.
 
 ## Kubernetes
 
