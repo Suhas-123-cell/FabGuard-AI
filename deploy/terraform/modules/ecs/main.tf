@@ -76,6 +76,19 @@ locals {
     : keys(aws_security_group.task)
   )
 
+  # /tmp is a tmpfs, not a volume: a volume Fargate creates there is root-owned 0755, which uid
+  # 10001 cannot write, and only an image that declares VOLUME could change that (the seed and roles
+  # containers run other people's images). ECS documents tmpfs for Fargate since January 2026; its
+  # "task definition differences for Fargate" page still lists it as unsupported. If AWS rejects it,
+  # registering the task definition fails on apply. Its pages count against the task memory.
+  tmpfs_mib = { ui = 128, replay = 128 } # 64 for every other task
+  tmpfs = { for task, spec in local.task_specs : task => [{
+    containerPath = "/tmp"
+    size          = lookup(local.tmpfs_mib, task, 64)
+    # compose.yaml's tmpfs with the options Docker adds to it by default.
+    mountOptions = ["mode=1777", "noexec", "nosuid", "nodev"]
+  }] }
+
   # One table drives all six task definitions so every container gets the same hardening.
   task_specs = {
     api = {
@@ -441,12 +454,6 @@ resource "aws_ecs_task_definition" "this" {
     operating_system_family = "LINUX"
   }
 
-  # Scratch space for the read-only root filesystem (HOME, MPLCONFIGDIR and the Streamlit state
-  # all point at /tmp in the image).
-  volume {
-    name = "tmp"
-  }
-
   dynamic "volume" {
     for_each = each.value.mounts
     content {
@@ -484,13 +491,14 @@ resource "aws_ecs_task_definition" "this" {
             retries     = 3
             startPeriod = 30
           }
-          mountPoints = concat(
-            [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }],
-            [for vol, m in each.value.mounts : { sourceVolume = vol, containerPath = m.path, readOnly = m.read_only }],
-          )
+          # Left out, not empty, for a task without EFS mounts.
+          mountPoints = length(each.value.mounts) == 0 ? null : [for vol, m in each.value.mounts : { sourceVolume = vol, containerPath = m.path, readOnly = m.read_only }]
+          # Scratch space for the read-only root filesystem (HOME, MPLCONFIGDIR and the Streamlit
+          # state all point at /tmp in the image).
           linuxParameters = {
             initProcessEnabled = true
             capabilities       = { drop = ["ALL"] }
+            tmpfs              = local.tmpfs[each.key]
           }
           logConfiguration = {
             logDriver = "awslogs"
@@ -508,10 +516,10 @@ resource "aws_ecs_task_definition" "this" {
     [
       for c in try(each.value.extra_containers, []) : merge(c, {
         readonlyRootFilesystem = true
-        mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
         linuxParameters = {
           initProcessEnabled = true
           capabilities       = { drop = ["ALL"] }
+          tmpfs              = local.tmpfs[each.key]
         }
         logConfiguration = {
           logDriver = "awslogs"

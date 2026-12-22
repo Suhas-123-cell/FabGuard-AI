@@ -152,8 +152,8 @@ Services use the deployment circuit breaker with automatic rollback. The worker 
 delivery (`FOR UPDATE SKIP LOCKED` plus a lease), and a bad image never takes the only worker offline.
 
 **Task hardening.** Every container runs as `10001:10001`, with a read-only root filesystem
-(`/tmp` is an ephemeral volume; the image already points `HOME`, `MPLCONFIGDIR` and Streamlit state
-there), all Linux capabilities dropped and `initProcessEnabled`. No task has an internet-facing IP.
+(`/tmp` is a tmpfs of mode 1777, 64 MiB or 128 MiB for the UI and replay tasks, counted against the
+task memory; the image already points `HOME`, `MPLCONFIGDIR` and Streamlit state there), all Linux capabilities dropped and `initProcessEnabled`. No task has an internet-facing IP.
 No secret appears in a task definition's `environment`; they are all `secrets` entries. ECS Exec is
 off.
 
@@ -672,9 +672,14 @@ What each of these can and cannot see:
 - The psql mirror: `fabguard-mirror` being created, the workflow's copy step, and ECS pulling the
   image from it by digest. The GitHub provenance attestation and the SBOM artifact of the deploy
   build are likewise unrun.
-- The `/tmp` ephemeral volume that every task mounts under its read-only root filesystem must be
-  writable by uid 10001; the image's own `/tmp` is mode 1777, but whether Fargate keeps that mode
-  on a task volume was not observed. The `/app/data` mount point now exists in the image.
+- The `/tmp` tmpfs of every container. It replaced a task volume, which AWS documents as root-owned
+  `0755` when the image declares no `VOLUME`, so uid 10001 could not write it. That Fargate accepts
+  the `tmpfs` entry and its `mode=1777` option was not observed. AWS announced tmpfs on Fargate in
+  January 2026 and lists it in the task definition parameters for Fargate, while the "task
+  definition differences for Fargate" page still calls it unsupported; a rejection would fail the
+  apply at task definition registration. Docker with `--read-only` and user 10001 was used to check
+  the mount itself: with a root-owned `0755` `/tmp`, `tempfile` and `touch` fail, and with this
+  tmpfs they work.
 - Performance Insights is off by default because support for the default `db.t4g.micro` was not
   confirmed; it is a variable.
 - **pgvector on RDS.** The migrations need `CREATE EXTENSION vector` and an HNSW index (pgvector

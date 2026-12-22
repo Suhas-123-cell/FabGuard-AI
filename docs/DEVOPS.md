@@ -835,7 +835,7 @@ content (policy documents are data sources, which the mock replaces).
 An offline `terraform plan` of `envs/dev` was also rendered by hand, with mock credentials and a
 local stand-in for the single STS call; no request went to AWS. The resource counts are in
 [Last verified](#last-verified) and the details in [deploy/terraform/README.md](../deploy/terraform/README.md). **Unrun**, and unobserved, because there is no AWS account behind this:
-Fargate creating `/app/data` under a read-only root, EFS access points with IAM authorisation, the
+Fargate creating `/app/data` under a read-only root, the `/tmp` tmpfs of each container, EFS access points with IAM authorisation, the
 secret injection syntax, Cloud Map registration, autoscaling and circuit-breaker behaviour, every
 alarm, the IAM sufficiency of the deploy role, `deploy-aws.yml` and the pgvector version RDS ships
 for PostgreSQL 16 (the HNSW index needs 0.5.0 or newer; the migration task is the first real test).

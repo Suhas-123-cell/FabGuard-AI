@@ -138,6 +138,17 @@ run "first_apply_with_defaults" {
     error_message = "The worker must run on FARGATE unless worker_use_spot is set."
   }
 
+  # A volume Fargate creates on /tmp is root-owned 0755, which uid 10001 cannot write: every
+  # container, the third-party ones included, gets a tmpfs that any uid can write.
+  assert {
+    condition = alltrue([
+      for c in flatten([for definitions in values(module.ecs.task_container_definitions) : jsondecode(definitions)]) :
+      try(jsonencode([for t in c.linuxParameters.tmpfs : [t.containerPath, contains(t.mountOptions, "mode=1777"), t.size > 0]]) == jsonencode([["/tmp", true, true]]), false)
+      && !contains([for m in try(c.mountPoints, []) : m.containerPath], "/tmp")
+    ])
+    error_message = "Every container needs a mode=1777 tmpfs on /tmp and no volume mounted over it."
+  }
+
   # Without github_oidc_subject_repository the subject uses the names.
   assert {
     condition     = jsonencode(module.iam.github_trust_conditions["token.actions.githubusercontent.com:sub"]) == jsonencode(["repo:example-owner/example-repo:environment:dev"])
