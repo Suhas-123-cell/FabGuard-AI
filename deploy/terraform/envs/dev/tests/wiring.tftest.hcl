@@ -137,6 +137,31 @@ run "first_apply_with_defaults" {
     condition     = module.ecs.worker_capacity_providers == ["FARGATE"]
     error_message = "The worker must run on FARGATE unless worker_use_spot is set."
   }
+
+  # AWS does not support aws:SourceAccount, aws:SourceArn or aws:SourceOrgID in a key policy for
+  # EventBridge publishing to an encrypted topic: with one, the task-stopped notice is never sent.
+  assert {
+    condition = jsonencode(module.kms.key_policy_statements["EventBridgePublishToEncryptedTopic"]) == jsonencode({
+      actions    = ["kms:Decrypt", "kms:GenerateDataKey*"]
+      conditions = []
+      principals = ["events.amazonaws.com"]
+    })
+    error_message = "EventBridge needs Decrypt and GenerateDataKey* on the key, with no condition."
+  }
+
+  assert {
+    condition     = contains(module.kms.key_policy_statements["CloudWatchAlarmsPublishToEncryptedTopic"].conditions, "aws:SourceAccount")
+    error_message = "CloudWatch's use of the key stays limited to this account."
+  }
+
+  assert {
+    condition = jsonencode(module.observability.topic_policy_statements["EventBridgeTaskStopped"]) == jsonencode({
+      actions    = ["sns:Publish"]
+      conditions = []
+      principals = ["events.amazonaws.com"]
+    })
+    error_message = "EventBridge must be allowed to publish to the alarm topic, with no condition."
+  }
 }
 
 run "docker_hub_fallback" {

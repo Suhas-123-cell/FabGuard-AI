@@ -39,7 +39,10 @@ data "aws_iam_policy_document" "key" {
     }
   }
 
-  # EventBridge publishes the "ECS task stopped" notifications to the same encrypted topic.
+  # EventBridge publishes the "ECS task stopped" notifications to the same encrypted topic. No
+  # condition, on purpose: the SNS developer guide ("Managing Amazon SNS encryption keys and costs",
+  # docs.aws.amazon.com/sns/latest/dg/sns-key-management.html) says aws:SourceAccount, aws:SourceArn
+  # and aws:SourceOrgID in a KMS key policy are not supported for EventBridge-to-encrypted topics.
   statement {
     sid       = "EventBridgePublishToEncryptedTopic"
     actions   = ["kms:Decrypt", "kms:GenerateDataKey*"]
@@ -47,11 +50,6 @@ data "aws_iam_policy_document" "key" {
     principals {
       type        = "Service"
       identifiers = ["events.amazonaws.com"]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "aws:SourceAccount"
-      values   = [var.account_id]
     }
   }
 

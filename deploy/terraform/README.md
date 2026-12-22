@@ -634,7 +634,14 @@ What each of these can and cannot see:
 - The EventBridge pattern for abnormally stopped tasks (`$or` on stop code, container exit code and
   stop reason) and the SNS and KMS policies that let EventBridge publish to the encrypted topic.
   They validate and pass Checkov; whether the pattern matches the event ECS really emits for each
-  failure mode is untested.
+  failure mode is untested. Neither policy statement for `events.amazonaws.com` has a condition:
+  AWS documents `aws:SourceAccount`, `aws:SourceArn` and `aws:SourceOrgID` as unsupported in the key
+  policy for EventBridge-to-encrypted topics, and the older EventBridge user guide said the same of
+  conditions in the topic policy (the current page shows none and does not say). Whether a topic
+  policy condition would work today was not observed. The trade-off is that a rule in another
+  account that knows the topic ARN is not refused and could send false notices to it; to limit the
+  publisher again, give the EventBridge target an IAM role instead, which is not built. That a
+  notice is delivered at all was not observed.
 - `authenticate-oidc` in front of Streamlit (which holds a websocket open) is untested, as is the
   `expose_ui` path as a whole; it is off by default for that reason. The load balancer itself
   calls the identity provider's token and user info endpoints, so with `expose_ui` its security

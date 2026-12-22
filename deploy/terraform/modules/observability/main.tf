@@ -60,6 +60,12 @@ data "aws_iam_policy_document" "alarms_topic" {
     }
   }
 
+  # No condition. AWS's EventBridge user guide said that Condition blocks cannot be used in an SNS
+  # topic policy for EventBridge; the current page ("Using resource-based policies for Amazon
+  # EventBridge") shows the SNS statement without one, unlike its Lambda and SQS examples, but no
+  # longer says why. A condition that AWS does not satisfy would drop the only notice of a crashed
+  # worker without an error anywhere here. The cost: a rule in another account that knows the topic
+  # ARN is not refused by this policy or the key policy, and could send notices to the topic.
   statement {
     sid       = "EventBridgeTaskStopped"
     actions   = ["sns:Publish"]
@@ -67,11 +73,6 @@ data "aws_iam_policy_document" "alarms_topic" {
     principals {
       type        = "Service"
       identifiers = ["events.amazonaws.com"]
-    }
-    condition {
-      test     = "ArnEquals"
-      variable = "aws:SourceArn"
-      values   = [aws_cloudwatch_event_rule.task_stopped.arn]
     }
   }
 }
