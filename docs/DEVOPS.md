@@ -503,7 +503,7 @@ pull-request run. Jobs:
 
 | Job | What it runs | Local equivalent |
 |---|---|---|
-| `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), mypy on the 15 runtime modules listed in `pyproject.toml`, shellcheck, actionlint, hadolint, `docker compose config --quiet`, the repeated-pins check | `make lint`, `make lint-pins`, plus `docker compose --env-file /dev/null config -q` for the compose step |
+| `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), mypy on the 15 runtime modules listed in `pyproject.toml`, shellcheck, actionlint, hadolint, `docker compose config --quiet` on the default stack and each opt-in override, the repeated-pins check, the Makefile strict-mode check | `make lint` |
 | `secrets` | gitleaks over the full history with `.github/gitleaks.toml` | `make secrets` |
 | `test` | pytest with branch coverage against a pgvector service container, fail under 73%. One module applies `runtime_role.sql` with `psql` and runs the API, the worker and the UI's writes as the three least-privilege roles; it fails, and does not skip, when the runner has no `psql` 15 or later | `make test-pg` |
 | `test-python-313` | the same tests on Python 3.13, the other version `pyproject.toml` allows (the image ships 3.12), against the same pgvector service; no coverage floor, and not a required check | `UV_PROJECT_ENVIRONMENT=<dir> uv run --python 3.13 pytest -q` |

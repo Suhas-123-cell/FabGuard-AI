@@ -53,14 +53,8 @@ jobs:
         run: make lint-workflows
       - name: hadolint
         run: make lint-docker
-      - name: docker compose config
-        run: |
-          docker compose config --quiet
-          # The opt-in override that hands the UI the reviewer token must stay valid on its own
-          # terms too; it is never part of the default stack.
-          docker compose -f compose.yaml -f compose.ui-approve.yaml config --quiet
-          # The same for the override that publishes PostgreSQL on 127.0.0.1.
-          docker compose -f compose.yaml -f compose.db-port.yaml config --quiet
+      - name: docker compose config (make lint-compose)
+        run: make lint-compose
       - name: pinned images and tool versions repeated across files agree
         run: make lint-pins
       - name: Makefile recipes stop on a failure and run with CI unset

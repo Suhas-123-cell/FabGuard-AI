@@ -65,7 +65,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 # tool then reports that a file does not exist. docker-mount-check turns that into one clear error.
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
-.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins check-strict sync-pins secrets format test test-cov docker-mount-check \
+.PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-compose lint-pins check-strict sync-pins secrets format test test-cov docker-mount-check \
 	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate tf-nodiff tf-scan obs-validate
 
 help: ## List the targets
@@ -74,7 +74,7 @@ help: ## List the targets
 setup: ## Install the locked dev environment (Python 3.12) with uv
 	uv sync --frozen --extra dev --python 3.12
 
-lint: lint-py lint-shell lint-workflows lint-docker lint-pins check-strict ## Everything the CI lint job runs
+lint: lint-py lint-shell lint-workflows lint-docker lint-compose lint-pins check-strict ## Everything the CI lint job runs
 
 lint-py: ## ruff check, ruff format --check, and mypy on the runtime modules
 	uv run ruff check $(PY_PATHS)
@@ -95,6 +95,14 @@ lint-workflows: docker-mount-check ## actionlint on .github/workflows
 
 lint-docker: docker-mount-check ## hadolint on the Dockerfile
 	$(DOCKER_RUN) $(HADOLINT_IMAGE) hadolint Dockerfile
+
+# --env-file /dev/null: validate the files as CI sees them, not with the values in a local .env.
+COMPOSE_CONFIG := docker compose --env-file /dev/null -f compose.yaml
+
+lint-compose: ## docker compose config on the default stack and on each opt-in override
+	$(COMPOSE_CONFIG) config --quiet
+	$(COMPOSE_CONFIG) -f compose.ui-approve.yaml config --quiet
+	$(COMPOSE_CONFIG) -f compose.db-port.yaml config --quiet
 
 lint-pins: ## the pgvector, Prometheus, Python and Terraform pins repeated across files must agree
 	python3 scripts/check_pins.py
