@@ -564,7 +564,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 
 | Check | Command | Result |
 |---|---|---|
-| Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
+| Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | both roots valid; `envs/dev` warns that `failure_threshold` is deprecated (see `modules/ecs`) |
 | Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 17 runs pass |
 | No-diff plan | `make tf-nodiff` (also a job of `terraform.yml`): the locked aws provider plans the Cloud Map namespace and service against a hand-written applied state, with `-refresh=false` and no network | no changes; the control with an empty `health_check_custom_config {}` forces replacement |
 | Lint | `make tf-scan`, first step: `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
