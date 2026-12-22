@@ -308,9 +308,10 @@ runs behind each claim. In short:
   [Last verified](docs/DEVOPS.md#last-verified).
 - `release.yml` was rehearsed and then run for the pre-release
   [`v0.1.0-rc.1`](https://github.com/Suhas-123-cell/FabGuard-AI/releases/tag/v0.1.0-rc.1): both
-  images for amd64 and arm64 on GHCR, each scanned, run and smoke-tested before it was tagged,
-  with an SBOM and a build-provenance attestation that `gh attestation verify` accepts. No final
-  version has been cut. `deploy-aws.yml` has never run.
+  images for amd64 and arm64 on GHCR. Before tagging, each was scanned and run on both
+  architectures (on arm64 an import check only) and smoke-tested on amd64 only. Each has an SBOM
+  and a build-provenance attestation that `gh attestation verify` accepts. No final version has
+  been cut. `deploy-aws.yml` has never run.
 - Kubernetes: the local overlay runs on kind in CI on every push that touches the manifests, the
   source, the image or the alert rules, including a database outage the worker must ride out and a
   stuck rollout that must not raise a false alert; the production overlay only renders and

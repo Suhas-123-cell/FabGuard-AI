@@ -121,7 +121,7 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 | Container image | **run** | Two Dockerfile targets, `slim` (API, worker, init) and `runtime` (everything, for the UI and the monitor). Both built, hadolint clean, and ran in their roles in Compose and on kind. Built for arm64 on the laptop and for amd64 on GitHub. Trivy found no *fixable* CRITICAL/HIGH in either; it does report CRITICAL and HIGH findings that have no fix yet, the same on both. The four upstream images the stack also runs (pgvector, Prometheus, Alertmanager, Grafana) are scanned but not gated, and all four carry fixable findings (see [Container image](#container-image)). |
 | Docker Compose | **run** | `make smoke` passed against the live stack, including Prometheus, Alertmanager (delivery of a synthetic alert to the local webhook receiver) and Grafana, on the laptop and in CI. Both ran it with `SMOKE_CHAOS=1`, which stops PostgreSQL and follows the outage through readiness, the alert, its notification and recovery. |
 | CI (`ci.yml`) | **run** on GitHub | Every job green on a pushed `main` commit: both image targets built for amd64, the tests with PostgreSQL, the Trivy gate on both images and the Compose smoke test with its database outage. Each job's command was also run locally. |
-| Release (`release.yml`) | **run** on GitHub | Rehearsed on `main` and then run for the tag `v0.1.0-rc.1`: both images built for amd64 and arm64, pushed by digest, scanned, executed on both architectures, smoke-tested, tagged and attested, and a GitHub pre-release created. The images were then pulled anonymously on the laptop and both attestations verified. No final (non-pre-release) version has been cut. |
+| Release (`release.yml`) | **run** on GitHub | Rehearsed on `main` and then run for the tag `v0.1.0-rc.1`: both images built for amd64 and arm64, pushed by digest, scanned, executed on both architectures (an import check), smoke-tested on amd64, tagged and attested, and a GitHub pre-release created. The images were then pulled anonymously on the laptop and both attestations verified. No final (non-pre-release) version has been cut. |
 | Observability | stack **run**; two alerts fired on a real fault | Live Prometheus, Alertmanager and Grafana. Every alert rule has unit tests. Two have fired on a real fault: `FabGuardDatabaseUnreachableFromApi` in every smoke run (laptop and CI), and `FabGuardWorkerDown` when the worker was stopped by hand on the laptop. The smoke run also checks that the database alert is the first notification and that a worker-down alert is inhibited while it fires. `Watchdog` always fires; every other rule is covered by unit tests only. |
 | Kubernetes, local overlay | **run** | Deployed to kind by `k8s.yml` on a GitHub runner: install with migrations first, probes, the per-workload database roles, the two-image upgrade, an API restart that dropped no request, a one-minute PostgreSQL outage the worker rode out without a restart, and a stuck rollout that raised no Down alert in the example Prometheus. The API, the worker and the migration Job run the `slim` image and the UI runs `runtime`. |
 | Kubernetes, production overlay | **validated** | Renders, passes kubeconform and a Trivy policy scan. Never applied. |
@@ -574,7 +574,8 @@ rehearsal (below). Three jobs, in order:
      and max-mode provenance;
    - a pushed digest names a multi-arch index, so it looks up each platform's own manifest digest
      and pulls, Trivy-scans (fixable CRITICAL/HIGH) and runs that single-platform image, for both
-     targets on both architectures;
+     targets on both architectures; that run is an import of the shared entry points, and arm64
+     gets no smoke test;
    - on the amd64 pair `scripts/check_images.sh` checks the contents, both must carry the version
      and the commit in their labels, and the pair passes the Compose smoke test (without the
      observability profile), `slim` as init, API and worker and `runtime` as the UI;
@@ -601,8 +602,8 @@ gh attestation verify --repo Suhas-123-cell/FabGuard-AI \
 
 **Status: run**, as a pre-release. The rehearsal and then the tag `v0.1.0-rc.1` both ran green
 on GitHub ([Last verified](#last-verified)): the arm64 build under QEMU, the SBOM and provenance,
-the per-platform manifest lookup, the scans, the runs on both architectures, the smoke test of
-the pushed digests, the tags, both attestations and `gh release create`. From the laptop the
+the per-platform manifest lookup, the scans, the runs on both architectures, the amd64 smoke
+test of the pushed digests, the tags, both attestations and `gh release create`. From the laptop the
 images pull without credentials, pass `scripts/check_images.sh`, carry the version and commit
 labels, and `gh attestation verify` accepts both digests. Not done: a final version (`v0.1.0`
 has not been tagged, so `0.1` and `latest` do not exist), a second release (so nothing shows how
@@ -1070,8 +1071,8 @@ test, on every CI run; Last verified).
   multi-node behaviour and multiple worker replicas were not tested.
 - No amd64 build or run was made on this machine (aarch64 only). The amd64 images were built,
   scanned and smoke-tested only by GitHub Actions. The release's arm64 images were built under
-  QEMU, where they got an import check only; their smoke test was run by hand on this laptop,
-  once, and is not part of the workflow.
+  QEMU, where they got an import check only. The workflow does not smoke-test them: that was run
+  by hand on this laptop, once, on the published `0.1.0-rc.1`, after it was tagged.
 - The CRITICAL and HIGH Debian findings without a fix in the two FabGuard images are accepted,
   not suppressed. The two CRITICAL ones were read for reachability and the HIGH ones were not.
   The four upstream images (pgvector, Prometheus, Alertmanager, Grafana) carry fixable CRITICAL

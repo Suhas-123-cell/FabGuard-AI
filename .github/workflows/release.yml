@@ -4,8 +4,9 @@ name: Release
 # Two images are built for linux/amd64 and linux/arm64 and pushed to GHCR by digest only: the full
 # image (every process) and the slim one (API, worker and init; the Dockerfile's `slim` target),
 # which is published under the same tags with a -slim suffix. Those exact digests are then
-# Trivy-scanned and executed on both architectures, and smoke-tested together on amd64 in the roles
-# compose.yaml gives them, and only after all of that do they receive their semver and sha tags and
+# Trivy-scanned and executed on both architectures (an import of the shared entry points), and
+# smoke-tested together on amd64 in the roles compose.yaml gives them (arm64 gets no smoke test),
+# and only after all of that do they receive their semver and sha tags and
 # a GitHub build-provenance attestation each (the BuildKit SBOM and max-mode provenance are part of
 # the push); then a GitHub release is created with generated notes. CI scans and smoke-tests a separate build of the same
 # commit, so the release does not rely on it. The tag must be on main, and CI
@@ -14,7 +15,7 @@ name: Release
 #
 # Rehearsal: "Run workflow" on main (workflow_dispatch) runs the same jobs on the same commit rules
 # without releasing anything. Both images are built for both platforms and pushed by digest, and
-# those digests are resolved, checked, scanned, executed and smoke-tested exactly as for a tag.
+# those digests are resolved, checked, scanned, executed and smoke-tested (amd64) exactly as for a tag.
 # The steps that make a release are skipped: no tag is applied, nothing is attested and no GitHub
 # release is created. What it leaves behind is untagged digests in the GHCR package. Run it before
 # the first tag, and after a change to this file, so a defect shows up before a version exists.
