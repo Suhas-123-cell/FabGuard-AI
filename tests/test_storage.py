@@ -581,6 +581,19 @@ def test_infrastructure_release_by_a_worker_that_lost_the_lease_is_refused(db: D
         db.release_event_for_infrastructure(event.id, "worker-b", "outage", max_releases=2)
 
 
+def test_a_release_by_a_worker_that_lost_the_lease_is_refused(db: Database):
+    """It would hand another worker's delivery back to the queue and refund its attempt."""
+    from fabguard.storage import LeaseLost
+
+    ingest(db, artifact(db))
+    event = db.claim_event("worker-a")
+    assert event is not None
+    with pytest.raises(LeaseLost):
+        db.release_event(event.id, "worker-b", "incident is locked")
+    assert db.claim_event("worker-c") is None  # still worker-a's
+    db.release_event(event.id, "worker-a", "incident is locked")
+
+
 def test_save_report_replay_is_idempotent_and_a_changed_revision_is_refused(db: Database):
     incident, _ = ingest(db, artifact(db))
     content = {"observations": ["a"]}
