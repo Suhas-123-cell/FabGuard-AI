@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import queue
 import signal
 import sys
@@ -395,6 +396,8 @@ def main() -> None:
     parser.add_argument("--output-dir", default=settings.artifact_root)
     parser.add_argument("--submit", action="store_true", help="submit alarms using env settings")
     args = parser.parse_args()
+    if not math.isfinite(args.baseline_seconds):
+        parser.error("--baseline-seconds must be a finite number")
     submit = None
     if args.submit:
         if args.modality != "vibration":
