@@ -233,7 +233,8 @@ digest: SLSA provenance v1, signed for `release.yml` at `refs/tags/v0.1.0-rc.1`,
 - `terraform test` applies `envs/dev` against mock providers, and the offline plan (below) talks
   to a stand-in. Neither is AWS; see [AWS (Terraform)](#aws-terraform).
 - `make secrets` reads the git history of every ref, not the working tree.
-- The four ignored advisories are for orjson, each with its reason in the `audit` target.
+- The ignored advisories, four for orjson and one for pillow, each have their reason in the `audit`
+  target.
 
 **Observed on `f1c8038` and not repeated on `263ad52`.** Since then the Terraform gained module
 outputs, mock-apply tests, a digest check on one variable, the `allow_plain_http` opt-in and a
@@ -383,7 +384,10 @@ ignores four orjson advisories, PYSEC-2026-4403 to 4406, that have no fixed rele
 required by langsmith and is imported at runtime (langchain-core loads langsmith), but no FabGuard
 code calls it, LangSmith tracing is off (no `LANGSMITH_*` or `LANGCHAIN_*` variable is set anywhere
 in the repository), and langgraph and langgraph-sdk use `meteorjson`. This is a reachability
-argument from reading the sources, not a proof. `/app/x` and
+argument from reading the sources, not a proof. It also ignores CVE-2026-137940 in pillow 13.0.0,
+published on 2026-12-22 with no fixed release: a crash in `ImageMath` integer divide and modulo.
+pillow is there only for Streamlit, matplotlib and fastembed, and nothing installed outside Pillow
+calls `ImageMath`. `/app/x` and
 `/opt/venv/x` writes fail with permission denied inside the image; `/app/runs/x` succeeds.
 
 Not done: the amd64 images were built and run only by GitHub Actions, never on this machine
@@ -881,7 +885,7 @@ access logs, single-AZ database by default, no staging or production environment
 | Actions pinned to full commit SHAs, `permissions: {}` per workflow | `.github/workflows/` | validated (SHAs resolved with `gh api`). A convention of this repository, not enforced by a repository setting: see [GitHub settings](#github-settings) |
 | Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
 | Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks in the full history (Last verified); seven historical `generic-api-key` false positives (six dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
-| Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories ignored with a stated reason |
+| Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, four orjson advisories and one pillow advisory ignored with a stated reason |
 | Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix; 2 CRITICAL and 77 HIGH unfixed Debian findings remain in the local image (Last verified, [Container image](#container-image)) |
 | Upstream image scan | `make scan-third-party` and the CI job of that name: Trivy on the pgvector, Prometheus, Alertmanager and Grafana digests pinned in `compose.yaml` | run locally and on GitHub; **advisory, not a gate**. All four carry fixable CRITICAL/HIGH findings with no newer pin to move to (Last verified, [Container image](#container-image)) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |

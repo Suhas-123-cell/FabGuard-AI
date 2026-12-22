@@ -142,8 +142,15 @@ test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PO
 # definitions, so no request data is handed to it. That is a reachability argument from reading the
 # sources, not a proof. Remove each ID once a fixed orjson is published and locked, and do not
 # enable LangSmith tracing while they are ignored.
+#
+# CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, published 2026-12-22) is in pillow 13.0.0, the newest
+# release on PyPI, with no fixed version. It is a crash in ImageMath's integer divide and modulo
+# (INT32_MIN / -1). pillow is in the lock only because streamlit, matplotlib and fastembed require
+# it, and nothing calls ImageMath: not FabGuard's code, and not any installed package outside Pillow
+# itself (grep of site-packages). Remove the ID once a fixed pillow is published and locked.
 AUDIT_IGNORES := --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
-	--ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+	--ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406 \
+	--ignore-vuln CVE-2026-137940
 
 # pip-audit itself comes from the `audit` dependency group in uv.lock (pyproject.toml), installed
 # into a throwaway environment: its version and those of its own dependencies are locked with
