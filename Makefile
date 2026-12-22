@@ -6,8 +6,10 @@
 # Dependabot does not see: `make lint-pins` fails when those copies disagree and `make sync-pins`
 # rewrites them from compose.yaml (one command after merging or checking out a Dependabot branch).
 
-SHELL := bash
-.SHELLFLAGS := -euo pipefail -c
+# Bash strict mode for every recipe. The flags are part of SHELL because GNU Make 3.81, the
+# /usr/bin/make on macOS, ignores .SHELLFLAGS (added in 3.82) and ran recipes without them.
+# `make check-strict` checks this under whichever make runs it.
+SHELL := /usr/bin/env bash -euo pipefail
 .DEFAULT_GOAL := help
 
 PY_PATHS      := .

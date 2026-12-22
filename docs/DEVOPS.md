@@ -535,6 +535,12 @@ targets (`lint-shell`, `lint-workflows`, `lint-docker`, `secrets`, `scan`, `scan
 the checkout; outside CI they first check that Docker can see it and stop with a message that
 says so if it cannot (Colima and Lima share only `$HOME` by default).
 
+Every recipe runs under bash with `set -euo pipefail`. The flags are part of `SHELL` in the
+`Makefile`, because GNU Make 3.81 (the `/usr/bin/make` on macOS) ignores `.SHELLFLAGS`.
+`make check-strict` runs real recipes against stub `docker` and `uv` commands and fails if one carries
+on past a failed command, or if the Docker mount check needs `CI` to be set; `make lint` and the CI
+`lint` job run it.
+
 The database-outage phase takes about 3 minutes (its alert waits 1) and runs in the `smoke` job
 on every push and pull request.
 

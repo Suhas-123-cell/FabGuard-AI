@@ -22,5 +22,24 @@ if ! out="$(run docker-mount-check)"; then
 	report "docker-mount-check fails with CI unset" "$out"
 fi
 
+# The target must fail, and its output must not contain what only a later command would print.
+must_stop() {
+	local later=$1 out
+	shift
+	if out="$(run "$@")"; then
+		report "make $* succeeded although a command in it failed" "$out"
+	elif [[ $out == *"$later"* ]]; then
+		report "make $* kept going after a command failed" "$out"
+	fi
+}
+
+for probe in errexit pipefail nounset; do
+	must_stop reached -f Makefile -f scripts/make_strict_probes.mk "probe-$probe"
+done
+# `uv export` fails: pip-audit must not then run on the empty requirements file.
+must_stop "stub uv: ran" audit
+# Trivy cannot run: no finding count may be printed for the image.
+must_stop "fixable CRITICAL/HIGH findings" scan-third-party THIRD_PARTY=alertmanager
+
 [ "$failures" -eq 0 ] || exit 1
 echo "check-strict: ok ($("${MAKE:-make}" --version | head -n 1))"
