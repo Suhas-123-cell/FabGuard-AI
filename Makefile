@@ -130,7 +130,7 @@ test-cov: ## pytest with branch coverage and the fail-under floor (what CI runs;
 
 test-pg: ## test-cov against a throwaway pgvector container on 127.0.0.1:$(PG_PORT), with psql from that container
 	@name="fabguard-test-pg-$$$$"; \
-	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true' EXIT; \
+	trap 'docker rm -fv "$$name" >/dev/null 2>&1 || true' EXIT; \
 	docker run -d --name "$$name" -e POSTGRES_USER=fabguard -e POSTGRES_PASSWORD=fabguard \
 		-e POSTGRES_DB=fabguard_test -p "127.0.0.1:$(PG_PORT):5432" $(PGVECTOR_IMAGE) >/dev/null; \
 	ready=0; \
