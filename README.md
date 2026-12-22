@@ -235,11 +235,12 @@ uv run streamlit run app.py             # terminal 3
 
 Without `FABGUARD_LLM_PROVIDER=offline` and without a key, `fabguard-worker` stops at start with one
 line (`configuration error: FABGUARD_LLM_API_KEY is required ...`) and exit code 2. `FABGUARD_LLM_BASE_URL` must be
-`https://`, or `http://` only for localhost, because the bearer key goes to that URL.
+`https://`, or `http://` only for localhost, because the bearer key goes to that URL. To use a
+provider later, remove the `FABGUARD_LLM_PROVIDER=offline` line from `.env` as well as adding the key.
 
 `fabguard-replay <opaque-recording-id>` creates an on-disk evidence artifact. Add `--submit` after
 setting `FABGUARD_API_URL` and the producer token in the environment to ingest it idempotently.
-Database credentials and bearer tokens are never accepted on the command line. The UI reads
+It never takes database credentials or bearer tokens on the command line. The UI reads
 incidents through the API and approves only when `FABGUARD_UI_ALLOW_APPROVE=true` and it has been
 given the reviewer token (under Compose, only with `compose.ui-approve.yaml`); rerenders do not
 launch investigations.
