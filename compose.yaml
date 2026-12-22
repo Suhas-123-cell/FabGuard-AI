@@ -33,6 +33,8 @@
 # publishes it on 127.0.0.1 for running the code from a checkout, when you ask. The `db` network below
 # keeps the other containers (Prometheus, Alertmanager, Grafana, the alert sink) away from
 # PostgreSQL altogether.
+# Each password is put into a database URL as it is written, and a URL that does not parse is
+# refused at start, so use letters, digits, '-' and '_' in a password of your own.
 #
 # The model is not needed to start the stack. API, worker and init never load it. Only the UI replay
 # view and `fabguard-replay` read runs/<run>/model.joblib (+ .sha256) and data/; when the model is
