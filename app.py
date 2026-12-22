@@ -224,6 +224,8 @@ elif view == "Incident":
             incident_uuid: str | None = str(uuid.UUID(incident_id.strip()))
         except ValueError:
             incident_uuid = None
+            # Keeping the last incident would leave its Approve button under this error.
+            st.session_state.pop("incident", None)
             st.error("That is not an incident UUID.")
         if incident_uuid is not None:
             try:
@@ -234,7 +236,8 @@ elif view == "Incident":
                 )
                 response.raise_for_status()
                 st.session_state["incident"] = response.json()
-            except httpx.HTTPError as error:
+            except (httpx.HTTPError, ValueError) as error:
+                st.session_state.pop("incident", None)
                 st.error(f"API request failed: {error}")
     incident = st.session_state.get("incident")
     if incident:

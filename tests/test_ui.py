@@ -300,3 +300,33 @@ def test_the_incident_caption_names_the_latest_revisions_versions(monkeypatch, t
     click(app, "Load / refresh incident")
 
     assert any("graph g2 · prompt p2" in item.value for item in app.caption)
+
+
+@pytest.mark.parametrize(
+    ("typed", "answer"),
+    [("not-an-id", None), ("0b3c1d2e-0000-4000-8000-000000000009", 404), (None, "not json")],
+    ids=["invalid-id", "not-found", "unreadable-answer"],
+)
+def test_a_failed_load_does_not_leave_the_previous_incident_to_approve(
+    monkeypatch, tmp_path, typed, answer
+):
+    import httpx
+
+    app, _ = _incident_view(monkeypatch, tmp_path, allow=True)
+    assert [b for b in app.button if b.label == "Approve concrete ticket draft"]
+
+    def failing_get(url, headers=None, timeout=None):
+        request = httpx.Request("GET", url)
+        if answer == 404:
+            return httpx.Response(404, json={"detail": "incident not found"}, request=request)
+        return httpx.Response(200, text="<html>", request=request)
+
+    monkeypatch.setattr(httpx, "get", failing_get)
+    if typed:
+        app.text_input[0].set_value(typed).run()
+    click(app, "Load / refresh incident")
+
+    assert app.error
+    assert "incident" not in app.session_state
+    assert [b for b in app.button if b.label == "Approve concrete ticket draft"] == []
+    assert not any("Report revision" in item.value for item in app.markdown)
