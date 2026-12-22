@@ -30,7 +30,7 @@ AWS account ([Operations](#operations)).
 | Detector on UORED v5, 15 held-out bearings | run; every fold in [reports/model-evaluation](reports/model-evaluation) |
 | The same method on Paderborn, NASA/IMS and Ferrara | run; transferred poorly ([Other rigs](docs/OTHER_RIGS.md)) |
 | Investigation workflow with the offline scripted model | run: the test suite and the 10 frozen cases (Quickstart) |
-| Investigation workflow with a real model | one local model, qwen2.5:7b; the default Groq model never evaluated |
+| Investigation workflow with a real model | one local model, qwen2.5:7b; the default Groq model never evaluated ([results](docs/LLM_RESULTS.md)) |
 | API, worker, UI and PostgreSQL under Compose | run: `make up`, and the smoke test on the laptop and in CI, with a database outage |
 | Kubernetes | local overlay run on kind in CI; the production overlay only rendered and validated |
 | AWS (Terraform, `deploy-aws.yml`) | validated and mock-applied; **never applied to an AWS account**, the deploy workflow never run |
