@@ -505,7 +505,7 @@ pull-request run. Jobs:
 |---|---|---|
 | `lint` | ruff check and format on the whole repository (the Kaggle notebook is excluded in `pyproject.toml`), mypy on the 15 runtime modules listed in `pyproject.toml`, shellcheck, actionlint, hadolint, `docker compose config --quiet` on the default stack and each opt-in override, the repeated-pins check, the Makefile strict-mode check | `make lint` |
 | `secrets` | gitleaks over the full history with `.github/gitleaks.toml` | `make secrets` |
-| `test` | pytest with branch coverage against a pgvector service container, fail under 73%. One module applies `runtime_role.sql` with `psql` and runs the API, the worker and the UI's writes as the three least-privilege roles; it fails, and does not skip, when the runner has no `psql` 15 or later | `make test-pg` |
+| `test` | pytest with branch coverage against a pgvector service container, fail under 73% (`pyproject.toml`). One module applies `runtime_role.sql` with `psql` and runs the API, the worker and the UI's writes as the three least-privilege roles; it fails, and does not skip, when the runner has no `psql` 15 or later | `make test-pg` |
 | `test-python-313` | the same tests on Python 3.13, the other version `pyproject.toml` allows (the image ships 3.12), against the same pgvector service; no coverage floor, and not a required check | `UV_PROJECT_ENVIRONMENT=<dir> uv run --python 3.13 pytest -q` |
 | `observability` | promtool config, rules and rule unit tests; `amtool check-config` on the Alertmanager config; dashboard and alert queries checked against the real metric classes | `make obs-validate` |
 | `audit` | pip-audit of the locked runtime dependencies. pip-audit and its own dependencies are a dependency group in `uv.lock`, run from it in a throwaway environment; the group is not installed in the images or the dev environment | `make audit` |
@@ -514,13 +514,15 @@ pull-request run. Jobs:
 | `scan-third-party` | Trivy on each of the four upstream images pinned in `compose.yaml` (one matrix leg per image): the counts go to the job summary and the findings to code scanning. Advisory: it does not fail on findings and is not a required check | `make scan-third-party` |
 | `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery | `SMOKE_CHAOS=1 make smoke` |
 
-**The coverage total is uneven.** The runtime path is well covered: the API, worker, storage,
-graph, retrieval, observability and configuration modules are each above 90% of lines. The offline
-commands are not: training (`train.py`), the dataset download and audit, the retrieval evaluation
-and the other-rig loaders (Paderborn, Ferrara, IMS) are at roughly 35-75%. The numbers they
-produced, including the headline result, are backed mainly by the recorded runs in
+**The coverage total is uneven.** By lines, the API, worker, storage, graph, retrieval,
+observability and configuration modules are each above 90%. The least covered, measured with
+`make test-pg` on `e60944d`, are `download` (36%), `audit` (42%), `train` (46%), `paderborn` (54%),
+`ferrara` (56%) and `retrieval_eval` (57%), with `ims` next at 75%. These are the dataset, training,
+rig-loader and retrieval-evaluation commands; `retrieval_eval` needs PostgreSQL, not the dataset.
+The numbers they produced, including the headline result, are backed mainly by the recorded runs in
 [`reports/`](../reports), not by tests that would catch a change to that code. `uv run coverage
-report` after `make test-pg` prints the table per module.
+report` after `make test-pg` prints the table per module (its `Cover` column counts branches too,
+so it reads a little differently).
 
 Also: `.pre-commit-config.yaml` (ruff, mypy on the runtime modules, hygiene hooks, gitleaks;
 `pre-commit install` to use it; it does not run shellcheck, actionlint or hadolint, which `make lint` does),
@@ -553,9 +555,7 @@ passed (the run, the commit and the numbers are in [Last verified](#last-verifie
 of both image targets and its artifact hand-off to `scan` and `smoke`, the Trivy gate on both, the
 Compose smoke job and the PostgreSQL test job. actionlint (with shellcheck) is also clean on every
 workflow, and the commands above were run locally. A newer push cancels a superseded pull-request
-run, which was not exercised. The coverage floor is 73 (`pyproject.toml`). The
-lowest-covered modules are the data-preparation and training commands (`train`, `retrieval_eval`, `audit`,
-`download`), which need the dataset.
+run, which was not exercised.
 
 ## Release
 
