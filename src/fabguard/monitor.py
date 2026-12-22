@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import queue
+import signal
 import sys
 import threading
 import time
@@ -428,12 +429,16 @@ def main() -> None:
         baseline_seconds=args.baseline_seconds, modality=args.modality, source=args.machine
     )
     events = run(chunks, monitor, output_directory=args.output_dir, submit=submit)
+    # A service manager, docker stop and timeout all send SIGTERM: end the way Ctrl-C does.
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         for event in events:
             print(json.dumps(event), flush=True)
     except KeyboardInterrupt:
         # Closing the stream now, not whenever it is collected, logs the alarms not submitted.
         events.close()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     if monitor.model is None:
         sys.exit(f"stream ended after {len(monitor.baseline)} of {monitor.needed} baseline windows")
 

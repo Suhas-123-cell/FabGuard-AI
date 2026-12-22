@@ -1,5 +1,12 @@
+import contextlib
 import io
 import json
+import os
+import signal as signals
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -155,8 +162,6 @@ def test_failed_submission_is_recorded_and_the_stream_keeps_flowing(tmp_path):
 
 def test_a_slow_submission_does_not_pause_the_stream(tmp_path):
     """Inline submission used to block the audio reader for the whole retry budget."""
-    import threading
-
     api_is_back = threading.Event()
 
     def slow(artifact):
@@ -235,8 +240,6 @@ def test_an_unexpected_submission_error_is_reported_not_lost(tmp_path, error):
 
 def test_an_interrupted_stream_names_the_alarms_it_did_not_submit(tmp_path, caplog):
     """Ctrl-C used to drop queued submissions with the daemon thread and say nothing."""
-    import threading
-
     release = threading.Event()
 
     def stuck(artifact):
@@ -262,3 +265,47 @@ def test_a_finished_stream_reports_no_unsubmitted_alarms(tmp_path, caplog):
         )
     assert _submission(events)["result"] == {"created": True}
     assert not [r for r in caplog.records if "not submitted" in r.getMessage()]
+
+
+def test_sigterm_names_the_alarms_not_submitted_as_ctrl_c_does(tmp_path):
+    """docker stop, a service stop and timeout send SIGTERM, which dropped queued alarms mutely."""
+    pcm = (_machine(100, fault_after=80) * 32767).astype("<i2").tobytes()
+    env = {
+        **os.environ,
+        "FABGUARD_PRODUCER_TOKEN": "producer-fixture-012345",
+        # Nothing listens here, so the one alarm stays in retry while the signal arrives.
+        "FABGUARD_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/fabguard",
+        "FABGUARD_API_URL": "http://127.0.0.1:1",
+        "FABGUARD_ARTIFACT_ROOT": str(tmp_path),
+    }
+    command = [sys.executable, "-m", "fabguard.monitor", "-", "--baseline-seconds", "61"]
+    command += ["--modality", "vibration", "--submit", "--output-dir", str(tmp_path)]
+    out, err = tmp_path / "out.jsonl", tmp_path / "err.log"
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        process = subprocess.Popen(
+            command, env=env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr
+        )
+
+    def feed() -> None:
+        with contextlib.suppress(OSError):
+            process.stdin.write(pcm)
+            process.stdin.flush()  # and left open: the stream has not ended
+
+    writer = threading.Thread(target=feed, daemon=True)
+    try:
+        writer.start()
+        deadline = time.monotonic() + 60
+        while b'"event": "alarm"' not in out.read_bytes() and time.monotonic() < deadline:
+            assert process.poll() is None, err.read_text()
+            time.sleep(0.05)
+        assert b'"event": "alarm"' in out.read_bytes()
+        process.send_signal(signals.SIGTERM)
+        process.wait(timeout=30)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        writer.join(timeout=10)
+        with contextlib.suppress(OSError):
+            process.stdin.close()
+    assert process.returncode == 0, err.read_text()
+    assert "alarm not submitted before exit; submit" in err.read_text()
