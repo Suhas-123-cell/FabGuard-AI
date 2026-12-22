@@ -117,6 +117,12 @@ variable "github_repository" {
   type        = string
 }
 
+variable "github_oidc_subject_repository" {
+  description = "Repository part of the OIDC `sub` claim for a repository with immutable subjects, owner@<id>/name@<id>: what follows \"repo:\" in sub_claim_prefix from `gh api repos/<owner>/<name>/actions/oidc/customization/sub`. Null uses github_repository."
+  type        = string
+  default     = null
+}
+
 variable "create_github_oidc_provider" {
   description = "Set false if this account already has a token.actions.githubusercontent.com provider, and set existing_github_oidc_provider_arn."
   type        = bool

@@ -90,8 +90,10 @@ jobs:
     if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # The OIDC subject of this job is repo:<owner>/<repo>:environment:<name>, and its job_workflow_ref
-    # is this file at refs/heads/main. The deploy role's trust policy requires both (modules/iam).
+    # The OIDC subject of this job is repo:<repository>:environment:<name>, where <repository> is
+    # <owner>@<id>/<repo>@<id> for a repository with immutable subjects (this one) and <owner>/<repo>
+    # otherwise. Its job_workflow_ref, names only, is this file at refs/heads/main. The deploy role's
+    # trust policy requires both (modules/iam).
     environment: ${{ vars.FABGUARD_ENVIRONMENT || 'dev' }}
     permissions:
       contents: read

@@ -20,3 +20,9 @@ output "execution_role_image_repository_arns" {
   description = "ECR repositories the task execution role may pull from."
   value       = local.execution_pull_repository_arns
 }
+
+# For the tests: a mock apply replaces the rendered JSON but keeps the statements as written.
+output "github_trust_conditions" {
+  description = "Values of each condition of the deploy role's trust policy, by claim."
+  value       = { for c in data.aws_iam_policy_document.github_assume.statement[0].condition : c.variable => c.values }
+}

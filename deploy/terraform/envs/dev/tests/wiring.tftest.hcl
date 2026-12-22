@@ -138,6 +138,12 @@ run "first_apply_with_defaults" {
     error_message = "The worker must run on FARGATE unless worker_use_spot is set."
   }
 
+  # Without github_oidc_subject_repository the subject uses the names.
+  assert {
+    condition     = jsonencode(module.iam.github_trust_conditions["token.actions.githubusercontent.com:sub"]) == jsonencode(["repo:example-owner/example-repo:environment:dev"])
+    error_message = "The default subject must be repo:<owner>/<repo>:environment:<environment>."
+  }
+
   # AWS does not support aws:SourceAccount, aws:SourceArn or aws:SourceOrgID in a key policy for
   # EventBridge publishing to an encrypted topic: with one, the task-stopped notice is never sent.
   assert {
@@ -161,6 +167,25 @@ run "first_apply_with_defaults" {
       principals = ["events.amazonaws.com"]
     })
     error_message = "EventBridge must be allowed to publish to the alarm topic, with no condition."
+  }
+}
+
+# A repository with immutable subjects puts numeric IDs in `sub` and nowhere in job_workflow_ref.
+run "immutable_oidc_subject_changes_only_the_sub_condition" {
+  command = apply
+
+  variables {
+    github_oidc_subject_repository = "example-owner@1111/example-repo@2222"
+  }
+
+  assert {
+    condition     = jsonencode(module.iam.github_trust_conditions["token.actions.githubusercontent.com:sub"]) == jsonencode(["repo:example-owner@1111/example-repo@2222:environment:dev"])
+    error_message = "The sub condition must use the subject form of the repository."
+  }
+
+  assert {
+    condition     = jsonencode(module.iam.github_trust_conditions["token.actions.githubusercontent.com:job_workflow_ref"]) == jsonencode(["example-owner/example-repo/.github/workflows/deploy-aws.yml@refs/heads/main"])
+    error_message = "job_workflow_ref carries names only."
   }
 }
 

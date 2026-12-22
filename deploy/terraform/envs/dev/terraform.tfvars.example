@@ -10,6 +10,12 @@ allowed_cidrs = ["203.0.113.7/32"]
 # Required. The repository allowed to assume the deploy role (case as shown on GitHub).
 github_repository = "Suhas-123-cell/FabGuard-AI"
 
+# This repository's OIDC tokens carry numeric IDs in the subject, so the trust policy needs them too.
+# Take what follows "repo:" in sub_claim_prefix from
+#   gh api repos/Suhas-123-cell/FabGuard-AI/actions/oidc/customization/sub
+# For a fork use its own answer; remove the line if use_immutable_subject is false there.
+github_oidc_subject_repository = "Suhas-123-cell@179806462/FabGuard-AI@1370451280"
+
 # Cost / topology.
 egress_mode = "single_nat" # or "vpc_endpoints" (no internet egress, costs more at this size)
 # availability_zones = ["us-east-1a", "us-east-1b"] # omit to look up the first two

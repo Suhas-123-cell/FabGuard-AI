@@ -204,6 +204,10 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 
 locals {
+  # The repository as the token's `sub` spells it, which with immutable subjects carries numeric
+  # IDs. job_workflow_ref below always uses the names.
+  github_subject_repository = coalesce(var.github_oidc_subject_repository, var.github_repository)
+
   github_workflow_refs = [
     for ref in var.github_deploy_refs :
     "${var.github_repository}/.github/workflows/${var.github_deploy_workflow}@${ref}"
@@ -231,7 +235,7 @@ data "aws_iam_policy_document" "github_assume" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repository}:environment:${var.github_environment}"]
+      values   = ["repo:${local.github_subject_repository}:environment:${var.github_environment}"]
     }
     # The environment subject alone trusts every workflow file on every branch that names the
     # environment, and until the Environment has protection rules that is any branch. This pins the

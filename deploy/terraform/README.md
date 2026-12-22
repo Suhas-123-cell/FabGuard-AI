@@ -189,7 +189,7 @@ The bootstrap uses local state on purpose; it holds no secrets, only the bucket 
 
 ```bash
 cd ../envs/dev
-cp terraform.tfvars.example terraform.tfvars      # set allowed_cidrs and github_repository
+cp terraform.tfvars.example terraform.tfvars      # set allowed_cidrs, github_repository and the OIDC subject (step 3)
 cp backend.hcl.example backend.hcl                # paste the bucket and region
 terraform init -backend-config=backend.hcl
 terraform plan -out=tfplan
@@ -212,7 +212,7 @@ the workflow stops with a message that says so rather than rolling back a health
 Then create the GitHub Environment the role trusts: Settings, Environments, New environment, named
 like `environment` in your tfvars (`dev`). Add yourself as a required reviewer and limit deployment
 branches to `main`. The role's trust policy requires two things of the job's token: the subject
-`repo:<owner>/<repo>:environment:dev`, and a `job_workflow_ref` of
+`repo:<repository>:environment:dev`, and a `job_workflow_ref` of
 `<owner>/<repo>/.github/workflows/deploy-aws.yml@refs/heads/main` (`github_deploy_workflow` and
 `github_deploy_refs` in `modules/iam`). So only the deploy workflow as it is on `main` can get AWS
 credentials: another workflow file, or a copy of this one on a branch or tag, cannot, even before
@@ -224,6 +224,19 @@ asks for a review: `dev` has no required reviewer, the ruleset requires no pull 
 owner can bypass it. [GitHub settings](../../docs/DEVOPS.md#github-settings) has the details and
 what to switch on before `AWS_DEPLOY_ROLE_ARN` is set. The workflow also refuses a commit that has
 no successful CI run.
+
+**The subject's repository part.** GitHub gives repositories created after 15 July 2026 an
+immutable subject with numeric IDs, `repo:<owner>@<owner id>/<repo>@<repo id>:environment:dev`;
+`job_workflow_ref` keeps names only. Ask which form a repository uses:
+
+```bash
+gh api repos/<owner>/<repo>/actions/oidc/customization/sub
+```
+
+With `use_immutable_subject` true, set `github_oidc_subject_repository` to what follows `repo:` in
+`sub_claim_prefix` (for this repository `Suhas-123-cell@179806462/FabGuard-AI@1370451280`, already
+in `terraform.tfvars.example`). Otherwise leave it unset and the subject uses `github_repository`.
+A wrong form fails closed: the workflow cannot assume the role.
 
 **What the deploy role can reach.** Treat it as equal to the stack's most sensitive credentials.
 Its policy is scoped by resource (this ECR repository and the mirror, these three services, the
@@ -504,7 +517,7 @@ Levers (same assumptions):
 - **Identity:** one execution role (reads exactly the injected secrets, pulls from this repository,
   writes these log groups), one task role per service with only EFS access scoped to access points,
   and a GitHub deploy role trusted only for a job whose OIDC subject is
-  `repo:<owner>/<repo>:environment:<environment>` and whose `job_workflow_ref` is `deploy-aws.yml` at
+  `repo:<repository>:environment:<environment>` (step 3) and whose `job_workflow_ref` is `deploy-aws.yml` at
   `refs/heads/main` (so another workflow file, another branch, a tag or a pull request cannot assume
   it). It can push to this ECR repository and the mirror, register task
   definitions, update these three services, run the migration task, pass these roles to ECS, read
@@ -552,7 +565,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 | Check | Command | Result |
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
-| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 16 runs pass |
+| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 17 runs pass |
 | No-diff plan | `make tf-nodiff` (also a job of `terraform.yml`): the locked aws provider plans the Cloud Map namespace and service against a hand-written applied state, with `-refresh=false` and no network | no changes; the control with an empty `health_check_custom_config {}` forces replacement |
 | Lint | `make tf-scan`, first step: `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
 | Policy scan | `make tf-scan`, second step: Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
@@ -569,7 +582,9 @@ What each of these can and cannot see:
   first real apply.
 - **The mock apply closes part of that gap.** `envs/dev/tests/wiring.tftest.hcl` applies the whole
   root against mock providers, so every computed attribute has a value and those expressions run.
-  It fails on the output bug above. Its 16 runs cover:
+  It fails on the output bug above. Its 17 runs cover:
+  - the deploy role's `sub` condition with `github_oidc_subject_repository` set, and
+    `job_workflow_ref` unchanged by it;
   - the defaults: the `roles` container pulls the pinned psql image from the mirror by digest, the
     seed task is not root, one plain-HTTP listener, no LLM key secret, the worker on `FARGATE`;
   - `mirror_database_client_image = false` (psql from Docker Hub), and `enable_services = true`
@@ -648,7 +663,8 @@ What each of these can and cannot see:
   group gets HTTPS egress to `0.0.0.0/0` (the provider's addresses are not known in advance; AWS
   uses IPv4 for these calls). The mock apply checks that the rule exists; no login was attempted.
 - The deploy role's trust: the OIDC subject GitHub issues for a job that uses `environment:`, and
-  the `job_workflow_ref` claim, were not observed in a real token. AWS documents
+  the `job_workflow_ref` claim, were not observed in a real token. The repository part of the
+  subject is the prefix GitHub's API reports for this repository (step 3). AWS documents
   `token.actions.githubusercontent.com:job_workflow_ref` as a condition key. GitHub documents the
   claim for reusable workflows; that an ordinary job carries it too, set to its own workflow file,
   is widely relied on but is not stated on GitHub's reference page. If a token lacked it, the

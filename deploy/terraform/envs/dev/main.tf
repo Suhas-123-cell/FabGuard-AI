@@ -177,6 +177,7 @@ module "iam" {
   task_families                     = local.task_families
   alb_security_group_arn            = module.alb.security_group_arn
   github_repository                 = var.github_repository
+  github_oidc_subject_repository    = var.github_oidc_subject_repository
   github_environment                = var.environment
   create_github_oidc_provider       = var.create_github_oidc_provider
   existing_github_oidc_provider_arn = var.existing_github_oidc_provider_arn

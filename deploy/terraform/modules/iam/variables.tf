@@ -83,10 +83,31 @@ variable "github_repository" {
   }
 }
 
+variable "github_oidc_subject_repository" {
+  description = <<-EOT
+    The repository part of the token's `sub` claim, when it is not owner/name: repositories with
+    immutable subjects issue owner@<owner id>/name@<repository id>. It is what follows "repo:" in
+    sub_claim_prefix from `gh api repos/<owner>/<name>/actions/oidc/customization/sub`. Used only in
+    the sub condition. Null uses github_repository.
+  EOT
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.github_oidc_subject_repository == null || can(regex("^[A-Za-z0-9_.-]+@[0-9]+/[A-Za-z0-9_.-]+@[0-9]+$", var.github_oidc_subject_repository))
+    error_message = "github_oidc_subject_repository must look like owner@123/name@456, without the leading \"repo:\"."
+  }
+
+  validation {
+    condition     = var.github_oidc_subject_repository == null || try(replace(var.github_oidc_subject_repository, "/@[0-9]+/", "") == var.github_repository, false)
+    error_message = "github_oidc_subject_repository must name the same owner and repository as github_repository."
+  }
+}
+
 variable "github_environment" {
   description = <<-EOT
     Name of the GitHub Environment whose jobs may assume the deploy role. The OIDC subject of such a
-    job is repo:<owner/name>:environment:<name>. Configure required reviewers and a deployment
+    job is repo:<repository>:environment:<name> (see github_oidc_subject_repository). Configure required reviewers and a deployment
     branch policy on that environment, or the trust only narrows the role to one repository.
   EOT
   type        = string
