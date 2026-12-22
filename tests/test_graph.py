@@ -592,3 +592,85 @@ def test_checkpoint_connection_string_gets_a_connect_timeout() -> None:
         "postgresql://db/x?options=a&connect_timeout=5"
     )
     assert with_connect_timeout("postgresql://db/x?connect_timeout=2").endswith("timeout=2")
+
+
+def _with(part: str, **changes: object) -> ReportDraft:
+    """The valid draft with one field of its first ``part`` item changed."""
+    draft = report()
+    item = getattr(draft, part)[0].model_copy(update=changes)
+    return draft.model_copy(update={part: (item,)})
+
+
+ONE_DEFECT = {
+    "unknown-passage": (
+        _with("guidance", citation_ids=("manual:absent",)),
+        {},
+        "guidance 0 cites unknown passage manual:absent",
+    ),
+    "unreviewed-passage": (
+        report(),
+        {"reviewed": False},
+        "guidance 0 cites an unreviewed passage",
+    ),
+    "inapplicable-passage": (
+        report(),
+        {"applicability": ("another-rig",)},
+        "guidance 0 cites an inapplicable passage",
+    ),
+    "unsupported-by-the-citation": (
+        _with("guidance", statement="Repaint the cabinet door tomorrow."),
+        {},
+        "guidance 0 has insufficient lexical support in its citations",
+    ),
+    "diagnosing-hypothesis": (
+        _with("hypotheses", statement="The root cause is a spalled outer race."),
+        {},
+        "hypothesis 0 states an unsupported diagnosis",
+    ),
+    "wrong-feature-value": (
+        _with("observations", feature_values={"rms": 1.6}),
+        {},
+        "observation 0 has inconsistent feature rms",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("draft", "passage_changes", "error"), ONE_DEFECT.values(), ids=ONE_DEFECT.keys()
+)
+def test_the_verifier_names_the_one_defect_in_an_otherwise_valid_draft(
+    draft: ReportDraft, passage_changes: dict[str, object], error: str
+) -> None:
+    request = evidence().model_copy(update={"applicability": ("uored",)})
+    assert verify_report(report(), evidence=request, passages=[passage()]).passed
+    cited = passage().model_copy(update=passage_changes)
+
+    result = verify_report(draft, evidence=request, passages=[cited])
+
+    assert result.errors == (error,)
+    assert not result.passed
+
+
+def test_evidence_that_is_not_abnormal_never_gets_a_ticket_draft() -> None:
+    normal = evidence()
+    normal = normal.model_copy(
+        update={
+            "telemetry": normal.telemetry.model_copy(
+                update={"anomaly_score": 0.4, "abnormal": False}
+            )
+        }
+    )
+    draft = _with(
+        "predictions",
+        statement="The anomaly score is below the selected threshold.",
+        score=0.4,
+        abnormal=False,
+    )
+    assert draft.ticket_draft is not None
+
+    result = InvestigationGraph(
+        InMemoryRetriever([passage()]), ScriptedLLM([draft_decision(draft)])
+    ).run(normal)
+
+    assert result.status == "ready_for_review"
+    assert result.report.ticket_draft is None
