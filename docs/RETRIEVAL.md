@@ -98,11 +98,12 @@ passages.
 Reproduce (needs Docker for a pgvector database and a network connection to fetch the model):
 
 ```bash
-docker run -d --name fg-eval -e POSTGRES_USER=fabguard -e POSTGRES_PASSWORD=fabguard \
-  -e POSTGRES_DB=fabguard_eval -p 5432:5432 pgvector/pgvector:pg16
+docker run -d --rm --name fg-eval -e POSTGRES_USER=fabguard -e POSTGRES_PASSWORD=fabguard \
+  -e POSTGRES_DB=fabguard_eval -p 127.0.0.1:55433:5432 pgvector/pgvector:pg16
 uv sync --extra bge
 uv run fabguard-eval-retrieval \
-  --database-url postgresql+psycopg://fabguard:fabguard@127.0.0.1:5432/fabguard_eval
+  --database-url postgresql+psycopg://fabguard:fabguard@127.0.0.1:55433/fabguard_eval
+docker stop fg-eval    # --rm then removes the container and its data
 ```
 
 The command applies the migrations to that database, reindexes it with each embedder in turn and
