@@ -1,12 +1,12 @@
 # gitleaks configuration for CI (`make secrets`) and the pre-commit hook.
 # Default rules plus a narrow allowlist for two kinds of false positive:
-#   1. seven generic-api-key hits in the history (gitleaks 8.30.1, no config): six fixed dummy role
-#      tokens in test fixtures (conftest.py x2, test_config.py x3, test_ui.py x1) and one docstring
-#      line in embeddings.py that merely looks like a key. Each is allowlisted by the exact dummy
-#      value inside its file, not by file, so a different key added to the same file still fails;
-#   2. three curl-auth-header hits in README.md: the curl examples that send the published
-#      LOCAL-ONLY compose defaults ("insecure-local-<role>-token"). Only that token shape in
-#      README.md is exempt, so a real bearer token pasted into the README still fails the build.
+#   1. generic-api-key hits in the history: fixed dummy role tokens in tests (conftest.py,
+#      test_config.py, test_monitor.py, test_ui.py) and one docstring line in embeddings.py that
+#      merely looks like a key. Each is allowlisted by the exact dummy value inside its file, not by
+#      file, so a different key added to the same file still fails;
+#   2. curl-auth-header hits in README.md: the curl examples that send the published LOCAL-ONLY
+#      compose defaults ("insecure-local-<role>-token"). Only that token shape in README.md is
+#      exempt, so a real bearer token pasted into the README still fails the build.
 # Nothing else is allowlisted; a real secret anywhere else fails the build.
 title = "FabGuard AI"
 
@@ -18,10 +18,10 @@ description = "Dummy role tokens used by the test suite and a docstring"
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = [
-  '''^tests/(conftest|test_config|test_ui)\.py$''',
+  '''^tests/(conftest|test_config|test_monitor|test_ui)\.py$''',
   '''^src/fabguard/embeddings\.py$''',
 ]
-# Matched against the secret the rule extracted. These are the only seven values.
+# Matched against the secret the rule extracted. No other value is exempt.
 regexes = [
   '''^(producer|analyst)-(fixture-012345|0123456789)$''',
   '''^L2-normalised\.$''',
