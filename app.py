@@ -238,14 +238,17 @@ elif view == "Incident":
                 st.error(f"API request failed: {error}")
     incident = st.session_state.get("incident")
     if incident:
+        investigations = incident.get("investigations", [])
+        # A later revision may run under newer graph and prompt versions than the incident.
+        current = max(investigations, key=lambda item: item["revision"], default={})
         st.caption(
             f"Evidence {incident['evidence_version']} · model {incident['model_version']} · "
-            f"graph {incident['graph_version']} · prompt {incident['prompt_version']}"
+            f"graph {current.get('graph_version', incident['graph_version'])} · "
+            f"prompt {current.get('prompt_version', incident['prompt_version'])}"
         )
         st.json(
             {"id": incident["id"], "state": incident["state"], "prediction": incident["prediction"]}
         )
-        investigations = incident.get("investigations", [])
         latest_revision = max((item["revision"] for item in investigations), default=0)
         pending = any(item["status"] in {"pending", "running"} for item in investigations)
         if pending:

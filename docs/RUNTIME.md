@@ -164,6 +164,18 @@ reported the same way, and no part of it is printed.
 | `FABGUARD_EMBEDDER` | `hash` | `hash` or `bge`; must match the embedder `fabguard-init` indexed with |
 | `FABGUARD_RETRIEVAL_MODE` | `auto` | `auto` resolves to `fts` (full-text, any term) with `hash` and `hybrid` with `bge`; `hybrid`, `fts`, `fts_and` and `vector` select that mode whatever the embedder. The worker logs the resolved mode at start. Measurements: [RETRIEVAL.md](RETRIEVAL.md) |
 
+## Upgrading the graph or prompt version
+
+`FABGUARD_GRAPH_VERSION` and `FABGUARD_PROMPT_VERSION` are recorded on each investigation
+revision, and a worker runs only revisions that carry its own. A new revision gets the versions the
+API is configured with, so an incident opened before an upgrade can be investigated again. It keeps
+the incident's model and evidence. The incident's own `graph_version` and `prompt_version` stay
+those of its first revision.
+
+- Give the API and the worker the same values. A revision stamped with a value the worker does not
+  have fails after three attempts, and `failure_reason` says which version is missing.
+- A revision still queued at the moment of the upgrade fails that way too. Request a new one.
+
 ## Schema and migrations
 
 `fabguard-init` applies `migrations/*.sql` and indexes the reference corpus. Run it once, before the

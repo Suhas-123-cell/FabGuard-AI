@@ -11,6 +11,7 @@ import httpx
 import pytest
 from sqlalchemy import text
 
+from fabguard.api import Principal, create_app
 from fabguard.graph import (
     InvestigationGraph,
     build_langgraph,
@@ -351,3 +352,44 @@ def test_a_report_revision_beyond_postgres_integers_is_refused_not_a_server_erro
         timeout=10,
     )
     assert response.status_code == status, response.text
+
+
+def test_an_incident_is_investigated_again_under_upgraded_graph_and_prompt_versions(
+    live_api, replay_fixture, serve_app
+):
+    """Copying the incident's versions made every new revision unrunnable after an upgrade."""
+    url, settings, db = live_api
+    incident_id = submit(replay_fixture, settings, url)["incident"]["id"]
+    upgraded = {"graph_version": "fabguard-graph-v2", "prompt_version": "fabguard-report-v2"}
+    analyst = {settings.analyst_token: Principal("analyst", frozenset({"analyst"}))}
+    with pooled_postgres_saver(settings.checkpoint_url) as saver:
+        graph = build_langgraph(
+            InvestigationGraph(
+                postgres_retriever(settings.database_url), LocalTemplateLLM(), adaptive=False
+            ),
+            checkpointer=saver,
+        )
+        before = RuntimeGraphRunner(
+            db, graph, graph_version=settings.graph_version, prompt_version=settings.prompt_version
+        )
+        assert InvestigationWorker(db, before).run_once().outcome == "completed"
+
+        with serve_app(create_app(db, api_keys=analyst, **upgraded)) as upgraded_url:
+            response = httpx.post(
+                f"{upgraded_url}/v1/incidents/{incident_id}/investigations",
+                headers={
+                    "Authorization": f"Bearer {settings.analyst_token}",
+                    "Idempotency-Key": "analyst:after-upgrade",
+                },
+                timeout=10,
+            )
+        assert response.status_code == 202, response.text
+        after = RuntimeGraphRunner(db, graph, **upgraded)
+        assert InvestigationWorker(db, after).run_once().outcome == "completed"
+
+    incident = db.get_incident(incident_id)
+    assert [report["revision"] for report in incident["reports"]] == [1, 2]
+    first, second = incident["investigations"]
+    assert {key: second[key] for key in upgraded} == upgraded
+    assert first["prompt_version"] == incident["prompt_version"] == settings.prompt_version
+    assert second["model_version"] == first["model_version"]

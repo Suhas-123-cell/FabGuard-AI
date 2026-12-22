@@ -405,7 +405,10 @@ def create_app(
         incident_id = incident_uuid(incident_id)
         try:
             investigation, created = database.request_investigation(
-                incident_id, request_key=idempotency_key
+                incident_id,
+                request_key=idempotency_key,
+                graph_version=graph_version,
+                prompt_version=prompt_version,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc

@@ -276,3 +276,27 @@ def test_the_incident_box_sends_the_uuid_in_its_canonical_form(monkeypatch, tmp_
 
     assert not app.exception
     assert requested[-1].endswith(f"/v1/incidents/{incident['id'].lower()}")
+
+
+def test_the_incident_caption_names_the_latest_revisions_versions(monkeypatch, tmp_path):
+    import httpx
+
+    incident = _incident_with_ticket_draft()
+    incident["investigations"] = [
+        {"revision": 1, "status": "completed", "graph_version": "g1", "prompt_version": "p1"},
+        {"revision": 2, "status": "completed", "graph_version": "g2", "prompt_version": "p2"},
+    ]
+    monkeypatch.setenv("FABGUARD_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("FABGUARD_MODEL", str(tmp_path / "missing.joblib"))
+    monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-fixture-012345")
+
+    def fake_get(url, headers=None, timeout=None):
+        return httpx.Response(200, json=incident, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("Incident").run()
+    app.text_input[0].set_value(incident["id"]).run()
+    click(app, "Load / refresh incident")
+
+    assert any("graph g2 · prompt p2" in item.value for item in app.caption)

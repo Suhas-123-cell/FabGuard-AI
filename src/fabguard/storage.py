@@ -585,8 +585,18 @@ class Database:
             return [_record(row) for row in conn.execute(query.offset(offset))]
 
     def request_investigation(
-        self, incident_id: str, *, request_key: str
+        self,
+        incident_id: str,
+        *,
+        request_key: str,
+        graph_version: str | None = None,
+        prompt_version: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        """Queue a new revision. It keeps the incident's model and evidence.
+
+        The graph and prompt versions are the caller's current ones, because a worker runs only
+        its own: copied from an incident opened before an upgrade, the revision could never run.
+        """
         incident_id = _uuid(incident_id)
         validate_key(request_key, name="request key", reserved_prefix=DERIVED_REQUEST_KEY_PREFIX)
         now = utcnow()
@@ -637,8 +647,8 @@ class Database:
                     thread_id=incident_id,
                     checkpoint_namespace=f"revision:{revision}",
                     status="pending",
-                    graph_version=incident["graph_version"],
-                    prompt_version=incident["prompt_version"],
+                    graph_version=graph_version or incident["graph_version"],
+                    prompt_version=prompt_version or incident["prompt_version"],
                     model_version=incident["model_version"],
                     created_at=now,
                     updated_at=now,
