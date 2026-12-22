@@ -144,6 +144,19 @@ def test_main_requires_an_api_key_for_a_real_provider_in_one_line(entry, monkeyp
     assert calls.loop is None
 
 
+@pytest.mark.parametrize("key", ["gsk_abc\u2019", "gsk_a\nbc", "  \n"])
+def test_main_refuses_an_api_key_it_cannot_send_in_one_line(entry, monkeypatch, capsys, key):
+    run, calls = entry
+    monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "groq")
+    monkeypatch.setenv("FABGUARD_LLM_API_KEY", key)
+
+    assert run() == 2
+    err = capsys.readouterr().err
+    assert err.startswith("fabguard-worker: configuration error: FABGUARD_LLM_API_KEY")
+    assert err.count("\n") == 1 and "gsk_" not in err
+    assert calls.loop is None
+
+
 def test_main_reports_an_insecure_llm_base_url_in_one_line(entry, monkeypatch, capsys):
     run, calls = entry
     monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "openai_compatible")

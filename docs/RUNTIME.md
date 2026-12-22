@@ -16,12 +16,12 @@ whose fault the failure is.
 | Failure | Spends an attempt | Wait before the retry | Ends as |
 |---|---|---|---|
 | Provider outage, lost database connection, exhausted connection pool | no | 15 s | dead after 50 releases of the same delivery (about 12 minutes) |
-| Provider rejects the credentials, the model or the request (HTTP 400, 401, 403, 404, 422) | no | 5 minutes | dead after 50 releases (about 4 hours) |
+| Provider rejects the credentials, the model, the request or the setup (any HTTP 3xx or 4xx except 408, 409, 413 and 429) | no | 5 minutes | dead after 50 releases (about 4 hours) |
 | Database refuses the worker's role, or lacks a table or column | no | 5 minutes | dead after 50 releases (about 4 hours) |
 | Anything else that raises (a mismatched artifact, a bug) | yes | 5 s, doubling per attempt, capped at 60 s | dead after 3 attempts |
 | Lease expired (worker killed, for example by the OOM killer) | yes | none | dead when claimed a fourth time |
 | Incident locked by another worker | no | 5 s | retried |
-| Invalid model output, no applicable passage, investigation deadline | not a failure | none | an insufficient-evidence report |
+| Invalid model output, HTTP 413, no applicable passage, investigation deadline | not a failure | none | an insufficient-evidence report |
 
 Rules that hold across the table:
 
@@ -34,6 +34,14 @@ Rules that hold across the table:
   context window) is treated the same way, because the response does not tell the two apart: that
   delivery is retried 50 times and ends dead, with a reason that names the HTTP code, and it is not
   saved as an insufficient-evidence report.
+- **Other provider answers follow the same rule**, because they would answer every incident
+  alike: a redirect (never followed, so check `FABGUARD_LLM_BASE_URL`), 402 (billing or quota),
+  405, 410, 415, 451 and the rest. 408, 409 and 429 are retried as an outage. 413 is the exception
+  that belongs to one incident: its request was too large, so it gets an insufficient-evidence
+  report.
+- **The API key is trimmed of surrounding whitespace.** One that still cannot go in an HTTP header
+  (a line break inside it, a curly quote) stops the worker or `fabguard-evaluate` at start with one
+  line and exit code 2.
 - **A retry resumes from the LangGraph checkpoint.** Nodes that finished are not run again.
 - **Dead-lettering fails the revision and the incident in the same transaction.** The incident then
   accepts a new investigation request. The delivery's `last_error` records why, for example "gave

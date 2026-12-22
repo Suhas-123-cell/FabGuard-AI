@@ -42,7 +42,12 @@ from fabguard.graph import (
     build_langgraph,
     postgres_saver_factory,
 )
-from fabguard.llm import OpenAICompatibleLLM, ScriptedLLM, Usage
+from fabguard.llm import (
+    OpenAICompatibleLLM,
+    ProviderConfigurationError,
+    ScriptedLLM,
+    Usage,
+)
 from fabguard.retrieval import (
     InMemoryRetriever,
     Passage,
@@ -607,26 +612,31 @@ def main() -> None:
             manager = postgres_saver_factory(settings.checkpoint_url)
         except ConfigurationError as exc:
             exit_on_configuration_error("fabguard-evaluate", exc)
-    with manager as saver:
-        if saver is not None:
-            saver.setup()
-        print(
-            json.dumps(
-                run_evaluation(
-                    output_directory=args.output_dir,
-                    provider=args.provider,
-                    model=args.model,
-                    repeats=args.repeats,
-                    input_cost_per_million=args.input_cost_per_million,
-                    output_cost_per_million=args.output_cost_per_million,
-                    checkpointer=saver,
-                    pause_seconds=args.pause_seconds,
-                    base_url=args.base_url,
-                    trace_nodes=settings.trace_nodes,
-                ),
-                indent=2,
+    try:
+        with manager as saver:
+            if saver is not None:
+                saver.setup()
+            print(
+                json.dumps(
+                    run_evaluation(
+                        output_directory=args.output_dir,
+                        provider=args.provider,
+                        model=args.model,
+                        repeats=args.repeats,
+                        input_cost_per_million=args.input_cost_per_million,
+                        output_cost_per_million=args.output_cost_per_million,
+                        checkpointer=saver,
+                        pause_seconds=args.pause_seconds,
+                        base_url=args.base_url,
+                        trace_nodes=settings.trace_nodes,
+                    ),
+                    indent=2,
+                )
             )
-        )
+
+    except ProviderConfigurationError as exc:
+        # A bad key or base URL, or a provider that refuses them: the operator's to fix.
+        exit_on_configuration_error("fabguard-evaluate", ConfigurationError(str(exc)))
 
 
 if __name__ == "__main__":

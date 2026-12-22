@@ -195,6 +195,12 @@ class RuntimeSettings(BaseSettings):
             return None
         return value
 
+    @field_validator("llm_api_key")
+    @classmethod
+    def _trimmed_api_key(cls, value: str | None) -> str | None:
+        # Trimmed here too, so the log redactor is given the key as it is sent.
+        return (value or "").strip() or None
+
     @field_validator("database_url", "checkpoint_database_url")
     @classmethod
     def _usable_database_url(cls, value: str | None) -> str | None:

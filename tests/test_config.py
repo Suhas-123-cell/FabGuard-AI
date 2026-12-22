@@ -410,3 +410,21 @@ def test_a_bare_postgresql_url_uses_the_installed_driver(tmp_path):
 
     database = Database("postgresql://u:p@db.invalid/fabguard", artifact_root=tmp_path)
     assert database.engine.dialect.driver == "psycopg"
+
+
+def test_evaluate_reports_an_unusable_api_key_in_one_line(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from fabguard import evaluate
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FABGUARD_LLM_API_KEY", "gsk_abc\u2019")
+    monkeypatch.setattr(
+        evaluate, "run_evaluation", lambda **kwargs: evaluate.OpenAICompatibleLLM.from_env()
+    )
+    monkeypatch.setattr(sys, "argv", ["fabguard-evaluate", "--provider", "groq"])
+    with pytest.raises(SystemExit) as stopped:
+        evaluate.main()
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("fabguard-evaluate: configuration error:") and "gsk_" not in err

@@ -40,7 +40,10 @@ class TransientLLMError(LLMError):
 
 
 class ProviderConfigurationError(LLMError):
-    """The provider rejected our credentials, model or request (HTTP 400, 401, 403, 404, 422).
+    """The provider rejected our credentials, model, request or setup: an operator's fault.
+
+    Every 3xx and 4xx answer is one, except 408, 409 and 429 (retried as transient) and 413
+    (that one request is too large). An API key that cannot be sent is one too.
 
     Retrying will not help and the incident is not at fault: every incident fails the same way
     until an operator fixes the key, the model name or the request settings (a model without
@@ -338,6 +341,14 @@ class OpenAICompatibleLLM:
     usage: Usage = field(default_factory=Usage)
 
     def __post_init__(self) -> None:
+        # A secret file usually ends in a newline, which http.client refuses in a header.
+        self.api_key = self.api_key.strip()
+        # Anything else it cannot send raised ValueError, read as a malformed provider answer.
+        if not (self.api_key.isascii() and self.api_key.isprintable()):
+            raise ProviderConfigurationError(
+                "FABGUARD_LLM_API_KEY holds a character that cannot be sent in an HTTP header; "
+                "paste the key again as plain ASCII on one line"
+            )
         if self.api_key:
             validate_base_url(self.base_url)
 
@@ -622,7 +633,17 @@ def _exchange(
                 "JSON-schema structured output (response_format json_schema) and accepts the "
                 "request parameters temperature and max_tokens"
             ) from exc
-        raise LLMError(f"provider returned HTTP {exc.code}") from exc
+        if exc.code == 413:
+            # The size of this one request's evidence: the next incident's may well fit.
+            raise LLMError(f"provider returned HTTP {exc.code}") from exc
+        # Everything else (3xx, 402, 405, 410, 415, 451 ...) is about the URL or the account,
+        # so it answers every incident alike.
+        hint = (
+            "redirects are not followed; check FABGUARD_LLM_BASE_URL"
+            if 300 <= exc.code < 400
+            else "check FABGUARD_LLM_BASE_URL and the provider account (billing and access)"
+        )
+        raise ProviderConfigurationError(f"provider returned HTTP {exc.code}: {hint}") from exc
     except (OSError, http.client.HTTPException) as exc:
         # URLError, TimeoutError, ConnectionResetError, IncompleteRead and friends: all
         # network-level, including failures that happen while the body is being read.

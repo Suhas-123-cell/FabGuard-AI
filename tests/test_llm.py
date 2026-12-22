@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from pydantic import BaseModel, ConfigDict
@@ -366,15 +369,77 @@ def test_a_rejected_request_is_a_configuration_error_that_names_the_request_sett
     assert is_configuration_error(caught.value) and is_infrastructure_error(caught.value)
 
 
-@pytest.mark.parametrize("code", [405, 413, 418])
-def test_other_client_errors_stay_a_plain_llm_error(monkeypatch, code):
-    from fabguard import llm
+@contextlib.contextmanager
+def _fake_provider(status: int):
+    """A local provider that answers every POST with ``status`` and records the keys sent."""
+    keys: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            keys.append(self.headers.get("Authorization"))
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(status)
+            self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", keys
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _Answer(BaseModel):
+    ok: bool
+
+
+def _complete(client: OpenAICompatibleLLM):
+    return client.complete(instruction="x", payload={}, response_model=_Answer)
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 402, 405, 406, 410, 411, 415, 418, 421, 431, 451])
+def test_an_answer_every_incident_would_get_is_a_configuration_error(code):
+    """Saved as a domain failure it would become a permanent insufficient-evidence report."""
+    from fabguard.llm import ProviderConfigurationError
+    from fabguard.resilience import is_configuration_error
+
+    with _fake_provider(code) as (url, _), pytest.raises(ProviderConfigurationError) as caught:
+        _complete(OpenAICompatibleLLM(api_key="not-a-real-key", base_url=url))
+    assert f"HTTP {code}" in str(caught.value) and "FABGUARD_LLM_BASE_URL" in str(caught.value)
+    assert is_configuration_error(caught.value)
+
+
+def test_a_request_that_is_too_large_is_the_only_client_error_left_to_the_incident():
     from fabguard.llm import LLMError, ProviderConfigurationError
 
-    monkeypatch.setattr(llm._OPENER, "open", _raising_urlopen(_http_error(code)))
-    with pytest.raises(LLMError) as caught:
-        llm._default_transport("http://provider/v1", {}, b"{}", 5.0)
+    with _fake_provider(413) as (url, _), pytest.raises(LLMError) as caught:
+        _complete(OpenAICompatibleLLM(api_key="not-a-real-key", base_url=url))
     assert not isinstance(caught.value, ProviderConfigurationError)
+
+
+def test_whitespace_around_the_api_key_is_not_sent():
+    from fabguard.llm import ProviderConfigurationError
+
+    with _fake_provider(402) as (url, keys), pytest.raises(ProviderConfigurationError):
+        _complete(OpenAICompatibleLLM(api_key=" not-a-real-key\r\n", base_url=url))
+    assert keys == ["Bearer not-a-real-key"]
+
+
+@pytest.mark.parametrize("key", ["gsk_abc\u2019", "gsk_\u00e9", "gsk_a\nbc", "gsk_a\x00bc"])
+def test_an_api_key_that_cannot_be_sent_is_refused_without_printing_it(key):
+    from fabguard.llm import ProviderConfigurationError
+
+    with pytest.raises(ProviderConfigurationError, match="FABGUARD_LLM_API_KEY") as caught:
+        OpenAICompatibleLLM(api_key=key)
+    assert "gsk_" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
