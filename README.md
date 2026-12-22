@@ -52,8 +52,9 @@ uv run fabguard-evaluate --provider offline --output-dir runs/investigation-eval
 ```
 
 `make help` lists the daily commands; `make lint`, `make test-pg`, `make audit` and `make scan` run
-what CI runs (`make lint` includes mypy on the runtime modules). On a source archive without `.git`
-only its pin check (`make lint-pins`) works; the rest of `make lint` needs a git checkout. The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
+what CI runs (`make lint` includes mypy on the runtime modules). On a source archive without `.git`,
+`make lint-workflows` (actionlint) fails, and so `make lint` does too; its other steps work there.
+The test suite skips the tests that need PostgreSQL or the downloaded data (`make test-pg`
 starts a throwaway pgvector container and runs them). The last command runs the
 10 frozen workflow cases through the LangGraph investigation with a scripted model and writes
 `runs/investigation-eval/metrics.csv`. Add `FABGUARD_TRACE_NODES=true` in front of it to log each
