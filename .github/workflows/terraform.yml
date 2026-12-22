@@ -11,11 +11,14 @@ on:
       # Terraform reads it with file() into the migrate task's ROLE_SQL variable.
       - "deploy/k8s/base/config/runtime_role.sql"
       - ".github/workflows/terraform.yml"
+      # The nodiff job runs `make tf-nodiff`.
+      - "Makefile"
   pull_request:
     paths:
       - "deploy/terraform/**"
       - "deploy/k8s/base/config/runtime_role.sql"
       - ".github/workflows/terraform.yml"
+      - "Makefile"
   workflow_dispatch:
 
 concurrency:
@@ -85,6 +88,20 @@ jobs:
       - name: terraform test (mock providers)
         if: matrix.dir == 'envs/dev'
         run: terraform test
+
+  # What validate and the mock tests cannot see: a resource the real provider would change or
+  # replace on every plan after the first apply. No credentials; the plan step has no network.
+  nodiff:
+    name: no-diff plan of an applied state
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make tf-nodiff
 
   tflint:
     name: tflint

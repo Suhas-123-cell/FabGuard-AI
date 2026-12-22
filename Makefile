@@ -64,7 +64,7 @@ PYTEST_COV := FABGUARD_LLM_PROVIDER=offline uv run pytest -q --cov=fabguard --co
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/mnt" -w /mnt
 
 .PHONY: help setup lint lint-py lint-shell lint-workflows lint-docker lint-pins sync-pins secrets format test test-cov docker-mount-check \
-	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate tf-scan obs-validate
+	test-pg audit build up up-ui-approve up-observability down smoke scan scan-third-party k8s-validate k8s-up tf-validate tf-nodiff tf-scan obs-validate
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -236,6 +236,14 @@ tf-validate: docker-mount-check ## terraform fmt -check, init -backend=false, va
 			terraform -chdir="$$root" validate -no-color; \
 			if [ -d "$$root/tests" ]; then terraform -chdir="$$root" test -no-color; fi; \
 		done'
+
+# The init step downloads the locked aws provider; the plan step runs with no network at all. The
+# work directory is under runs/ (git-ignored, and visible to the Docker VM) and is removed afterwards.
+tf-nodiff: docker-mount-check ## plan the real aws provider against an applied state: Cloud Map must show no changes
+	@mkdir -p runs; \
+	trap '$(DOCKER_RUN) --entrypoint rm $(TERRAFORM_IMAGE) -rf runs/tf-nodiff' EXIT; \
+	$(DOCKER_RUN) --entrypoint sh $(TERRAFORM_IMAGE) $(TF_DIR)/nodiff/check.sh init runs/tf-nodiff && \
+	$(DOCKER_RUN) --network none --entrypoint sh $(TERRAFORM_IMAGE) $(TF_DIR)/nodiff/check.sh plan runs/tf-nodiff
 
 # Trivy uses the checks built into its release, not a download, so the result is fixed by the pin.
 tf-scan: docker-mount-check ## tflint, Checkov and Trivy config on deploy/terraform, as terraform.yml runs them

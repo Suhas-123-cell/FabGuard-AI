@@ -804,11 +804,13 @@ validated. It has never been applied to an AWS account.
   writes a CycloneDX SBOM and a GitHub provenance attestation for the pushed digest, runs the
   migration task, rolls out, smoke-tests `/livez` and `/readyz` through the ALB, and rolls back to
   the previous task-definition revisions if that fails.
-- **`terraform.yml`** runs fmt, validate, a mock-provider `terraform test` of `envs/dev`, tflint,
-  Checkov and Trivy config with no credentials. It never plans or applies against an account.
+- **`terraform.yml`** runs fmt, validate, a mock-provider `terraform test` of `envs/dev`,
+  `make tf-nodiff`, tflint, Checkov and Trivy config with no credentials. It never plans or applies
+  against an account.
 
 ```bash
 make tf-validate                                   # fmt -check, init -backend=false, validate, both roots, then terraform test in envs/dev (in Docker)
+make tf-nodiff                                     # the real aws provider against a hand-written applied state of the Cloud Map resources: no changes (in Docker)
 make tf-scan                                       # tflint, Checkov, then Trivy config (HIGH and CRITICAL), from the images terraform.yml pins (in Docker)
 ```
 

@@ -553,6 +553,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | clean, both roots valid |
 | Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 16 runs pass |
+| No-diff plan | `make tf-nodiff` (also a job of `terraform.yml`): the locked aws provider plans the Cloud Map namespace and service against a hand-written applied state, with `-refresh=false` and no network | no changes; the control with an empty `health_check_custom_config {}` forces replacement |
 | Lint | `make tf-scan`, first step: `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
 | Policy scan | `make tf-scan`, second step: Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
 | Misconfiguration scan | `make tf-scan`, third step: `trivy config --severity HIGH,CRITICAL` with the checks built into Trivy 0.77.0 | 0 findings |
@@ -593,6 +594,11 @@ What each of these can and cannot see:
   AWS. IAM policy documents are data sources, which the mock replaces, so their content is not
   tested here; the test reads the lists that the `iam` module puts into them (`secret_arns`, the
   repositories the execution role may pull from) through module outputs instead.
+- **The no-diff plan covers two resources.** `validate` and the mock apply cannot see a resource
+  that the provider would change on every later plan; an empty `health_check_custom_config {}` on
+  the Cloud Map service did exactly that. `nodiff/check.sh` plans the namespace and service against
+  the state the provider's Read would store, written by hand from its source, not taken from AWS.
+  No other resource is checked this way.
 - **An offline plan of an earlier revision was rendered**, before `allow_plain_http` existed (a
   repeat without a certificate needs `-var allow_plain_http=true`; the variable adds no resource).
   `terraform plan` on `envs/dev` with mock

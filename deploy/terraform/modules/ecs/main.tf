@@ -268,7 +268,13 @@ resource "aws_service_discovery_service" "api" {
     }
   }
 
-  health_check_custom_config {}
+  # ECS reports task health to Cloud Map. The block forces replacement, and an empty one is not sent
+  # to AWS and reads back as absent, so every later plan would replace the service (which AWS
+  # refuses while tasks are registered). failure_threshold is deprecated (AWS always uses 1), so
+  # validate prints a warning, but it is what keeps the block in state. `make tf-nodiff` checks this.
+  health_check_custom_config {
+    failure_threshold = 1
+  }
 }
 
 # --- Security groups -------------------------------------------------------------------------------
