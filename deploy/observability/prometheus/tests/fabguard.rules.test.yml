@@ -348,9 +348,9 @@ tests:
         alertname: FabGuardInfrastructureErrors
         exp_alerts:
           - exp_labels: {severity: warning}
-            exp_annotations:
+            exp_annotations: &infrastructure_errors
               summary: "The worker keeps hitting provider or database errors"
-              runbook: "An LLM provider or database connection error does not spend an attempt: the delivery goes back to the queue and is retried (every 15s at most), so nothing finishes until the cause clears and failed/dead stay at zero meanwhile. A delivery released 50 times is dead-lettered (no report; the revision and incident fail) and then shows as dead, which FabGuardInvestigationsFailing watches. The worker keeps retrying in its own process; after five minutes of nothing but these errors it exits 1 and the orchestrator restarts it. Search the worker logs for \"worker result outcome=infrastructure_error\" and the error class before it: a bad or expired FABGUARD_LLM_API_KEY, an unreachable provider (egress, DNS, outage) or an unreachable database. FabGuardReadinessFailing tells the database case apart."
+              runbook: "An LLM provider or database connection error does not spend an attempt: the delivery goes back to the queue and is retried (after 15s, or 300s for a rejected key or model), so nothing finishes until the cause clears and failed/dead stay at zero meanwhile. A delivery released 50 times is dead-lettered (no report; the revision and incident fail) and then shows as dead, which FabGuardInvestigationsFailing watches. The worker keeps retrying in its own process; after five minutes of nothing but these errors it exits 1 and the orchestrator restarts it (with a rejected key and little queued work it may not: an idle poll between retries resets the count). The alert looks back 6 minutes and waits 10, so it clears about 6 minutes after the last error. Search the worker logs for \"worker result outcome=infrastructure_error\" and the error class before it: a bad or expired FABGUARD_LLM_API_KEY, an unreachable provider (egress, DNS, outage) or an unreachable database. FabGuardReadinessFailing tells the database case apart."
       - eval_time: 20m
         alertname: FabGuardInvestigationsFailing
         exp_alerts: []
@@ -364,6 +364,110 @@ tests:
         values: "0+5x30"
     alert_rule_test:
       - eval_time: 25m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+
+  - interval: 15s
+    name: a 2 minute burst of infrastructure errors that stops never fires
+    input_series:
+      # An error every 15 s for 2 minutes, then none.
+      - series: 'fabguard_investigations_total{outcome="infrastructure_error"}'
+        values: "0x3 1+1x8 9x100"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts: []
+
+  - interval: 15s
+    name: one infrastructure error per configuration retry keeps the alert firing
+    input_series:
+      # A rejected key or model is retried every 300 s (CONFIGURATION_DELAY_SECONDS); 315 s apart
+      # here, to leave room for the poll and the refused call.
+      - series: 'fabguard_investigations_total{outcome="infrastructure_error"}'
+        values: "0x3 1x20 2x20 3x20 4x20 5x20 6x20 7x20 8x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 15m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 16m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 21m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 25m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 26m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 31m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 36m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 40m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+
+  - interval: 15s
+    name: a sustained outage fires and clears within 7 minutes of the last error
+    input_series:
+      # An error every 15 s for 20 minutes, then none.
+      - series: 'fabguard_investigations_total{outcome="infrastructure_error"}'
+        values: "0x3 1+1x79 80x80"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 20m
+        alertname: FabGuardInfrastructureErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *infrastructure_errors
+      - eval_time: 27m
         alertname: FabGuardInfrastructureErrors
         exp_alerts: []
 

@@ -134,20 +134,26 @@ groups:
             then: they are released without spending an attempt and show as
             outcome="infrastructure_error" (see FabGuardInfrastructureErrors).
 
+      # The window has to be longer than the 300 s after which the worker retries a rejected key or
+      # model (CONFIGURATION_DELAY_SECONDS), or one refused delivery never keeps the rule true for
+      # `for`. It also has to be short: the alert waits 10 minutes, so errors that stop within 4
+      # minutes never fire, and it clears about 6 minutes after the last one.
       - alert: FabGuardInfrastructureErrors
-        expr: sum(rate(fabguard_investigations_total{outcome="infrastructure_error"}[10m])) > 0
+        expr: sum(rate(fabguard_investigations_total{outcome="infrastructure_error"}[6m])) > 0
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: "The worker keeps hitting provider or database errors"
           runbook: >-
             An LLM provider or database connection error does not spend an attempt: the delivery goes
-            back to the queue and is retried (every 15s at most), so nothing finishes until the cause
+            back to the queue and is retried (after 15s, or 300s for a rejected key or model), so nothing finishes until the cause
             clears and failed/dead stay at zero meanwhile. A delivery released 50 times is
             dead-lettered (no report; the revision and incident fail) and then shows as dead, which
             FabGuardInvestigationsFailing watches. The worker keeps retrying in its own process;
             after five minutes of nothing but these errors it exits 1 and the orchestrator
-            restarts it. Search the worker logs for "worker result outcome=infrastructure_error"
+            restarts it (with a rejected key and little queued work it may not: an idle poll between retries
+            resets the count). The alert looks back 6 minutes and waits 10, so it clears about 6 minutes after the
+            last error. Search the worker logs for "worker result outcome=infrastructure_error"
             and the error class before it: a bad or expired FABGUARD_LLM_API_KEY, an unreachable provider
             (egress, DNS, outage) or an unreachable database. FabGuardReadinessFailing tells the
             database case apart.

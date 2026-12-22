@@ -53,7 +53,7 @@ things to check.
 | `FabGuardHighLatencyP95` | API p95 above 1s for 10m (non-probe routes), with at least 0.05 requests/s | warning |
 | `FabGuardAuthFailures` | the API answered 401 or 403 more than 0.2 times a second (12 a minute) for 5m. The API has no rate limit or lockout, so this is the only sign of token guessing | warning |
 | `FabGuardInvestigationsFailing` | `failed` or `dead` investigations above about 3 per 10m for 5m | warning |
-| `FabGuardInfrastructureErrors` | the worker released work as `infrastructure_error` (LLM provider or database unreachable, no attempt spent) for 10m | warning |
+| `FabGuardInfrastructureErrors` | the worker released work as `infrastructure_error` (LLM provider or database unreachable, or a rejected key or model; no attempt spent) in the last 6 minutes, for 10m: errors that stop within 4 minutes never fire, one per 300 s retry keeps it firing, and it clears about 6 minutes after the last one | warning |
 | `FabGuardWorkerStalled` | the worker has not completed a poll or graph-node step for 5m (its own `/livez` is 503 from 3m) | critical |
 | `FabGuardDeliveriesBacklogGrowing` | pending above zero and above its value 15m earlier, for 15m | warning |
 | `FabGuardDeliveriesNotDraining` | the backlog never reached zero in 30m | warning |
