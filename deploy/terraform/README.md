@@ -565,7 +565,7 @@ commit each result was observed on, and the GitHub run of the same checks, are i
 | Check | Command | Result |
 |---|---|---|
 | Format and schema | `make tf-validate` (fmt, then init and validate for `bootstrap/` and `envs/dev`) | both roots valid; `envs/dev` warns that `failure_threshold` is deprecated (see `modules/ecs`) |
-| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 17 runs pass |
+| Mock apply | `terraform test` in `envs/dev` (part of `make tf-validate` and of `terraform.yml`) | 19 runs pass |
 | No-diff plan | `make tf-nodiff` (also a job of `terraform.yml`): the locked aws provider plans the Cloud Map namespace and service against a hand-written applied state, with `-refresh=false` and no network | no changes; the control with an empty `health_check_custom_config {}` forces replacement |
 | Lint | `make tf-scan`, first step: `tflint --init && tflint --recursive` in `deploy/terraform` | no issues |
 | Policy scan | `make tf-scan`, second step: Checkov, `--framework terraform` | 445 passed, 0 failed, 29 skipped |
@@ -582,9 +582,10 @@ What each of these can and cannot see:
   first real apply.
 - **The mock apply closes part of that gap.** `envs/dev/tests/wiring.tftest.hcl` applies the whole
   root against mock providers, so every computed attribute has a value and those expressions run.
-  It fails on the output bug above. Its 17 runs cover:
+  It fails on the output bug above. Its 17 runs, and 2 in
+  `iam_inputs.tftest.hcl`, cover:
   - the deploy role's `sub` condition with `github_oidc_subject_repository` set, and
-    `job_workflow_ref` unchanged by it;
+    `job_workflow_ref` unchanged by it; a value without IDs, or naming another repository, refused;
   - the defaults: the `roles` container pulls the pinned psql image from the mirror by digest, the
     seed task is not root, one plain-HTTP listener, no LLM key secret, the worker on `FARGATE`;
   - `mirror_database_client_image = false` (psql from Docker Hub), and `enable_services = true`
