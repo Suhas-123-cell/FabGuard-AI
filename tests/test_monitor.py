@@ -309,3 +309,15 @@ def test_sigterm_names_the_alarms_not_submitted_as_ctrl_c_does(tmp_path):
             process.stdin.close()
     assert process.returncode == 0, err.read_text()
     assert "alarm not submitted before exit; submit" in err.read_text()
+
+
+def test_a_baseline_that_is_too_short_is_a_usage_error(monkeypatch, capsys, tmp_path):
+    from fabguard import monitor
+
+    monkeypatch.chdir(tmp_path)  # no .env here
+    monkeypatch.setattr(sys, "argv", ["fabguard-monitor", "-", "--baseline-seconds", "20"])
+    with pytest.raises(SystemExit) as stopped:
+        monitor.main()
+    assert stopped.value.code == 2
+    last = capsys.readouterr().err.strip().splitlines()[-1]
+    assert last.startswith("fabguard-monitor: error: --baseline-seconds is too short: need 120")

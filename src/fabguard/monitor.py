@@ -425,9 +425,12 @@ def main() -> None:
         if args.source == "-"
         else read_wav(args.source, args.channel)
     )
-    monitor = Monitor(
-        baseline_seconds=args.baseline_seconds, modality=args.modality, source=args.machine
-    )
+    try:
+        monitor = Monitor(
+            baseline_seconds=args.baseline_seconds, modality=args.modality, source=args.machine
+        )
+    except InsufficientBaseline as exc:
+        parser.error(f"--baseline-seconds is too short: {exc}")
     events = run(chunks, monitor, output_directory=args.output_dir, submit=submit)
     # A service manager, docker stop and timeout all send SIGTERM: end the way Ctrl-C does.
     previous = signal.signal(signal.SIGTERM, signal.default_int_handler)

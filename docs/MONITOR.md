@@ -17,8 +17,9 @@ ffmpeg -loglevel error -f avfoundation -i ":0" -ac 1 -ar 48000 -f s16le - \
 uv run fabguard-monitor recording.wav --channel 0      # a recorded file instead
 ```
 
-Stop the monitor with Ctrl-C or SIGTERM (a service stop, `docker stop`): either
-way it warns about each alarm not yet submitted and names its artifact.
+The baseline needs at least 120 windows, which is 60.5 seconds; a shorter `--baseline-seconds` is
+refused with exit code 2. Stop the monitor with Ctrl-C or SIGTERM (a service stop, `docker stop`):
+either way it warns about each alarm not yet submitted and names its artifact.
 
 Let the fan run normally until the `commissioned` line, then change it: a fold of paper taped to
 the guard so the blades flick it, or a different speed. Keep fingers clear of the blades.
