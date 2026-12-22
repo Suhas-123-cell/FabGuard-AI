@@ -20,6 +20,18 @@ and [DESIGN_SPEC.md](DESIGN_SPEC.md). Per-layer detail lives next to the code:
 [deploy/observability/README.md](../deploy/observability/README.md) and
 [deploy/terraform/README.md](../deploy/terraform/README.md).
 
+Contents:
+
+- [Runtime architecture](#runtime-architecture) and [delivery architecture](#delivery-architecture)
+- [Verification at a glance](#verification-at-a-glance), with [Last verified](#last-verified)
+- [Container image](#container-image), [Docker Compose](#docker-compose)
+- [Continuous integration](#continuous-integration), [Release](#release)
+- [Observability](#observability), [Kubernetes](#kubernetes), [AWS (Terraform)](#aws-terraform)
+- [Security and supply chain](#security-and-supply-chain): [database roles](#database-roles),
+  [approval identity](#approval-is-attributed-to-a-token-not-to-a-person),
+  [model file](#model-file-trust-boundary), [GitHub settings](#github-settings)
+- [Runbook](#runbook) per alert, and [Not here](#not-here)
+
 ## Runtime architecture
 
 One Dockerfile with two targets builds the images that run every process (`slim` for the API, worker and init, `runtime` for the UI and monitor; see [Container image](#container-image)); the command is chosen per service.
@@ -104,10 +116,7 @@ flowchart LR
   ghcr -.->|"image reference"| k8s["Kubernetes overlays<br/>(local run on kind;<br/>production is a sketch)"]
 ```
 
-`release.yml` pushes both image targets by digest only, Trivy-scans each platform's manifest of both,
-runs them on amd64 and arm64, smoke-tests the pair on amd64 in the roles Compose gives them, and only
-then applies the release tags and the attestations.
-`deploy-aws.yml` builds its own `linux/amd64` image, scans it with Trivy and runs it, and only then
+The release steps are under [Release](#release). `deploy-aws.yml` builds its own `linux/amd64` image, scans it with Trivy and runs it, and only then
 pushes it to ECR, writes an SBOM of it and a GitHub provenance attestation for the pushed digest; it
 does not pull the GHCR image, so the release's attestation does not describe what runs on ECS.
 `release.yml` has run for a pre-release; `deploy-aws.yml` has never run (see [Not here](#not-here)).
@@ -308,7 +317,8 @@ digest (python 3.12 slim-bookworm, uv 0.11.16).
   third-party `tests/` directories pruned. `apt-get upgrade` runs so that fixable Debian CVEs in
   the pinned base are patched at build time.
 - **User and filesystem.** User and group `10001:10001`, no home, no shell, app code owned by
-  root, only `/app/runs` writable. It works with a read-only root filesystem.
+  root, only `/app/runs` writable: writes to `/app/x` and `/opt/venv/x` fail with permission denied
+  inside the image and `/app/runs/x` succeeds. It works with a read-only root filesystem.
 - **Labels and health checks.** OCI labels take `VERSION`, `REVISION` and `CREATED` build
   arguments. The images have no `HEALTHCHECK` of their own, because each runs several different
   commands; Compose, Kubernetes and ECS define the check per service.
@@ -335,21 +345,19 @@ docker save fabguard-ai:local-slim -o runs/image-slim.tar && make scan SCAN_TAR=
 make audit                      # pip-audit of the locked runtime dependencies
 ```
 
-**Status: run.** Both targets built, hadolint reports nothing, `make audit` finds no known
-vulnerabilities, and `make scan` was clean on `fabguard-ai:local` and on `fabguard-ai:local-slim`
-(Last verified). CI built both linux/amd64 images, ran `scripts/check_images.sh` on them and its Trivy
-job gated both (Last verified).
+**Status: run.** Both targets built, on the laptop and in CI (linux/amd64); hadolint,
+`scripts/check_images.sh`, `make audit` and the Trivy gate on both images passed
+([Last verified](#last-verified)).
 
 **What the gate does not say.** `make scan` and the CI scan job pass `--ignore-unfixed`, so they
 fail only on CRITICAL or HIGH findings that already have a fixed version; "clean" means exactly
 that. Without the filter, Trivy 0.77.0 reports CRITICAL and HIGH findings on the local arm64
-`runtime` image, and the same on `slim` (the Debian layer is shared), none with a fix in Debian 12;
-the counts are in [Last verified](#last-verified). CRITICAL: `libsqlite3-0`
-CVE-2025-7458 and `zlib1g` CVE-2023-45853, and HIGH findings in the Kerberos libraries (15 each in
+`runtime` image, and the same on `slim` (the Debian layer is shared), none with a fix in Debian 12.
+The two CRITICAL ones are in the table below. The HIGH ones are in the Kerberos libraries (15 each in
 four packages), `libsqlite3-0` (5), `dpkg`, `gzip`, `libacl1`, `libncursesw6`, `libtinfo6`,
-`libsystemd0`, `libudev1`, `ncurses-base`, `ncurses-bin` and `perl-base`. The number depends on the
-database date; this breakdown is from the run in Last verified. They come from the Debian base layer, not from the Python dependencies (pip-audit
-reports none). Nothing is suppressed in a `.trivyignore`, so the gate rechecks them whenever
+`libsystemd0`, `libudev1`, `ncurses-base`, `ncurses-bin` and `perl-base`. The counts move with the
+database date; they and this breakdown are from the run in [Last verified](#last-verified). The
+findings come from the Debian base layer, not from the Python dependencies (pip-audit reports none). Nothing is suppressed in a `.trivyignore`, so the gate rechecks them whenever
 Debian ships a fix. No package was removed to shrink the list.
 
 **The upstream images are scanned, not gated.** The stack also runs four images this repository
@@ -385,8 +393,6 @@ release: a crash in `ImageMath` integer divide and modulo. pillow is there only 
 matplotlib and fastembed, and nothing installed outside Pillow calls `ImageMath`. This is a
 reachability argument from reading the sources, not a proof. The four orjson advisories ignored
 before it are gone: langsmith 0.18.0 uses `meteorjson`, and orjson is no longer in the lock.
-`/app/x` and
-`/opt/venv/x` writes fail with permission denied inside the image; `/app/runs/x` succeeds.
 
 Not done: the amd64 images were built and run only by GitHub Actions, never on this machine
 (aarch64); no CVE scan beyond Trivy's vulnerability scanner; the `apt-get upgrade` layer makes the image depend on the Debian archive on the build date,
@@ -462,8 +468,8 @@ API, worker and UI each connect as their own role, none is a superuser, none can
 create a table, truncate or delete, only the API role can insert approvals and tickets and nobody
 can update them; the owner recorded every migration in `schema_migrations`), every alert rule
 loaded and evaluating (it waits for each
-rule group's first evaluation instead of reading the rules once), every dashboard query and the
-Grafana datasource. It tears the project down, volumes included, and dumps logs on
+rule group's first evaluation, because Prometheus has not evaluated every group when it first
+answers), every dashboard query and the Grafana datasource. It tears the project down, volumes included, and dumps logs on
 failure. **It does not exercise the detector.** No model or dataset exists on a fresh clone, so the
 evidence artifact is a 10-second synthetic recording run through the real `replay_recording()` with
 a throwaway healthy-reference detector. Everything after the detector is the real code; the result
@@ -471,13 +477,9 @@ says nothing about detection quality.
 
 **Status: run.** The smoke test passed locally, with and without `SMOKE_CHAOS=1`, and in the CI
 smoke job on a GitHub-hosted Linux runner (amd64); the check counts and the commit are in
-[Last verified](#last-verified). These are single runs, not a repeat series. The test polls the
-rule list until every rule reports health `ok`, because Prometheus has not evaluated every rule
-group when it first answers. Alertmanager's delivery is checked for a synthetic alert posted to it, and the
-`SMOKE_CHAOS=1` phase checks that Prometheus's own rule firing reaches the webhook (see
-[Observability](#observability)). Plain `make smoke` leaves that phase out; the CI job sets
-`SMOKE_CHAOS=1`. A worker stopped by hand on the same stack exited 0, and `FabGuardWorkerDown`
-fired and reached the webhook (Last verified). Not covered: a Linux developer host with a bind-mounted `runs/` (the
+[Last verified](#last-verified). These are single runs, not a repeat series. Plain `make smoke`
+leaves the outage phase out; the CI job sets `SMOKE_CHAOS=1` (what that phase shows is under
+[Observability](#observability)). A worker stopped by hand on the same stack exited 0. Not covered: a Linux developer host with a bind-mounted `runs/` (the
 Linux uid case was simulated on a VM-local directory owned by uid 1001), `docker compose up
 --no-build` against a registry image, and a browser session against the UI (it was driven through
 Streamlit's `AppTest` and the replay command inside the container).
@@ -513,7 +515,7 @@ pull-request run. Jobs:
 | `image` | Buildx build of both Dockerfile targets (`runtime` and `slim`), linux/amd64, GitHub Actions layer cache, `scripts/check_images.sh` on the pair, both saved as artifacts | `make build`, `docker build --target slim`, `scripts/check_images.sh` |
 | `scan` | Trivy 0.77.0 on the `runtime` image: SARIF to code scanning (not for fork PRs), then fail on fixable CRITICAL/HIGH; the same gate on the `slim` image | `make scan`, `make scan SCAN_TAR=...` |
 | `scan-third-party` | Trivy on each of the four upstream images pinned in `compose.yaml` (one matrix leg per image): the counts go to the job summary and the findings to code scanning. Advisory: it does not fail on findings and is not a required check | `make scan-third-party` |
-| `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery | `SMOKE_CHAOS=1 make smoke` |
+| `smoke` | loads both images and runs `scripts/smoke_test.sh` with `SMOKE_CHAOS=1`: the end-to-end path, then a PostgreSQL outage and recovery. The outage phase takes about 3 minutes (its alert waits 1) and runs on every push and pull request | `SMOKE_CHAOS=1 make smoke` |
 
 **The coverage total is uneven.** By lines, the API, worker, storage, graph, retrieval,
 observability and configuration modules are each above 90%. The least covered, measured with
@@ -544,19 +546,15 @@ Every recipe runs under bash with `set -euo pipefail`. The flags are part of `SH
 on past a failed command, or if the Docker mount check needs `CI` to be set; `make lint` and the CI
 `lint` job run it.
 
-The database-outage phase takes about 3 minutes (its alert waits 1) and runs in the `smoke` job
-on every push and pull request.
-
 mypy checks the runtime modules, not the whole tree: `follow_imports = "silent"` and
 `ignore_missing_imports` keep it to FabGuard's own code, and the tests, `app.py` and the training
 and evaluation modules are not in its file list.
 
-**Status: run on GitHub.** `ci.yml` ran on a pushed `main` commit and every job
-passed (the run, the commit and the numbers are in [Last verified](#last-verified)): the amd64 build
-of both image targets and its artifact hand-off to `scan` and `smoke`, the Trivy gate on both, the
-Compose smoke job and the PostgreSQL test job. actionlint (with shellcheck) is also clean on every
-workflow, and the commands above were run locally. A newer push cancels a superseded pull-request
-run, which was not exercised.
+**Status: run on GitHub.** Every job of `ci.yml` passed on a pushed `main` commit, the artifact
+hand-off from `image` to `scan` and `smoke` included (the run, the commit and the numbers are in
+[Last verified](#last-verified)). actionlint (with shellcheck) is also clean on every workflow, and
+the commands above were run locally. The cancelling of a superseded pull-request run was not
+exercised.
 
 ## Release
 
@@ -602,11 +600,8 @@ gh attestation verify --repo Suhas-123-cell/FabGuard-AI \
 ```
 
 **Status: run**, as a pre-release. The rehearsal and then the tag `v0.1.0-rc.1` both ran green
-on GitHub ([Last verified](#last-verified)): the arm64 build under QEMU, the SBOM and provenance,
-the per-platform manifest lookup, the scans, the runs on both architectures, the amd64 smoke
-test of the pushed digests, the tags, both attestations and `gh release create`. From the laptop the
-images pull without credentials, pass `scripts/check_images.sh`, carry the version and commit
-labels, and `gh attestation verify` accepts both digests. Not done: a final version (`v0.1.0`
+on GitHub, every step above that applies to each; the published images were then pulled and checked
+from the laptop, both attestations included ([Last verified](#last-verified)). Not done: a final version (`v0.1.0`
 has not been tagged, so `0.1` and `latest` do not exist), a second release (so nothing shows how
 an upgrade between two published versions behaves), and any enforcement: consumers can verify an
 attestation, and nothing in this repository requires it before a deploy.
@@ -642,8 +637,7 @@ shown to reject a bad metric and a bad label.
 only the `Watchdog` (which always fires) was active on a healthy stack, every dashboard query
 evaluated, and Grafana served the provisioned dashboard. Every alert has promtool unit tests (a
 series that must fire and one that must not). Two also fired for real. `FabGuardDatabaseUnreachableFromApi`
-goes pending, then firing, reaches Alertmanager and the webhook, and resolves after PostgreSQL comes
-back, in the `SMOKE_CHAOS=1` phase of the smoke test, which the CI smoke job runs on every push
+fires, reaches the webhook and resolves after PostgreSQL comes back, in the `SMOKE_CHAOS=1` phase of the smoke test, which the CI smoke job runs on every push
 (Last verified). `FabGuardWorkerDown` fired 141 s after the worker was stopped by hand on the
 smoke stack, reached the webhook, and resolved after the worker was started again (Last
 verified; one run, by hand, not part of the smoke test). `Watchdog` fires on every stack and the smoke test requires it. The other 13 rules
@@ -683,9 +677,7 @@ scraped after each restart. A process that dies within seconds of starting never
 also fires when the target goes down and comes back three times. Both counts are a floor, not the
 number of restarts.
 
-Alertmanager runs, and the smoke test checks that Prometheus has discovered it and that a
-synthetic alert handed to Alertmanager reaches the `alert-sink` webhook. The receiver is that local
-sink, so nothing leaves the machine and **no person is notified**: an e-mail, Slack or PagerDuty
+Alertmanager's only receiver is the local `alert-sink` webhook, so nothing leaves the machine and **no person is notified**: an e-mail, Slack or PagerDuty
 target needs credentials this repository cannot ship. Alerts are visible in Prometheus, Alertmanager
 and Grafana. Logs are JSON on stdout with no aggregation. Grafana was checked through its HTTP API,
 not a browser.
@@ -729,8 +721,10 @@ repository **by digest**, which is what the release scans, tests and attests; a 
 CRITICAL finding (removing `readOnlyRootFilesystem` from a copy of the API Deployment made it fail).
 
 `k8s.yml` validates the manifests and then, on a kind cluster on the runner, installs the local
-overlay with `deploy.sh`, checks probes, roles and the two-image upgrade, and runs three tests
-that break something on purpose: `rollout-test.sh` (an API restart under load must drop no
+overlay with `deploy.sh` (the migration Job, the roles Job, then the Deployments), checks the probes
+of the API and the worker, checks that each workload logs in with its own data-only role, runs the
+upgrade that moves the migration Job, the API and the worker to a new `slim` tag and the UI to a new
+`runtime` tag, and runs three tests that break something on purpose: `rollout-test.sh` (an API restart under load must drop no
 request), `outage-test.sh` (PostgreSQL away for a minute: the worker must retry in its own
 process, reach the database again and not restart) and `monitoring-test.sh` (with the example
 Prometheus installed, a rollout stuck on an image that does not exist must leave the old pods as
@@ -739,10 +733,7 @@ the only scrape targets and raise neither Down alert).
 **Status.** `make k8s-validate` is **run** (Last verified): base, local and production render and pass
 kubeconform against Kubernetes 1.34 schemas (27 resources each; the monitoring example renders 7).
 The local overlay is **run** on kind (v0.33.0) by `k8s.yml` on a GitHub runner, on every push that
-touches the manifests, the source, the image or the alert rules: `deploy.sh` (the migration Job,
-the roles Job, then the Deployments), the probes of the API and the worker, the check that each
-workload logs in with its own data-only role, the upgrade that moves the migration Job, the API
-and the worker to a new `slim` tag and the UI to a new `runtime` tag, and the three fault tests
+touches the manifests, the source, the image or the alert rules, with every step and fault test
 above. The latest run and its numbers are in [Last verified](#last-verified). That job does not
 replay a recording to an approved ticket and does not test the NetworkPolicy flows, the Pod
 Security rejection, the HPA or SIGTERM; those were checked by hand on a laptop kind cluster on an
@@ -897,7 +888,7 @@ access logs, single-AZ database by default, no staging or production environment
 | Non-root uid 10001, read-only root, caps dropped, no-new-privileges, limits | image, Compose, Kubernetes, ECS | run in Compose and kind; ECS validated |
 | Secret scanning of full history | gitleaks, `make secrets`, pre-commit | run locally, no leaks in the full history (Last verified); seven historical `generic-api-key` false positives (six dummy test tokens, one docstring) and the README's published `insecure-local-*` curl tokens allowlisted in `.github/gitleaks.toml` |
 | Dependency audit | `make audit` (pip-audit) | run: no known vulnerabilities, one pillow advisory ignored with a stated reason |
-| Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix; 2 CRITICAL and 77 HIGH unfixed Debian findings remain in the local image (Last verified, [Container image](#container-image)) |
+| Image vulnerability gate | `make scan` (Trivy, `--ignore-unfixed`, CRITICAL/HIGH), and the CI `scan` job | run locally and on GitHub: no *fixable* CRITICAL/HIGH. The gate ignores findings without a fix, and CRITICAL and HIGH Debian findings of that kind remain ([Container image](#container-image)) |
 | Upstream image scan | `make scan-third-party` and the CI job of that name: Trivy on the pgvector, Prometheus, Alertmanager and Grafana digests pinned in `compose.yaml` | run locally and on GitHub; **advisory, not a gate**. All four carry fixable CRITICAL/HIGH findings with no newer pin to move to (Last verified, [Container image](#container-image)) |
 | Dockerfile and workflow lint | hadolint, actionlint, shellcheck | run |
 | Terraform and Kubernetes policy scan | Checkov, Trivy config, kubeconform, Pod Security `restricted` | Checkov and Trivy config run locally and Checkov again by `terraform.yml` (0 failed checks; Trivy config 0 HIGH/CRITICAL; Last verified); kubeconform run; Pod Security enforcement run on kind (an earlier revision) |
