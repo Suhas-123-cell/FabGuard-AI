@@ -278,17 +278,31 @@ tests:
       - eval_time: 16m
         alertname: FabGuardWorkerStalled
         exp_alerts:
-          - exp_labels: {severity: critical, job: fabguard-worker}
-            exp_annotations:
+          - exp_labels: {severity: critical, job: fabguard-worker, instance: "worker:9100"}
+            exp_annotations: &worker_stalled
               summary: "The worker has not completed a poll or graph-node step for over 5 minutes"
               runbook: "The process answers scrapes but its poll loop is not moving (for example after a database restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes without a poll. Kubernetes (liveness probe) and ECS (container health check) replace the worker on that; Docker Compose only marks the container unhealthy and never restarts it, so there run `docker compose restart worker`. If it keeps stalling, read the worker logs around the last \"worker result\" line. The queue is durable and nothing is lost."
       - eval_time: 20m
         alertname: FabGuardWorkerStalled
         exp_alerts:
-          - exp_labels: {severity: critical, job: fabguard-worker}
+          - exp_labels: {severity: critical, job: fabguard-worker, instance: "worker:9100"}
             exp_annotations:
               summary: "The worker has not completed a poll or graph-node step for over 5 minutes"
               runbook: "The process answers scrapes but its poll loop is not moving (for example after a database restart or a hung LLM call). The worker's own /livez has been returning 503 since 3 minutes without a poll. Kubernetes (liveness probe) and ECS (container health check) replace the worker on that; Docker Compose only marks the container unhealthy and never restarts it, so there run `docker compose restart worker`. If it keeps stalling, read the worker logs around the last \"worker result\" line. The queue is durable and nothing is lost."
+
+  - interval: 1m
+    name: a wedged worker is not hidden by a healthy one beside it
+    input_series:
+      - series: 'fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker", instance="a:9100"}'
+        values: "0x30"
+      - series: 'fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker", instance="b:9100"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FabGuardWorkerStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: fabguard-worker, instance: "a:9100"}
+            exp_annotations: *worker_stalled
 
   - interval: 1m
     name: probe traffic alone never fires the 5xx or latency alerts, even when readiness is failing

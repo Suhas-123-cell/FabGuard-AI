@@ -1061,7 +1061,7 @@
         "type": "prometheus",
         "uid": "fabguard-prometheus"
       },
-      "description": "Age of fabguard_worker_last_poll_timestamp_seconds: the poll loop or a graph-node boundary last made progress this long ago. The worker's /livez turns 503 at 180s with default settings.",
+      "description": "Age of fabguard_worker_last_poll_timestamp_seconds: the poll loop or a graph-node boundary last made progress this long ago, one line per worker. The worker's /livez turns 503 at 180s with default settings.",
       "gridPos": {
         "x": 16,
         "y": 28,
@@ -1074,11 +1074,11 @@
             "type": "prometheus",
             "uid": "fabguard-prometheus"
           },
-          "expr": "time() - max(fabguard_worker_last_poll_timestamp_seconds)",
+          "expr": "time() - fabguard_worker_last_poll_timestamp_seconds",
           "refId": "A",
           "editorMode": "code",
           "range": true,
-          "legendFormat": "seconds since last poll"
+          "legendFormat": "{{instance}}"
         }
       ],
       "fieldConfig": {

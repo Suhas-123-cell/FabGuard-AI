@@ -159,9 +159,10 @@ groups:
             database case apart.
 
       # 180 s is the quiet spell after which the worker's own /livez answers 503 (run deadline + 60 s
-      # at the default deadline); with `for: 2m` the alert fires 5 minutes after the last beat.
+      # at the default deadline); with `for: 2m` the alert fires 5 minutes after the last beat. One alert
+      # per series: a max over replicas would hide a wedged worker behind a healthy one.
       - alert: FabGuardWorkerStalled
-        expr: time() - max by (job) (fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker"}) > 180
+        expr: time() - fabguard_worker_last_poll_timestamp_seconds{job="fabguard-worker"} > 180
         for: 2m
         labels: {severity: critical}
         annotations:

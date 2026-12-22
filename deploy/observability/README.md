@@ -54,7 +54,7 @@ things to check.
 | `FabGuardAuthFailures` | the API answered 401 or 403 more than 0.2 times a second (12 a minute) for 5m. The API has no rate limit or lockout, so this is the only sign of token guessing | warning |
 | `FabGuardInvestigationsFailing` | `failed` or `dead` investigations above about 3 per 10m for 5m | warning |
 | `FabGuardInfrastructureErrors` | the worker released work as `infrastructure_error` (LLM provider or database unreachable, or a rejected key or model; no attempt spent) in the last 6 minutes, for 10m: errors that stop within 4 minutes never fire, one per 300 s retry keeps it firing, and it clears about 6 minutes after the last one | warning |
-| `FabGuardWorkerStalled` | the worker has not completed a poll or graph-node step for 5m (its own `/livez` is 503 from 3m) | critical |
+| `FabGuardWorkerStalled` | a worker (one alert per scraped instance) has not completed a poll or graph-node step for 5m (its own `/livez` is 503 from 3m) | critical |
 | `FabGuardDeliveriesBacklogGrowing` | pending above zero and above its value 15m earlier, for 15m | warning |
 | `FabGuardDeliveriesNotDraining` | the backlog never reached zero in 30m | warning |
 | `Watchdog` | always (`vector(1)`): the heartbeat. Routed to its own receiver (`/watchdog` on the sink, about every minute); its absence is the sign that Prometheus, Alertmanager or the route is broken | none |
@@ -92,7 +92,7 @@ database outage looks like while the API target stays up and `/livez` stays 200)
 rate, 5xx ratio, p95 latency (both without the probe routes, and reading "no traffic" on an idle API),
 failing or erroring investigations (`failed`, `dead` and `infrastructure_error`), request rate by route and status,
 latency percentiles, p95 by route, events ingested, approvals, investigations by outcome,
-investigation duration, the backlog over time and the seconds since the worker last polled.
+investigation duration, the backlog over time and the seconds since each worker last polled.
 
 ## Checks
 
