@@ -451,6 +451,10 @@ def test_an_api_key_that_cannot_be_sent_is_refused_without_printing_it(key):
         "https://user:pass@api.example.com/v1",
         "https:///v1",
         "http://localhost.example.com/v1",
+        # http.client refuses these with a ValueError, which would read as an unusable model answer.
+        "https://api.example.com/v1\u00e9",
+        "https://api.example.com/v 1",
+        "https://api.example.com/v1\n",
     ],
 )
 def test_base_url_must_be_https_or_loopback_when_a_key_is_sent(base_url):

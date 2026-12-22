@@ -309,6 +309,9 @@ def validate_base_url(base_url: str) -> str:
     problem = None
     if parts is None or not host:
         problem = "is not a valid URL"
+    elif not base_url.isascii() or not base_url.isprintable() or " " in base_url:
+        # http.client raises ValueError for these, which would read as an unusable model answer.
+        problem = "contains a space, a control character or a non-ASCII character"
     elif parts.username is not None or parts.password is not None:
         problem = "must not contain credentials"
     elif parts.scheme == "http" and host not in _LOOPBACK_HOSTS:
