@@ -69,7 +69,7 @@ are in [RUNTIME.md](RUNTIME.md), one section per row.
 
 | Topic | In short | Detail |
 |---|---|---|
-| Retries | An outage or a misconfiguration releases the delivery without spending an attempt (15 s, or 5 minutes for a rejected credential or a missing grant), up to 50 times. Anything else gets 3 attempts with backoff. Then the delivery is dead and the incident failed, with the reason returned by the API. | [Retries and dead-lettering](RUNTIME.md#retries-and-dead-lettering) |
+| Retries | An outage or a misconfiguration releases the delivery without spending an attempt (15 s, or 5 minutes when the provider refuses the key, the model, the request or the account, or the database refuses the worker's role or lacks a table), up to 50 times. Anything else gets 3 attempts with backoff. Then the delivery is dead and the incident failed, with the reason returned by the API. | [Retries and dead-lettering](RUNTIME.md#retries-and-dead-lettering) |
 | Shutdown | On SIGTERM the worker finishes or hands back the investigation in flight within 45 s and exits 0. A SIGKILL loses nothing. | [Shutdown](RUNTIME.md#shutdown) |
 | Requests | Bodies over 64 KiB are refused, bodies are parsed after authentication, invalid input is a 422 that never echoes the value, writes need an idempotency key. An unreachable database is a 503; a database that answers with an error is a 500. | [Requests](RUNTIME.md#requests) |
 | Schema | `fabguard-init` applies each migration once, under a lock, before the API and worker start. An edited migration stops it. The worker runs no DDL. | [Schema and migrations](RUNTIME.md#schema-and-migrations) |
@@ -109,7 +109,8 @@ runs them on amd64 and arm64, smoke-tests the pair on amd64 in the roles Compose
 then applies the release tags and the attestations.
 `deploy-aws.yml` builds its own `linux/amd64` image, scans it with Trivy and runs it, and only then
 pushes it to ECR, writes an SBOM of it and a GitHub provenance attestation for the pushed digest; it
-does not pull the GHCR image, so the release's attestation does not describe what runs on ECS. Neither workflow has run (see [Not here](#not-here)).
+does not pull the GHCR image, so the release's attestation does not describe what runs on ECS.
+`release.yml` has run for a pre-release; `deploy-aws.yml` has never run (see [Not here](#not-here)).
 
 ## Verification at a glance
 
@@ -126,7 +127,7 @@ Statuses and one line of evidence per layer. Every number, commit and run id liv
 | Kubernetes, local overlay | **run** | Deployed to kind by `k8s.yml` on a GitHub runner: install with migrations first, probes, the per-workload database roles, the two-image upgrade, an API restart that dropped no request, a one-minute PostgreSQL outage the worker rode out without a restart, and a stuck rollout that raised no Down alert in the example Prometheus. The API, the worker and the migration Job run the `slim` image and the UI runs `runtime`. |
 | Kubernetes, production overlay | **validated** | Renders, passes kubeconform and a Trivy policy scan. Never applied. |
 | AWS Terraform | **validated** | fmt, validate, a mock-provider apply (`terraform test`), tflint, Checkov, Trivy config and an offline plan against a local stand-in for STS. Never applied. |
-| `terraform.yml`, `k8s.yml`, `codeql.yml` | **run** on GitHub | Green on a pushed `main` commit. `terraform.yml` never plans or applies. |
+| `terraform.yml`, `k8s.yml`, `codeql.yml` | **run** on GitHub | Green on a pushed `main` commit. The `tf-nodiff` job added to `terraform.yml` since has not run on GitHub. `terraform.yml` never plans or applies against an account. |
 | `deploy-aws.yml` | **unrun** | actionlint only. Needs an AWS account and `AWS_DEPLOY_ROLE_ARN`. |
 | Security and supply chain | **run** | Scanners ran on a laptop and in CI; CodeQL and Dependabot version updates ran on GitHub. The release run produced a BuildKit SBOM and provenance for each image and a GitHub build-provenance attestation for each, and both attestations were verified from the laptop. A ruleset protects `main` and the `dev` Environment exists; Dependabot alerts and private vulnerability reporting are still off. |
 
@@ -533,7 +534,7 @@ see those pins; bump them by hand.
 
 `make setup` installs the locked dev environment. `make format` applies ruff. The Docker-based tool
 targets (`lint-shell`, `lint-workflows`, `lint-docker`, `secrets`, `scan`, `scan-third-party`,
-`obs-validate`, `tf-validate`, `tf-scan`) bind-mount
+`obs-validate`, `tf-validate`, `tf-nodiff`, `tf-scan`) bind-mount
 the checkout; outside CI they first check that Docker can see it and stop with a message that
 says so if it cannot (Colima and Lima share only `$HOME` by default).
 
@@ -829,7 +830,8 @@ Apply and destroy steps, the first-run order and the scanner-exception table are
 
 **Status: validated, never applied.** `make tf-validate` (which now includes the mock apply), tflint,
 Checkov (each skip justified beside the resource) and Trivy config pass locally, and `terraform.yml`
-passes on GitHub; the commit and the numbers are in [Last verified](#last-verified).
+passed on GitHub; the commit and the numbers are in [Last verified](#last-verified). Its `tf-nodiff`
+job is newer than that run and has run only locally.
 
 `terraform validate` and a plan never evaluate a value the provider computes (the database address,
 ARNs, the rendered `container_definitions`), which is how an output that indexed an empty list
@@ -1026,7 +1028,7 @@ response finds its lines.
 | `FabGuardAuthFailures` (warning) | The API answered 401 or 403 more than 0.2 times a second (12 a minute) for 5 minutes. The API has no rate limit or lockout of its own, so this is the only sign of someone guessing tokens. | 1. `sum by (route, status) (rate(fabguard_http_requests_total{status=~"401\|403"}[5m]))` to find the route and the code. 2. A steady 401 after a token rotation is a caller with the old token; 403 is a valid token on a route its role may not use. 3. Otherwise find the source in the API request logs (`"status":401`; `client` is the peer address), block it at the ingress or load balancer, and rotate the three role tokens if one may have been found. |
 | `FabGuardHighLatencyP95` (warning) | API p95 above 1 s for 10 minutes. | 1. `histogram_quantile` per route over `sum by (le, route)` to find which route. 2. Database load and slow queries (ingest and approve are synchronous writes). 3. API CPU throttling and memory. |
 | `FabGuardInvestigationsFailing` (warning) | `failed` or `dead` investigations above about 3 per 10 minutes. `failed` retries; `dead` used all 3 attempts, or was released 50 times by infrastructure errors, and failed closed with no report. | 1. Worker logs for "investigation attempt failed" (error class only). 2. The LLM provider: quota or malformed responses (timeouts, a rejected key and a rejected request show as `infrastructure_error`, see `FabGuardInfrastructureErrors`). 3. Database errors. |
-| `FabGuardInfrastructureErrors` (warning) | The worker keeps hitting provider or database errors (an `infrastructure_error` outcome in the last 6 minutes, for 10 minutes; it clears about 6 minutes after the last one). The delivery is released without spending an attempt, so `failed` stays at zero and nothing finishes until the cause clears; a delivery released 50 times is dead-lettered and then shows as `dead` (`FabGuardInvestigationsFailing`). | 1. Worker logs for "worker result outcome=infrastructure_error" and the error class just before it. 2. A rejected `FABGUARD_LLM_API_KEY` or model name, or a model that does not accept the request (HTTP 400/401/403/404/422, held back 5 minutes per delivery; a 400 or 422 usually means the model lacks JSON-schema structured output), or an unreachable provider (egress, DNS, outage). 3. The database: `FabGuardReadinessFailing` tells that case apart. The worker keeps retrying in its own process; after five minutes of nothing but these errors it exits 1 and the orchestrator restarts it (on Kubernetes, with crash back-off of up to 5 minutes). |
+| `FabGuardInfrastructureErrors` (warning) | The worker keeps hitting provider or database errors (an `infrastructure_error` outcome in the last 6 minutes, for 10 minutes; it clears about 6 minutes after the last one). The delivery is released without spending an attempt, so `failed` stays at zero and nothing finishes until the cause clears; a delivery released 50 times is dead-lettered and then shows as `dead` (`FabGuardInvestigationsFailing`). | 1. Worker logs for "worker result outcome=infrastructure_error" and the error class just before it. 2. A rejected `FABGUARD_LLM_API_KEY` or model name, or a model that does not accept the request (any HTTP 3xx or 4xx except 408, 409, 413 and 429, held back 5 minutes per delivery; a redirect means a wrong `FABGUARD_LLM_BASE_URL`; a 400 or 422 usually means the model lacks JSON-schema structured output), or an unreachable provider (egress, DNS, outage). 3. The database: `FabGuardReadinessFailing` tells that case apart. The worker keeps retrying in its own process; after five minutes of nothing but these errors it exits 1 and the orchestrator restarts it (on Kubernetes, with crash back-off of up to 5 minutes). |
 | `FabGuardWorkerStalled` (critical) | A worker (the alert names its `instance`) answers scrapes but has not completed a poll or graph step for 5 minutes, for example after a database restart or a hung provider call. Its own `/livez` returns 503 from about 3 minutes. Kubernetes (liveness probe) and ECS (container health check) replace the worker on that. Compose only marks the container unhealthy and never restarts it. | 1. Worker logs around the last "worker result" line. 2. Ask the worker for `seconds_since_last_poll`: `docker compose exec worker python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/livez').read())"` (the port is not published to the host; a 503 raises HTTPError, which is the answer). 3. On Compose, `docker compose restart worker`; elsewhere check that the orchestrator did replace it. The queue is durable. |
 | `FabGuardDeliveriesBacklogGrowing` (warning) | Pending deliveries are above zero and above their value 15 minutes ago, for 15 minutes: work arrives faster than it finishes. | 1. A worker is up and logging "worker result". 2. `fabguard_investigation_duration_seconds` for slow runs. 3. Add worker replicas (claims use `SKIP LOCKED`); not load-tested. |
 | `FabGuardDeliveriesNotDraining` (warning) | The backlog did not reach zero in 30 minutes. | 1. Check `FabGuardWorkerStalled` and worker logs. 2. The provider (failed or dead investigations). 3. The number of workers. |
