@@ -189,7 +189,12 @@ def to_markdown(report: dict) -> str:
 
 
 def main() -> None:
-    from .config import ConfigurationError, RuntimeSettings, exit_on_configuration_error
+    from .config import (
+        ConfigurationError,
+        RuntimeSettings,
+        database_url_problem,
+        exit_on_configuration_error,
+    )
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-url", default=None, help="a scratch database; it is reindexed")
@@ -198,6 +203,8 @@ def main() -> None:
     parser.add_argument("--migrations", default="migrations")
     parser.add_argument("--output", default="evals/retrieval/results.json")
     args = parser.parse_args()
+    if args.database_url and (problem := database_url_problem(args.database_url)):
+        parser.error(f"--database-url {problem}")  # says what is wrong, never the URL
     try:
         url = args.database_url or RuntimeSettings().require_database_url()
     except ConfigurationError as exc:

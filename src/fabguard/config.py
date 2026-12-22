@@ -36,7 +36,7 @@ def load_runtime_settings(program: str) -> RuntimeSettings:
 DATABASE_URL_SCHEMES = ("postgresql://", "postgresql+psycopg://")
 
 
-def _database_url_problem(url: str) -> str | None:
+def database_url_problem(url: str) -> str | None:
     """Why this is not a usable PostgreSQL URL, in words that never quote any part of it.
 
     The drivers' own messages repeat the URL, or pieces of it, password included, so every
@@ -46,6 +46,10 @@ def _database_url_problem(url: str) -> str | None:
         return f"must start with {' or '.join(DATABASE_URL_SCHEMES)}, without quotes"
     if any(character.isspace() for character in url):
         return "must not contain spaces; percent-encode one in the password as %20"
+    after_host = url.split("://", 1)[1].partition("/")[2].partition("?")[0]
+    if "@" in after_host:
+        # In "u:12/x@h" SQLAlchemy reads the password "12/x" and libpq the host "u", port "12".
+        return "has an '@' after a '/'; percent-encode '/' in the password as %2F and '@' as %40"
     try:
         make_url(url)  # SQLAlchemy's reading, then libpq's: the runtime uses both
         parts = conninfo_to_dict("postgresql://" + url.split("://", 1)[1])
@@ -207,7 +211,7 @@ class RuntimeSettings(BaseSettings):
         url = (value or "").strip()
         if not url:
             return None
-        problem = _database_url_problem(url)
+        problem = database_url_problem(url)
         if problem:
             raise ValueError(problem)
         return url

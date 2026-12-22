@@ -347,6 +347,8 @@ BAD_DATABASE_URLS = {
     "space-in-password": "postgresql://u:S3cret pw@h/db",
     "bad-percent": "postgresql://u:S3cret%zz@h/db",
     "at-in-password": "postgresql://u:pw@S3cret@h/db",
+    # SQLAlchemy reads the password "12/S3cret"; libpq reads the host "u" and the port "12".
+    "digits-then-slash-in-password": "postgresql://u:12/S3cret@h/db",
     "open-bracket": "postgresql://u:S3cret@[::1/db",
 }
 
@@ -381,6 +383,26 @@ def test_a_malformed_database_url_is_one_line_that_never_quotes_it(
     err = capsys.readouterr().err
     assert err.startswith(f"{program}: configuration error:") and err.count("\n") == 1
     assert "FABGUARD_DATABASE_URL" in err
+    assert "S3cret" not in err and url not in err
+
+
+@pytest.mark.parametrize("url", BAD_DATABASE_URLS.values(), ids=BAD_DATABASE_URLS.keys())
+def test_the_retrieval_evaluation_refuses_a_malformed_url_flag_without_quoting_it(
+    monkeypatch, capsys, url
+):
+    import sys
+
+    from fabguard import retrieval_eval
+
+    monkeypatch.setattr(
+        retrieval_eval, "run_evaluation", lambda *args: pytest.fail("used a malformed URL")
+    )
+    monkeypatch.setattr(sys, "argv", ["fabguard-eval-retrieval", "--database-url", url])
+    with pytest.raises(SystemExit) as stopped:
+        retrieval_eval.main()
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert "error: --database-url " in err.splitlines()[-1]
     assert "S3cret" not in err and url not in err
 
 
