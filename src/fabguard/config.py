@@ -7,8 +7,12 @@ import sys
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 
 class ConfigurationError(RuntimeError):
@@ -27,6 +31,35 @@ def load_runtime_settings(program: str) -> RuntimeSettings:
         return RuntimeSettings()
     except ConfigurationError as exc:
         exit_on_configuration_error(program, exc)
+
+
+DATABASE_URL_SCHEMES = ("postgresql://", "postgresql+psycopg://")
+
+
+def _database_url_problem(url: str) -> str | None:
+    """Why this is not a usable PostgreSQL URL, in words that never quote any part of it.
+
+    The drivers' own messages repeat the URL, or pieces of it, password included, so every
+    mistake they would report is caught here first.
+    """
+    if not url.startswith(DATABASE_URL_SCHEMES):
+        return f"must start with {' or '.join(DATABASE_URL_SCHEMES)}, without quotes"
+    if any(character.isspace() for character in url):
+        return "must not contain spaces; percent-encode one in the password as %20"
+    try:
+        make_url(url)  # SQLAlchemy's reading, then libpq's: the runtime uses both
+        parts = conninfo_to_dict("postgresql://" + url.split("://", 1)[1])
+    except (ArgumentError, ValueError, ProgrammingError):
+        return "does not parse; check the port and percent-encode special characters"
+    host = str(parts.get("host") or parts.get("hostaddr") or "")
+    if not host:
+        return "names no host"
+    if "@" in host:
+        return "has an '@' in its host; percent-encode one in the password as %40"
+    ports = str(parts.get("port") or "")
+    if ports and not all(p.isdigit() and 0 < int(p) <= 65535 for p in ports.split(",")):
+        return "has a port that is not a number from 1 to 65535"
+    return None
 
 
 class FeatureConfig(BaseModel):
@@ -161,6 +194,17 @@ class RuntimeSettings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("database_url", "checkpoint_database_url")
+    @classmethod
+    def _usable_database_url(cls, value: str | None) -> str | None:
+        url = (value or "").strip()
+        if not url:
+            return None
+        problem = _database_url_problem(url)
+        if problem:
+            raise ValueError(problem)
+        return url
 
     @field_validator("log_format", mode="before")
     @classmethod

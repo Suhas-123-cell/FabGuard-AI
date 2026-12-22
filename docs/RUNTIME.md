@@ -143,6 +143,11 @@ does: one line, `configuration error: invalid value in the environment or .env:
 FABGUARD_LOG_LEVEL: ...`, naming the variable and what it accepts but not the value, and exit
 code 2.
 
+A database URL (`FABGUARD_DATABASE_URL`, `FABGUARD_CHECKPOINT_DATABASE_URL`) must start with
+`postgresql://` or `postgresql+psycopg://` (not `postgres://`), name a host, and have a numeric port
+if it has one. Percent-encode spaces, `@`, `%` and `/` in a password. A URL that fails these rules is
+reported the same way, and no part of it is printed.
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `FABGUARD_DATABASE_URL` | none | The runtime database, as the process's own PostgreSQL role. There is no default: a built-in URL would connect as the owner with a published password and bypass the api, worker and ui roles. The API, the worker, `fabguard-init`, `fabguard-index-references`, `fabguard-eval-retrieval` and `--submit` of `fabguard-replay` and `fabguard-monitor` need it and, without it, stop at start with `configuration error: FABGUARD_DATABASE_URL is not set` and exit code 2 (the API, started by uvicorn directly, fails with the same message in its traceback). Training, evaluation and the dataset commands do not need it |

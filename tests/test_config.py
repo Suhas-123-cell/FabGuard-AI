@@ -45,11 +45,11 @@ def test_runtime_api_reads_dotenv(tmp_path, monkeypatch):
         "FABGUARD_PRODUCER_TOKEN=producer-0123456789\n"
         "FABGUARD_ANALYST_TOKEN=analyst-0123456789\n"
         "FABGUARD_REVIEWER_TOKEN=reviewer-0123456789\n"
-        f"FABGUARD_DATABASE_URL=sqlite:///{tmp_path / 'runtime.db'}\n"
+        "FABGUARD_DATABASE_URL=postgresql+psycopg://u:p@db.invalid:5432/from_dotenv\n"
         "FABGUARD_GRAPH_VERSION=dotenv-graph-v2\n"
     )
     app = create_runtime_app()
-    assert app.state.database.engine.url.database == str(tmp_path / "runtime.db")
+    assert app.state.database.engine.url.database == "from_dotenv"
 
 
 def _runtime_env(monkeypatch, tmp_path, producer="producer-0123456789", allow=None):
@@ -57,7 +57,7 @@ def _runtime_env(monkeypatch, tmp_path, producer="producer-0123456789", allow=No
     monkeypatch.setenv("FABGUARD_PRODUCER_TOKEN", producer)
     monkeypatch.setenv("FABGUARD_ANALYST_TOKEN", "analyst-0123456789")
     monkeypatch.setenv("FABGUARD_REVIEWER_TOKEN", "reviewer-0123456789")
-    monkeypatch.setenv("FABGUARD_DATABASE_URL", f"sqlite:///{tmp_path / 'runtime.db'}")
+    monkeypatch.setenv("FABGUARD_DATABASE_URL", "postgresql+psycopg://u:p@db.invalid:5432/fabguard")
     monkeypatch.delenv("FABGUARD_ALLOW_INSECURE_DEFAULTS", raising=False)
     if allow is not None:
         monkeypatch.setenv("FABGUARD_ALLOW_INSECURE_DEFAULTS", allow)
@@ -333,3 +333,80 @@ def test_the_api_reports_an_invalid_setting_in_one_line(tmp_path, monkeypatch, c
     assert stopped.value.code == 2
     err = capsys.readouterr().err
     assert "FABGUARD_WORKER_SHUTDOWN_GRACE_SECONDS" in err and "Traceback" not in err
+
+
+BAD_DATABASE_URLS = {
+    "missing-colon": "postgresql//u:S3cret@h/db",
+    "quoted": '"postgresql://u:S3cret@h/db"',
+    "driver-typo": "postgresql+pyscopg://u:S3cret@h/db",
+    "postgres-scheme": "postgres://u:S3cret@h/db",
+    "no-scheme": "localhost:5432",
+    "bad-port": "postgresql://u:S3cret@h:abc/db",
+    "port-out-of-range": "postgresql://u:S3cret@h:70000/db",
+    "no-host": "postgresql://u:S3cret@/db",
+    "space-in-password": "postgresql://u:S3cret pw@h/db",
+    "bad-percent": "postgresql://u:S3cret%zz@h/db",
+    "at-in-password": "postgresql://u:pw@S3cret@h/db",
+    "open-bracket": "postgresql://u:S3cret@[::1/db",
+}
+
+
+@pytest.mark.parametrize("url", BAD_DATABASE_URLS.values(), ids=BAD_DATABASE_URLS.keys())
+@pytest.mark.parametrize(
+    "program", ["fabguard-init", "fabguard-index-references", "fabguard-api", "fabguard-worker"]
+)
+def test_a_malformed_database_url_is_one_line_that_never_quotes_it(
+    tmp_path, monkeypatch, capsys, program, url
+):
+    import sys
+
+    import uvicorn
+
+    from fabguard import api, initialize, retrieval, worker
+
+    _runtime_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("FABGUARD_DATABASE_URL", url)
+    monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "offline")
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: api.create_runtime_app())
+    monkeypatch.setattr(sys, "argv", [program])
+    main = {
+        "fabguard-init": initialize.main,
+        "fabguard-index-references": retrieval.main,
+        "fabguard-api": api.main,
+        "fabguard-worker": worker.main,
+    }[program]
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"{program}: configuration error:") and err.count("\n") == 1
+    assert "FABGUARD_DATABASE_URL" in err
+    assert "S3cret" not in err and url not in err
+
+
+def test_a_malformed_checkpoint_url_is_named_without_its_value(monkeypatch):
+    monkeypatch.setenv("FABGUARD_CHECKPOINT_DATABASE_URL", "postgres://u:S3cret@h/db")
+    with pytest.raises(ConfigurationError, match="FABGUARD_CHECKPOINT_DATABASE_URL") as raised:
+        RuntimeSettings(_env_file=None)
+    assert "S3cret" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://u:p%40ss@db:5432/fabguard",
+        "postgresql+psycopg://u@db/fabguard?sslmode=require",
+        "postgresql+psycopg://u:p@[::1]:5432/fabguard",
+        "postgresql:///fabguard?host=/var/run/postgresql",
+    ],
+)
+def test_usable_database_urls_are_accepted(monkeypatch, url):
+    monkeypatch.setenv("FABGUARD_DATABASE_URL", f"{url}\n")  # as read from a secret file
+    assert RuntimeSettings(_env_file=None).require_database_url() == url
+
+
+def test_a_bare_postgresql_url_uses_the_installed_driver(tmp_path):
+    from fabguard.storage import Database
+
+    database = Database("postgresql://u:p@db.invalid/fabguard", artifact_root=tmp_path)
+    assert database.engine.dialect.driver == "psycopg"

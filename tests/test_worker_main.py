@@ -13,7 +13,7 @@ from fabguard import initialize, worker
 
 @pytest.fixture
 def entry(monkeypatch, tmp_path):
-    """Run ``worker.main`` against a throwaway SQLite database and a stub loop."""
+    """Run ``worker.main`` with a database URL nothing connects to and a stub loop."""
     for name in (
         "FABGUARD_LLM_PROVIDER",
         "FABGUARD_LLM_API_KEY",
@@ -24,7 +24,7 @@ def entry(monkeypatch, tmp_path):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)  # no .env here
-    database_url = f"sqlite:///{tmp_path / 'worker.db'}"
+    database_url = "postgresql+psycopg://worker:unused@127.0.0.1:1/fabguard"
     monkeypatch.setenv("FABGUARD_DATABASE_URL", database_url)
     monkeypatch.setenv("FABGUARD_ARTIFACT_ROOT", str(tmp_path / "artifacts"))
     monkeypatch.setenv("FABGUARD_LLM_PROVIDER", "offline")
@@ -105,7 +105,8 @@ def test_main_wires_the_worker_from_settings(entry, monkeypatch):
     assert loop.worker.configuration_delay_seconds == worker.CONFIGURATION_DELAY_SECONDS
     assert loop.worker.shutdown is loop.shutdown
     assert calls.embedder_check == "hash"  # init and worker must agree on the embedder
-    assert calls.saver_url == calls.database_url  # checkpoints default to the runtime database
+    # Checkpoints default to the runtime database, in the form libpq takes.
+    assert calls.saver_url == calls.database_url.replace("+psycopg", "")
     assert calls.metrics_server == "stopped"  # started on 9100, then shut down in finally
 
 

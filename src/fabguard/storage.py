@@ -393,6 +393,9 @@ class Database:
         artifact_root: str | Path = "runs/artifacts",
         engine: Engine | None = None,
     ):
+        # SQLAlchemy reads a bare postgresql:// as psycopg2, which is not installed.
+        if url.startswith("postgresql://"):
+            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
         self.engine = engine or create_engine(url, **_engine_options(url))
         self.artifact_root = Path(artifact_root).resolve()
         self._fallback_locks: dict[str, threading.Lock] = {}
